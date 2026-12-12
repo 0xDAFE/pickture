@@ -4,12 +4,22 @@ struct GridContentView: View {
     let session: CullingSession
     var gridColumns: [GridItem]
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    @State private var curationFeedbackCounter = 0
+
     init(
         session: CullingSession,
         gridColumns: [GridItem] = [GridItem(.adaptive(minimum: 185, maximum: 260), spacing: 12)]
     ) {
         self.session = session
         self.gridColumns = gridColumns
+    }
+
+    private var shouldStackConflictBanner: Bool {
+        horizontalSizeClass == .compact || dynamicTypeSize.isAccessibilitySize
     }
 
     var body: some View {
@@ -25,61 +35,104 @@ struct GridContentView: View {
 
             gridLayout
         }
+        .sensoryFeedback(.selection, trigger: curationFeedbackCounter)
+        .sensoryFeedback(.warning, trigger: session.conflictedItemsCount) { oldCount, newCount in
+            newCount > oldCount
+        }
     }
 
     private var conflictBanner: some View {
-        HStack(spacing: 12) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.orange)
-                .font(.headline)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("\(session.conflictedItemsCount) Metadata Conflict\(session.conflictedItemsCount == 1 ? "" : "s") Detected")
-                    .font(.subheadline.weight(.semibold))
-                Text("External edits on disk diverged from local changes. Review and resolve before syncing.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+        let layout = shouldStackConflictBanner
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 10))
+            : AnyLayout(HStackLayout(alignment: .center, spacing: 12))
+
+        return layout {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                    .font(.headline)
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(session.conflictedItemsCount) Metadata Conflict\(session.conflictedItemsCount == 1 ? "" : "s") Detected")
+                        .font(.subheadline.weight(.semibold))
+                    Text("External edits on disk diverged from local changes. Review and resolve before syncing.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
-            Spacer()
+
+            if !shouldStackConflictBanner {
+                Spacer(minLength: 8)
+            }
+
             Button("Resolve Conflicts…") {
                 session.activeConflictItemID = nil
                 session.isConflictSheetPresented = true
             }
             .buttonStyle(.borderedProminent)
             .tint(.orange)
+            #if os(macOS)
             .controlSize(.small)
+            #else
+            .controlSize(.regular)
+            #endif
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(.orange.opacity(0.15))
     }
 
     private var statusSummaryBar: some View {
-        HStack(spacing: 12) {
-            if session.filterCriteria.isActive {
-                Label("\(session.visibleItems.count) of \(session.items.count) MediaItems", systemImage: "square.grid.3x3")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Color.accentColor)
-            } else {
-                Label("\(session.items.count) MediaItems", systemImage: "square.grid.3x3")
-                    .font(.caption.weight(.medium))
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+                statusSummaryItems
+                Spacer(minLength: 0)
             }
 
-            if session.visibleMediaPairCount > 0 {
-                Text("• \(session.visibleMediaPairCount) MediaPairs (RAW+JPG)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            ScrollView(.horizontal) {
+                HStack(spacing: 12) {
+                    statusSummaryItems
+                }
             }
+            .scrollIndicators(.hidden)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(.bar)
+    }
 
-            if session.visibleVideoCount > 0 {
-                Text("• \(session.visibleVideoCount) Videos")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
+    @ViewBuilder
+    private var statusSummaryItems: some View {
+        let itemWord = session.items.count == 1 ? "Item" : "Items"
+        if session.filterCriteria.isActive {
+            Label("\(session.visibleItems.count) of \(session.items.count) \(itemWord)", systemImage: "square.grid.3x3")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Color.accentColor)
+        } else {
+            Label("\(session.items.count) \(itemWord)", systemImage: "square.grid.3x3")
+                .font(.caption.weight(.medium))
+        }
 
-            if session.isDiscovering {
+        if session.visibleMediaPairCount > 0 {
+            Text("• \(session.visibleMediaPairCount) RAW+JPEG Pair\(session.visibleMediaPairCount == 1 ? "" : "s")")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+
+        if session.visibleVideoCount > 0 {
+            Text("• \(session.visibleVideoCount) Video\(session.visibleVideoCount == 1 ? "" : "s")")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+
+        if session.isDiscovering {
+            HStack(spacing: 6) {
                 Text("•")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
                 ProgressView()
                     .controlSize(.small)
                 if let progress = session.openFolderProgress {
@@ -92,12 +145,8 @@ struct GridContentView: View {
                         .foregroundStyle(.secondary)
                 }
             }
-
-            Spacer()
+            .accessibilityElement(children: .combine)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-        .background(.bar)
     }
 
     private var gridLayout: some View {
@@ -117,6 +166,9 @@ struct GridContentView: View {
                             aspectRatio: session.thumbnailAspectRatio(for: item),
                             metadataDeckHeight: CullingLayoutCalculator.defaultGridMetadataDeckHeight,
                             onSelect: {
+                                if session.selectedItemID != item.id {
+                                    curationFeedbackCounter &+= 1
+                                }
                                 session.selectedItemID = item.id
                             },
                             onDoubleClick: {
@@ -129,6 +181,7 @@ struct GridContentView: View {
                             },
                             onCurationAction: { action in
                                 session.applyCurationAction(action, to: item)
+                                curationFeedbackCounter &+= 1
                             },
                             loadThumbnail: { [session, item] in
                                 await session.loadThumbnailImage(for: item, maxPixelSize: 360)
@@ -148,22 +201,28 @@ struct GridContentView: View {
             }
             .onChange(of: session.selectedItemID) { _, newID in
                 if let newID, session.viewMode == .grid {
-                    withAnimation(.easeInOut(duration: 0.15)) {
-                        proxy.scrollTo(newID)
-                    }
+                    scrollToItem(newID, using: proxy)
                 }
             }
             .onChange(of: session.viewMode) { _, newMode in
                 if newMode == .grid, let currentID = session.selectedItemID {
-                    withAnimation(.easeInOut(duration: 0.15)) {
-                        proxy.scrollTo(currentID, anchor: .center)
-                    }
+                    scrollToItem(currentID, anchor: .center, using: proxy)
                 }
             }
             .onAppear {
                 if let currentID = session.selectedItemID {
                     proxy.scrollTo(currentID, anchor: .center)
                 }
+            }
+        }
+    }
+
+    private func scrollToItem(_ id: String, anchor: UnitPoint? = nil, using proxy: ScrollViewProxy) {
+        if reduceMotion {
+            proxy.scrollTo(id, anchor: anchor)
+        } else {
+            withAnimation(.easeInOut(duration: 0.15)) {
+                proxy.scrollTo(id, anchor: anchor)
             }
         }
     }

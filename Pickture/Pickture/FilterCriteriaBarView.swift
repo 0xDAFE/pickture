@@ -11,9 +11,10 @@ struct FilterCriteriaBarView: View {
                     fullBarContent
                     mediumBarContent
                     compactBarContent
-                    ScrollView(.horizontal, showsIndicators: false) {
+                    ScrollView(.horizontal) {
                         compactBarContent
                     }
+                    .scrollIndicators(.hidden)
                 }
 
                 Spacer(minLength: 4)
@@ -24,6 +25,8 @@ struct FilterCriteriaBarView: View {
 
                 sortMenu
             }
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("Filter and Sort Controls")
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
             .background(.bar)
@@ -99,6 +102,7 @@ struct FilterCriteriaBarView: View {
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(.secondary)
                 .font(.caption)
+                .accessibilityHidden(true)
 
             TextField("Filter filename…", text: $session.filterCriteria.searchQuery)
                 .textFieldStyle(.plain)
@@ -131,6 +135,10 @@ struct FilterCriteriaBarView: View {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(.tertiary)
                         .font(.caption2)
+                        #if os(iOS)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                        #endif
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Clear filename filter")
@@ -143,6 +151,9 @@ struct FilterCriteriaBarView: View {
             RoundedRectangle(cornerRadius: 6)
                 .fill(Color.secondary.opacity(0.12))
         )
+        #if os(iOS)
+        .frame(minHeight: 44)
+        #endif
     }
 
     // MARK: - Rating & Pick Menu
@@ -155,23 +166,17 @@ struct FilterCriteriaBarView: View {
         return Menu {
             ratingAndPickMenuContent
         } label: {
-            HStack(spacing: 4) {
-                Image(systemName: isActive ? "star.fill" : "star")
-                    .foregroundStyle(isActive ? Color.yellow : Color.secondary)
-                Text(ratingAndPickTitle)
-                    .font(.caption.weight(isActive ? .semibold : .regular))
-                Image(systemName: "chevron.down")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(isActive ? Color.yellow.opacity(0.15) : Color.secondary.opacity(0.1))
+            FilterPillLabel(
+                systemImage: isActive ? "star.fill" : "star",
+                iconColor: isActive ? .yellow : .secondary,
+                title: ratingAndPickTitle,
+                isActive: isActive,
+                activeFillColor: .yellow.opacity(0.15)
             )
         }
-        .buttonStyle(.plain)
+        .accessibilityLabel("Rating and Pick Filter")
+        .accessibilityValue(isActive ? ratingAndPickTitle : "All")
+        .accessibilityHint("Filters items by star rating or pick flag")
     }
 
     @ViewBuilder
@@ -217,7 +222,7 @@ struct FilterCriteriaBarView: View {
                 }
             }
         } else {
-            Section("Exact Star Ratings (OR)") {
+            Section("Exact Star Ratings") {
                 ForEach([5, 4, 3, 2, 1, 0], id: \.self) { ratingVal in
                     let exactRatings = session.filterCriteria.starRatingFilter?.exactRatings ?? []
                     let isSelected = exactRatings.contains(ratingVal)
@@ -242,11 +247,11 @@ struct FilterCriteriaBarView: View {
             }
         }
 
-        Section("Pick Flags (OR)") {
+        Section("Pick Flags") {
             ForEach(PickFlag.allCases, id: \.self) { flag in
                 let isSelected = session.filterCriteria.pickFlags.contains(flag)
                 Toggle(
-                    flag.rawValue.capitalized,
+                    flag.displayName,
                     isOn: Binding(
                         get: { isSelected },
                         set: { selected in
@@ -285,7 +290,7 @@ struct FilterCriteriaBarView: View {
             }
         }
         if !session.filterCriteria.pickFlags.isEmpty {
-            let names = session.filterCriteria.pickFlags.map { $0.rawValue.capitalized }.sorted()
+            let names = session.filterCriteria.pickFlags.map(\.displayName).sorted()
             parts.append(names.joined(separator: ","))
         }
         return parts.isEmpty ? "Rating / Pick" : parts.joined(separator: " • ")
@@ -295,38 +300,38 @@ struct FilterCriteriaBarView: View {
 
     private var colorLabelMenu: some View {
         let isActive = session.filterCriteria.isColorLabelActive
+        let title = isActive
+            ? "\(session.filterCriteria.colorLabels.count) Color\(session.filterCriteria.colorLabels.count == 1 ? "" : "s")"
+            : "Color"
 
         return Menu {
             colorLabelMenuContent
         } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "tag.fill")
-                    .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
-                Text(isActive ? "\(session.filterCriteria.colorLabels.count) Color\(session.filterCriteria.colorLabels.count == 1 ? "" : "s")" : "Color")
-                    .font(.caption.weight(isActive ? .semibold : .regular))
-                Image(systemName: "chevron.down")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(isActive ? Color.accentColor.opacity(0.15) : Color.secondary.opacity(0.1))
+            FilterPillLabel(
+                systemImage: "tag.fill",
+                iconColor: isActive ? Color.accentColor : .secondary,
+                title: title,
+                isActive: isActive
             )
         }
-        .buttonStyle(.plain)
+        .accessibilityLabel("Color Label Filter")
+        .accessibilityValue(
+            isActive
+                ? session.filterCriteria.colorLabels.map(\.displayName).sorted().joined(separator: ", ")
+                : "All"
+        )
+        .accessibilityHint("Filters items by color label")
     }
 
     @ViewBuilder
     private var colorLabelMenuContent: some View {
         let isActive = session.filterCriteria.isColorLabelActive
 
-        Section("Color Labels (OR)") {
+        Section("Color Labels") {
             ForEach(ColorLabel.allCases, id: \.self) { label in
                 let isSelected = session.filterCriteria.colorLabels.contains(label)
                 Toggle(
-                    label == .none ? "None" : label.rawValue.capitalized,
+                    label.displayName,
                     isOn: Binding(
                         get: { isSelected },
                         set: { selected in
@@ -356,27 +361,27 @@ struct FilterCriteriaBarView: View {
 
     private var cameraModelMenu: some View {
         let isActive = session.filterCriteria.isCameraModelActive
+        let title = isActive
+            ? "\(session.filterCriteria.cameraModels.count) Camera\(session.filterCriteria.cameraModels.count == 1 ? "" : "s")"
+            : "Camera"
 
         return Menu {
             cameraModelMenuContent
         } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "camera")
-                    .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
-                Text(isActive ? "\(session.filterCriteria.cameraModels.count) Camera\(session.filterCriteria.cameraModels.count == 1 ? "" : "s")" : "Camera")
-                    .font(.caption.weight(isActive ? .semibold : .regular))
-                Image(systemName: "chevron.down")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(isActive ? Color.accentColor.opacity(0.15) : Color.secondary.opacity(0.1))
+            FilterPillLabel(
+                systemImage: "camera",
+                iconColor: isActive ? Color.accentColor : .secondary,
+                title: title,
+                isActive: isActive
             )
         }
-        .buttonStyle(.plain)
+        .accessibilityLabel("Camera Model Filter")
+        .accessibilityValue(
+            isActive
+                ? session.filterCriteria.cameraModels.sorted().joined(separator: ", ")
+                : "All"
+        )
+        .accessibilityHint("Filters items by camera model")
     }
 
     @ViewBuilder
@@ -387,7 +392,7 @@ struct FilterCriteriaBarView: View {
         if available.isEmpty {
             Text("No Camera Models Detected")
         } else {
-            Section("Camera Models (OR)") {
+            Section("Camera Models") {
                 ForEach(available, id: \.self) { model in
                     let isSelected = session.filterCriteria.cameraModels.contains(model)
                     Toggle(
@@ -422,27 +427,27 @@ struct FilterCriteriaBarView: View {
 
     private var lensModelMenu: some View {
         let isActive = session.filterCriteria.isLensModelActive
+        let title = isActive
+            ? "\(session.filterCriteria.lensModels.count) Lens\(session.filterCriteria.lensModels.count == 1 ? "" : "es")"
+            : "Lens"
 
         return Menu {
             lensModelMenuContent
         } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "circle.circle")
-                    .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
-                Text(isActive ? "\(session.filterCriteria.lensModels.count) Lens\(session.filterCriteria.lensModels.count == 1 ? "" : "es")" : "Lens")
-                    .font(.caption.weight(isActive ? .semibold : .regular))
-                Image(systemName: "chevron.down")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(isActive ? Color.accentColor.opacity(0.15) : Color.secondary.opacity(0.1))
+            FilterPillLabel(
+                systemImage: "circle.circle",
+                iconColor: isActive ? Color.accentColor : .secondary,
+                title: title,
+                isActive: isActive
             )
         }
-        .buttonStyle(.plain)
+        .accessibilityLabel("Lens Model Filter")
+        .accessibilityValue(
+            isActive
+                ? session.filterCriteria.lensModels.sorted().joined(separator: ", ")
+                : "All"
+        )
+        .accessibilityHint("Filters items by lens model")
     }
 
     @ViewBuilder
@@ -453,7 +458,7 @@ struct FilterCriteriaBarView: View {
         if available.isEmpty {
             Text("No Lens Models Detected")
         } else {
-            Section("Lens Models (OR)") {
+            Section("Lens Models") {
                 ForEach(available, id: \.self) { lens in
                     let isSelected = session.filterCriteria.lensModels.contains(lens)
                     Toggle(
@@ -488,34 +493,34 @@ struct FilterCriteriaBarView: View {
 
     private var mediaTypeMenu: some View {
         let isActive = session.filterCriteria.isMediaTypeActive
+        let title = isActive
+            ? "\(session.filterCriteria.mediaTypes.count) Type\(session.filterCriteria.mediaTypes.count == 1 ? "" : "s")"
+            : "Type"
 
         return Menu {
             mediaTypeMenuContent
         } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "photo.stack")
-                    .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
-                Text(isActive ? "\(session.filterCriteria.mediaTypes.count) Type\(session.filterCriteria.mediaTypes.count == 1 ? "" : "s")" : "Type")
-                    .font(.caption.weight(isActive ? .semibold : .regular))
-                Image(systemName: "chevron.down")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(isActive ? Color.accentColor.opacity(0.15) : Color.secondary.opacity(0.1))
+            FilterPillLabel(
+                systemImage: "photo.stack",
+                iconColor: isActive ? Color.accentColor : .secondary,
+                title: title,
+                isActive: isActive
             )
         }
-        .buttonStyle(.plain)
+        .accessibilityLabel("Media Type Filter")
+        .accessibilityValue(
+            isActive
+                ? session.filterCriteria.mediaTypes.map(\.displayName).sorted().joined(separator: ", ")
+                : "All"
+        )
+        .accessibilityHint("Filters items by media type")
     }
 
     @ViewBuilder
     private var mediaTypeMenuContent: some View {
         let isActive = session.filterCriteria.isMediaTypeActive
 
-        Section("Media Type (OR)") {
+        Section("Media Types") {
             ForEach(MediaTypeFilter.allCases, id: \.self) { type in
                 let isSelected = session.filterCriteria.mediaTypes.contains(type)
                 Toggle(
@@ -549,38 +554,38 @@ struct FilterCriteriaBarView: View {
 
     private var syncStateMenu: some View {
         let isActive = session.filterCriteria.isSyncStateActive
+        let title = isActive
+            ? "\(session.filterCriteria.syncStates.count) State\(session.filterCriteria.syncStates.count == 1 ? "" : "s")"
+            : "Sync"
 
         return Menu {
             syncStateMenuContent
         } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "arrow.triangle.2.circlepath")
-                    .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
-                Text(isActive ? "\(session.filterCriteria.syncStates.count) State\(session.filterCriteria.syncStates.count == 1 ? "" : "s")" : "Sync")
-                    .font(.caption.weight(isActive ? .semibold : .regular))
-                Image(systemName: "chevron.down")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(isActive ? Color.accentColor.opacity(0.15) : Color.secondary.opacity(0.1))
+            FilterPillLabel(
+                systemImage: "arrow.triangle.2.circlepath",
+                iconColor: isActive ? Color.accentColor : .secondary,
+                title: title,
+                isActive: isActive
             )
         }
-        .buttonStyle(.plain)
+        .accessibilityLabel("Sync Status Filter")
+        .accessibilityValue(
+            isActive
+                ? session.filterCriteria.syncStates.map(\.displayName).sorted().joined(separator: ", ")
+                : "All"
+        )
+        .accessibilityHint("Filters items by sync status")
     }
 
     @ViewBuilder
     private var syncStateMenuContent: some View {
         let isActive = session.filterCriteria.isSyncStateActive
 
-        Section("Sync State (OR)") {
+        Section("Sync Status") {
             ForEach([SyncState.synced, .pendingWrite, .conflicted, .syncError], id: \.self) { state in
                 let isSelected = session.filterCriteria.syncStates.contains(state)
                 Toggle(
-                    stateDisplayName(state),
+                    state.displayName,
                     isOn: Binding(
                         get: { isSelected },
                         set: { selected in
@@ -600,7 +605,7 @@ struct FilterCriteriaBarView: View {
                 Button(role: .destructive) {
                     session.filterCriteria.syncStates.removeAll()
                 } label: {
-                    Label("Clear Sync State Filters", systemImage: "xmark")
+                    Label("Clear Sync Status Filters", systemImage: "xmark")
                 }
             }
         }
@@ -638,7 +643,7 @@ struct FilterCriteriaBarView: View {
             Menu {
                 syncStateMenuContent
             } label: {
-                Label(isSyncActive ? "Sync (\(session.filterCriteria.syncStates.count))" : "Sync State", systemImage: "arrow.triangle.2.circlepath")
+                Label(isSyncActive ? "Sync (\(session.filterCriteria.syncStates.count))" : "Sync Status", systemImage: "arrow.triangle.2.circlepath")
             }
 
             if isActive {
@@ -653,23 +658,16 @@ struct FilterCriteriaBarView: View {
                 }
             }
         } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "slider.horizontal.3")
-                    .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
-                Text(isActive ? "Metadata (\(activeCount))" : "Metadata")
-                    .font(.caption.weight(isActive ? .semibold : .regular))
-                Image(systemName: "chevron.down")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(isActive ? Color.accentColor.opacity(0.15) : Color.secondary.opacity(0.1))
+            FilterPillLabel(
+                systemImage: "slider.horizontal.3",
+                iconColor: isActive ? Color.accentColor : .secondary,
+                title: isActive ? "Metadata (\(activeCount))" : "Metadata",
+                isActive: isActive
             )
         }
-        .buttonStyle(.plain)
+        .accessibilityLabel("Metadata Filters")
+        .accessibilityValue(isActive ? "\(activeCount) active" : "All")
+        .accessibilityHint("Filters items by camera, lens, media type, or sync status")
     }
 
     // MARK: - All Filters Menu (Tier 3 Compact)
@@ -711,7 +709,7 @@ struct FilterCriteriaBarView: View {
             Menu {
                 syncStateMenuContent
             } label: {
-                Label(session.filterCriteria.isSyncStateActive ? "Sync (\(session.filterCriteria.syncStates.count))" : "Sync State", systemImage: "arrow.triangle.2.circlepath")
+                Label(session.filterCriteria.isSyncStateActive ? "Sync (\(session.filterCriteria.syncStates.count))" : "Sync Status", systemImage: "arrow.triangle.2.circlepath")
             }
 
             if isActive {
@@ -723,65 +721,56 @@ struct FilterCriteriaBarView: View {
                 }
             }
         } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "line.3.horizontal.decrease.circle")
-                    .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
-                Text(isActive ? "Filters (\(session.filterCriteria.activeFilterCount))" : "Filters")
-                    .font(.caption.weight(isActive ? .semibold : .regular))
-                Image(systemName: "chevron.down")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(isActive ? Color.accentColor.opacity(0.15) : Color.secondary.opacity(0.1))
+            FilterPillLabel(
+                systemImage: "line.3.horizontal.decrease.circle",
+                iconColor: isActive ? Color.accentColor : .secondary,
+                title: isActive ? "Filters (\(session.filterCriteria.activeFilterCount))" : "Filters",
+                isActive: isActive
             )
         }
-        .buttonStyle(.plain)
-    }
-
-    private func stateDisplayName(_ state: SyncState) -> String {
-        switch state {
-        case .synced: return "Synced"
-        case .pendingWrite: return "Pending Write"
-        case .conflicted: return "Conflicted"
-        case .syncError: return "Sync Error"
-        case .loading: return "Loading"
-        }
+        .accessibilityLabel("All Filters")
+        .accessibilityValue(isActive ? "\(session.filterCriteria.activeFilterCount) active" : "None")
+        .accessibilityHint("Opens all filter options")
     }
 
     // MARK: - Active Badge & Reset Button
 
     private var activeBadgeAndResetButton: some View {
-        HStack(spacing: 6) {
-            Text("\(session.filterCriteria.activeFilterCount)")
-                .font(.caption2.weight(.bold))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(Circle().fill(Color.accentColor))
+        let count = session.filterCriteria.activeFilterCount
+        return Button {
+            session.resetFilters()
+        } label: {
+            HStack(spacing: 6) {
+                Text("\(count)")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Circle().fill(Color.accentColor))
 
-            Button {
-                session.resetFilters()
-            } label: {
                 HStack(spacing: 3) {
                     Image(systemName: "xmark.circle.fill")
+                        .accessibilityHidden(true)
                     Text("Reset Filters")
                 }
                 .font(.caption.weight(.medium))
                 .foregroundStyle(Color.accentColor)
             }
-            .buttonStyle(.plain)
-            .help("Clear all active filters")
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
+            .background(
+                Capsule()
+                    .fill(Color.accentColor.opacity(0.12))
+            )
+            #if os(iOS)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+            #endif
         }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 4)
-        .background(
-            Capsule()
-                .fill(Color.accentColor.opacity(0.12))
-        )
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(count) active \(count == 1 ? "filter" : "filters"), Reset Filters")
+        .accessibilityHint("Clears all active filters")
+        .help("Clear all active filters")
     }
 
     // MARK: - Metadata Indexing Indicator
@@ -790,7 +779,7 @@ struct FilterCriteriaBarView: View {
         HStack(spacing: 4) {
             ProgressView()
                 .controlSize(.mini)
-            Text("Indexing... \(session.indexedExifCount)/\(session.totalExifTargetCount)")
+            Text("Indexing EXIF… \(session.indexedExifCount)/\(session.totalExifTargetCount)")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
         }
@@ -800,6 +789,8 @@ struct FilterCriteriaBarView: View {
             Capsule()
                 .fill(Color.secondary.opacity(0.08))
         )
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Indexing EXIF metadata, \(session.indexedExifCount) of \(session.totalExifTargetCount)")
         .help("Extracting EXIF metadata in background")
     }
 
@@ -825,23 +816,49 @@ struct FilterCriteriaBarView: View {
                 }
             }
         } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "arrow.up.arrow.down")
-                    .foregroundStyle(Color.secondary)
-                Text("\(session.sortOption.field.displayName) (\(session.sortOption.order.displayName))")
-                    .font(.caption.weight(.medium))
-                Image(systemName: "chevron.down")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(Color.secondary.opacity(0.1))
+            FilterPillLabel(
+                systemImage: "arrow.up.arrow.down",
+                iconColor: .secondary,
+                title: "\(session.sortOption.field.displayName) (\(session.sortOption.order.displayName))",
+                isActive: false
             )
         }
-        .buttonStyle(.plain)
-        .help("Sort visible MediaItems by Filename, Capture Date, or Star Rating")
+        .accessibilityLabel("Sort")
+        .accessibilityValue("\(session.sortOption.field.displayName), \(session.sortOption.order.displayName)")
+        .accessibilityHint("Changes item sort field and direction")
+        .help("Sort items by Filename, Capture Date, or Star Rating")
+    }
+}
+
+private struct FilterPillLabel: View {
+    let systemImage: String
+    let iconColor: Color
+    let title: String
+    let isActive: Bool
+    var activeFillColor: Color = Color.accentColor.opacity(0.15)
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: systemImage)
+                .foregroundStyle(iconColor)
+                .accessibilityHidden(true)
+            Text(title)
+                .font(.caption.weight(isActive ? .semibold : .regular))
+                .lineLimit(1)
+            Image(systemName: "chevron.down")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: 6)
+                .fill(isActive ? activeFillColor : Color.secondary.opacity(0.1))
+        )
+        #if os(iOS)
+        .frame(minHeight: 44)
+        .contentShape(Rectangle())
+        #endif
     }
 }
