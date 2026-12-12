@@ -330,10 +330,10 @@ struct MediaGridCellView: View, Equatable {
 
     @ViewBuilder
     private var metadataDeckView: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            // Row 1: Filename with middle truncation (and optional relative directory path in recursive SubfolderMode)
+        VStack(alignment: .center, spacing: 4) {
+            // Row 1: Centered basename with middle truncation (and optional relative directory path in recursive SubfolderMode)
             HStack(spacing: 4) {
-                Text(item.displayFileName)
+                Text(item.baseName)
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
@@ -347,6 +347,7 @@ struct MediaGridCellView: View, Equatable {
                         .truncationMode(.head)
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .center)
 
             // Row 2: Interactive curation toolbar
             curationToolbarView

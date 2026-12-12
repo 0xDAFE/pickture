@@ -1569,7 +1569,10 @@ struct FilmstripThumbnailCell: View, Equatable {
                             if item.isMediaPair {
                                 Text(item.badgeText)
                                     .font(.caption2.weight(.bold))
-                                    .padding(.horizontal, 4)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.55)
+                                    .allowsTightening(true)
+                                    .padding(.horizontal, isCompact ? 3 : 4)
                                     .padding(.vertical, 2)
                                     .background(.black.opacity(0.8), in: Capsule())
                                     .foregroundStyle(.yellow)
@@ -1586,7 +1589,8 @@ struct FilmstripThumbnailCell: View, Equatable {
                             thumbnailSyncBadge
                         }
                         .padding(.top, 3)
-                        .padding(.horizontal, (curation.colorLabel != .none) ? 8 : 3)
+                        .padding(.leading, (curation.colorLabel != .none) ? (isCompact ? 7 : 8) : 3)
+                        .padding(.trailing, 3)
 
                         Spacer()
 

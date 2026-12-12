@@ -177,6 +177,10 @@ struct PicktureToolbarContent: ToolbarContent {
             }
         }
         .pickerStyle(.segmented)
+        #if os(iOS)
+        .frame(minWidth: 92)
+        #endif
+        .fixedSize()
         .help("Switch between Grid View (G) and Filmstrip View (E or Space)")
     }
 
@@ -308,6 +312,18 @@ struct PicktureToolbarContent: ToolbarContent {
         }
 
         #if !os(macOS)
+        if session.viewMode == .filmstrip {
+            Divider()
+
+            Picker("Filmstrip Dock Position", selection: $session.filmstripDockPosition) {
+                ForEach(FilmstripDockPosition.allCases, id: \.self) { position in
+                    Text(position == .bottom ? "Bottom Dock" : "Right Dock").tag(position)
+                }
+            }
+        }
+
+        Divider()
+
         Button {
             isSettingsPresented = true
         } label: {
@@ -318,14 +334,9 @@ struct PicktureToolbarContent: ToolbarContent {
 
     @ViewBuilder
     private var filmstripControls: some View {
+        #if os(macOS)
         Menu {
-            Picker(
-                "Dock Position",
-                selection: Binding(
-                    get: { session.filmstripDockPosition },
-                    set: { session.setFilmstripDockPosition($0) }
-                )
-            ) {
+            Picker("Dock Position", selection: $session.filmstripDockPosition) {
                 ForEach(FilmstripDockPosition.allCases, id: \.self) { position in
                     Text(position == .bottom ? "Bottom Dock" : "Right Dock").tag(position)
                 }
@@ -338,6 +349,7 @@ struct PicktureToolbarContent: ToolbarContent {
             )
         }
         .help("Filmstrip thumbnail strip dock position")
+        #endif
 
         Button {
             session.toggleBorderTapNavigation()
@@ -361,7 +373,9 @@ struct PicktureToolbarContent: ToolbarContent {
         }
         .help("Swipe left or right to rate and advance")
 
-        undoSwipeButton
+        if session.isSwipeModeEnabled || session.canUndoSwipe {
+            undoSwipeButton
+        }
     }
 
     private func refreshFolder() {
@@ -423,19 +437,25 @@ struct SyncStateBadgeView: View {
                 if !isCompact {
                     Text(session.syncSummaryBadgeText)
                         .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 } else if session.conflictedItemsCount > 0 {
                     Text("\(session.conflictedItemsCount)")
                         .font(.caption2.weight(.bold))
+                        .lineLimit(1)
                 } else if session.syncSummaryState == .syncError {
                     if session.syncErrorItemsCount > 0 {
                         Text("\(session.syncErrorItemsCount)")
                             .font(.caption2.weight(.bold))
+                            .lineLimit(1)
                     }
                 } else if session.pendingWritesCount > 0 {
                     Text("\(session.pendingWritesCount)")
                         .font(.caption2.weight(.bold))
+                        .lineLimit(1)
                 }
             }
+            .fixedSize()
             .padding(.horizontal, isCompact ? 8 : 8)
             .padding(.vertical, 4)
             .background(
