@@ -10,19 +10,25 @@ actor ThumbnailQueueActor {
 
     private struct PendingRequest {
         let id: String
+        let token: UUID
         let execute: @Sendable () async -> Void
         let cancel: @Sendable () -> Void
     }
 
+    private struct ActiveTask {
+        let token: UUID
+        let task: Task<Void, Never>
+    }
+
     private var pendingQueue: [PendingRequest] = []
-    private var activeTasks: [String: Task<Void, Never>] = [:]
+    private var activeTasks: [String: ActiveTask] = [:]
 
     var pendingCount: Int {
         pendingQueue.count
     }
 
     init(maxConcurrentWorkers: Int = 4) {
-        self.maxConcurrentWorkers = maxConcurrentWorkers
+        self.maxConcurrentWorkers = max(1, maxConcurrentWorkers)
     }
 
     func setMaxConcurrentWorkers(_ count: Int) {
@@ -41,11 +47,17 @@ actor ThumbnailQueueActor {
         guard !Task.isCancelled else { return nil }
 
         cancel(id: id)
+        let token = UUID()
 
         return await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<T?, Never>) in
+                if Task.isCancelled {
+                    continuation.resume(returning: nil)
+                    return
+                }
                 let request = PendingRequest(
                     id: id,
+                    token: token,
                     execute: {
                         if Task.isCancelled {
                             continuation.resume(returning: nil)
@@ -64,7 +76,7 @@ actor ThumbnailQueueActor {
             }
         } onCancel: {
             Task {
-                await self.cancel(id: id)
+                await self.cancel(id: id, token: token)
             }
         }
     }
@@ -74,8 +86,19 @@ actor ThumbnailQueueActor {
             let removed = pendingQueue.remove(at: idx)
             removed.cancel()
         }
-        if let task = activeTasks.removeValue(forKey: id) {
-            task.cancel()
+        if let active = activeTasks.removeValue(forKey: id) {
+            active.task.cancel()
+        }
+    }
+
+    func cancel(id: String, token: UUID) {
+        if let idx = pendingQueue.firstIndex(where: { $0.id == id && $0.token == token }) {
+            let removed = pendingQueue.remove(at: idx)
+            removed.cancel()
+        }
+        if let active = activeTasks[id], active.token == token {
+            activeTasks.removeValue(forKey: id)
+            active.task.cancel()
         }
     }
 
@@ -84,16 +107,19 @@ actor ThumbnailQueueActor {
             let next = pendingQueue.removeFirst()
             activeWorkers += 1
             let itemID = next.id
+            let requestToken = next.token
 
             let workerTask = Task {
                 defer {
                     self.activeWorkers -= 1
-                    self.activeTasks.removeValue(forKey: itemID)
+                    if self.activeTasks[itemID]?.token == requestToken {
+                        self.activeTasks.removeValue(forKey: itemID)
+                    }
                     self.pump()
                 }
                 await next.execute()
             }
-            activeTasks[itemID] = workerTask
+            activeTasks[itemID] = ActiveTask(token: requestToken, task: workerTask)
         }
     }
 }
@@ -336,10 +362,10 @@ final class MediaPipeline {
             return decoded
         }
         guard !Task.isCancelled else { return nil }
-        let extracted = await self.heavyDecodeLimiter.withPermit { () -> PreviewExtractionResult? in
+        let extracted = (try? await self.heavyDecodeLimiter.withPermit { () -> PreviewExtractionResult? in
             guard !Task.isCancelled else { return nil }
             return await PreviewLoader.extractThumbnail(for: item, previewSource: previewSource, maxPixelSize: maxPixelSize)
-        }
+        }) ?? nil
         guard let extracted, !Task.isCancelled else {
             return nil
         }
@@ -355,10 +381,10 @@ final class MediaPipeline {
             return cached
         }
         guard !Task.isCancelled else { return nil }
-        let extracted = await self.heavyDecodeLimiter.withPermit { () -> PreviewExtractionResult? in
+        let extracted = (try? await self.heavyDecodeLimiter.withPermit { () -> PreviewExtractionResult? in
             guard !Task.isCancelled else { return nil }
             return await PreviewLoader.extractThumbnail(for: item, previewSource: previewSource, maxPixelSize: maxPixelSize)
-        }
+        }) ?? nil
         guard let extracted, !Task.isCancelled else {
             return nil
         }
@@ -379,10 +405,10 @@ final class MediaPipeline {
         }
         guard !Task.isCancelled else { return nil }
         let rawFile = item.mediaPair?.rawFile ?? item.primaryFile
-        let result = await self.heavyDecodeLimiter.withPermit { () -> (image: CGImage, data: Data)? in
+        let result = (try? await self.heavyDecodeLimiter.withPermit { () -> (image: CGImage, data: Data)? in
             guard !Task.isCancelled else { return nil }
             return PreviewLoader.extractFullRAW(from: rawFile.url)
-        }
+        }) ?? nil
         guard let result, !Task.isCancelled else { return nil }
         DecodedImageCache.shared.setImage(result.image, forKey: key)
         persistExtractedDataAsync(data: result.data, forKey: key)

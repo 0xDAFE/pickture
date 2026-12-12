@@ -130,6 +130,25 @@ nonisolated struct MediaItem: Identifiable, Hashable, Codable, Sendable {
     var hasRAWFile: Bool {
         mediaPair?.rawFile != nil || primaryFile.formatKind == .raw
     }
+
+    func accessibilitySummary(curation: CurationMetadata, syncState: SyncState) -> String {
+        var parts: [String] = [displayFileName]
+        if let pair = mediaPair {
+            parts.append("RAW+\(pair.rasterFile.fileExtension.uppercased()) pair")
+        } else {
+            parts.append(mediaTypeBadge)
+        }
+        let stars = curation.starRating.value
+        parts.append(stars == 1 ? "1 star" : "\(stars) stars")
+        parts.append(curation.pickFlag.displayName)
+        if curation.colorLabel != .none {
+            parts.append("\(curation.colorLabel.displayName) label")
+        }
+        if syncState != .synced {
+            parts.append(syncState.displayName)
+        }
+        return parts.joined(separator: ", ")
+    }
 }
 
 
@@ -145,6 +164,20 @@ nonisolated enum SubfolderMode: String, Codable, CaseIterable, Hashable, Sendabl
 nonisolated enum PreviewSource: String, Codable, CaseIterable, Hashable, Sendable {
     case preferRaster
     case preferRAW
+
+    var displayName: String {
+        switch self {
+        case .preferRaster: return "Raster (JPEG/HEIC)"
+        case .preferRAW: return "RAW Embedded Preview"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .preferRaster: return "Raster"
+        case .preferRAW: return "RAW"
+        }
+    }
 }
 
 nonisolated enum PreviewRepresentation: String, Codable, CaseIterable, Hashable, Sendable {
@@ -184,6 +217,14 @@ nonisolated enum PickFlag: String, Codable, CaseIterable, Hashable, Sendable {
     case unflagged
     case rejected
 
+    var displayName: String {
+        switch self {
+        case .picked: return "Picked"
+        case .unflagged: return "Unflagged"
+        case .rejected: return "Rejected"
+        }
+    }
+
     var xmpPickValue: Int {
         switch self {
         case .picked: return 1
@@ -202,6 +243,32 @@ nonisolated enum ColorLabel: String, Codable, CaseIterable, Hashable, Sendable {
     case blue
     case purple
     case grey
+
+    var displayName: String {
+        switch self {
+        case .none: return "None"
+        case .red: return "Red"
+        case .orange: return "Orange"
+        case .yellow: return "Yellow"
+        case .green: return "Green"
+        case .blue: return "Blue"
+        case .purple: return "Purple"
+        case .grey: return "Grey"
+        }
+    }
+
+    var shortBadgeText: String {
+        switch self {
+        case .none: return ""
+        case .red: return "R"
+        case .orange: return "O"
+        case .yellow: return "Y"
+        case .green: return "G"
+        case .blue: return "B"
+        case .purple: return "P"
+        case .grey: return "Gr"
+        }
+    }
 
     var photoshopUrgency: Int? {
         switch self {
@@ -250,6 +317,16 @@ nonisolated enum SyncState: String, Codable, CaseIterable, Hashable, Sendable {
     case pendingWrite
     case conflicted
     case syncError
+
+    var displayName: String {
+        switch self {
+        case .synced: return "Synced"
+        case .loading: return "Loading"
+        case .pendingWrite: return "Pending Write"
+        case .conflicted: return "Conflict"
+        case .syncError: return "Sync Error"
+        }
+    }
 }
 
 nonisolated struct ExifMetadata: Hashable, Codable, Sendable {

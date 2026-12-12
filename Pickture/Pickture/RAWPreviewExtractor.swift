@@ -155,7 +155,7 @@ public nonisolated enum RAWPreviewExtractor {
         }
         guard reader.initialBuffer.count >= 8 else { return nil }
 
-        let fileSize = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? UInt64)
+        let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize.map(UInt64.init)
             ?? (try? handle.seekToEnd())
             ?? 0
 

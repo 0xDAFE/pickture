@@ -130,12 +130,8 @@ public nonisolated enum StorageVolumeProfile: String, CaseIterable, Codable, Sen
     }
 }
 
-#if canImport(Darwin)
-import Darwin
-#endif
-
 /// Automatically inspects storage volume attributes (`volumeIsInternalKey`, `volumeIsLocalKey`, etc.)
-/// and Darwin statfs to determine the appropriate StorageVolumeProfile.
+/// to determine the appropriate StorageVolumeProfile.
 public nonisolated struct StorageVolumeDetector {
 
     public nonisolated struct VolumeAttributes: Sendable {
@@ -265,18 +261,6 @@ public nonisolated struct StorageVolumeDetector {
             attrs.volumeURLForRemounting = values.volumeURLForRemounting
             attrs.volumeMountFromLocation = values.volumeMountFromLocation
         }
-
-        // Query Darwin statfs
-        #if canImport(Darwin)
-        var stat = statfs()
-        if standardized.path.withCString({ statfs($0, &stat) }) == 0 {
-            attrs.statfsIsLocal = (stat.f_flags & UInt32(MNT_LOCAL)) != 0
-            let fsTypeName = withUnsafePointer(to: &stat.f_fstypename) { ptr in
-                String(cString: UnsafeRawPointer(ptr).assumingMemoryBound(to: CChar.self))
-            }
-            attrs.statfsFSTypeName = fsTypeName
-        }
-        #endif
 
         return attrs
     }

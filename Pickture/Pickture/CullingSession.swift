@@ -111,6 +111,7 @@ final class CullingSession: CullingInteractionTarget {
     private(set) var totalExifTargetCount: Int = 0
     private(set) var isCullingNavigating: Bool = false
     private var navigationIdleTask: Task<Void, Never>? = nil
+    private var prefetchNavigationTask: Task<Void, Never>? = nil
     private(set) var storageVolumeProfile: StorageVolumeProfile = .internalSSD
     var isHighSpeedLANOverrideEnabled: Bool = false {
         didSet {
@@ -620,7 +621,9 @@ final class CullingSession: CullingInteractionTarget {
             self?.isCullingNavigating = false
         }
 
-        Task {
+        prefetchNavigationTask?.cancel()
+        prefetchNavigationTask = Task {
+            guard !Task.isCancelled else { return }
             await coordinator.navigate(
                 selectedID: id,
                 visibleItems: currentVisible,
@@ -650,6 +653,14 @@ final class CullingSession: CullingInteractionTarget {
             await mediaPipeline.applyStorageVolumeProfile(profile, isHighSpeedLAN: highSpeed)
             await prefetchCoordinator.applyStorageVolumeProfile(profile, isHighSpeedLAN: highSpeed)
         }
+    }
+
+    private func applyActiveVolumeProfileAsync() async {
+        let profile = storageVolumeProfile
+        let highSpeed = isHighSpeedLANOverrideEnabled
+        metadataSyncEngine.setStorageVolumeProfile(profile, isHighSpeedLAN: highSpeed)
+        await mediaPipeline.applyStorageVolumeProfile(profile, isHighSpeedLAN: highSpeed)
+        await prefetchCoordinator.applyStorageVolumeProfile(profile, isHighSpeedLAN: highSpeed)
     }
 
     private func setupMetadataSyncEngineBindings() {
@@ -1056,10 +1067,9 @@ final class CullingSession: CullingInteractionTarget {
         isCullingNavigating = false
         navigationIdleTask?.cancel()
         navigationIdleTask = nil
+        prefetchNavigationTask?.cancel()
+        prefetchNavigationTask = nil
         DirectoryListingCache.shared.clear()
-        Task { @concurrent [mediaPipeline] in
-            await mediaPipeline.flushIndexImmediately()
-        }
         isDiscovering = false
         openFolderProgress = nil
         folderAccessService.stopAccessingCurrentFolder()
@@ -1117,15 +1127,20 @@ final class CullingSession: CullingInteractionTarget {
         let rootURL = currentFolderURL.standardizedFileURL
         let mode = self.subfolderMode
         let storeURL = self.storageRootURL
-        let discoveredItems = try await Task.detached(priority: .userInitiated) {
-            try MediaDiscovery.discoverItems(in: rootURL, mode: mode, storageRootURL: storeURL)
-        }.value
-        self.items = discoveredItems
-        initializeMetadata(for: self.items)
-        if !isSyncSuspended {
-            await flushPendingWrites()
+        do {
+            let discoveredItems = try await Task.detached(priority: .userInitiated) {
+                try MediaDiscovery.discoverItems(in: rootURL, mode: mode, storageRootURL: storeURL)
+            }.value
+            self.items = discoveredItems
+            initializeMetadata(for: self.items)
+            if !isSyncSuspended {
+                await flushPendingWrites()
+            }
+            startBackgroundExifPreloading(for: self.items)
+        } catch {
+            self.lastErrorMessage = error.localizedDescription
+            throw error
         }
-        startBackgroundExifPreloading(for: self.items)
     }
 
     func loadThumbnailImage(for item: MediaItem, maxPixelSize: Int = 360) async -> CGImage? {
@@ -1302,7 +1317,7 @@ final class CullingSession: CullingInteractionTarget {
         var hasSetCurrentFolder = false
 
         self.storageVolumeProfile = StorageVolumeDetector.detectProfile(for: resolvedURL)
-        applyActiveVolumeProfile()
+        await applyActiveVolumeProfileAsync()
 
         let stream = MediaDiscovery.streamDiscoveredItems(
             from: resolvedURL,
@@ -1411,16 +1426,21 @@ final class CullingSession: CullingInteractionTarget {
         let storeURL = self.storageRootURL
         self.isDiscovering = true
         defer { self.isDiscovering = false }
-        let discoveredItems = try await Task.detached(priority: .userInitiated) {
-            try MediaDiscovery.discoverItems(in: rootURL, mode: mode, storageRootURL: storeURL)
-        }.value
-        guard self.subfolderMode == mode, self.currentFolderURL == currentFolderURL else { return }
-        self.items = discoveredItems
-        initializeMetadata(for: self.items)
-        if !isSyncSuspended {
-            scheduleFlushPendingWrites()
+        do {
+            let discoveredItems = try await Task.detached(priority: .userInitiated) {
+                try MediaDiscovery.discoverItems(in: rootURL, mode: mode, storageRootURL: storeURL)
+            }.value
+            guard self.subfolderMode == mode, self.currentFolderURL == currentFolderURL else { return }
+            self.items = discoveredItems
+            initializeMetadata(for: self.items)
+            if !isSyncSuspended {
+                scheduleFlushPendingWrites()
+            }
+            startBackgroundExifPreloading(for: self.items)
+        } catch {
+            self.lastErrorMessage = error.localizedDescription
+            throw error
         }
-        startBackgroundExifPreloading(for: self.items)
     }
 
     func initializeMetadata(for items: [MediaItem]) {

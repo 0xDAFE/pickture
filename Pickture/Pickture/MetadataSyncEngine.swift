@@ -9,12 +9,18 @@ actor HydrationQueueActor {
 
     private struct PendingRequest {
         let id: String
+        let token: UUID
         let execute: @Sendable () async -> Void
         let cancel: @Sendable () -> Void
     }
 
+    private struct ActiveTask {
+        let token: UUID
+        let task: Task<Void, Never>
+    }
+
     private var pendingQueue: [PendingRequest] = []
-    private var activeTasks: [String: Task<Void, Never>] = [:]
+    private var activeTasks: [String: ActiveTask] = [:]
 
     init(maxConcurrentWorkers: Int = 4) {
         self.maxConcurrentWorkers = max(1, maxConcurrentWorkers)
@@ -44,11 +50,17 @@ actor HydrationQueueActor {
         guard !Task.isCancelled else { return nil }
 
         cancel(id: id)
+        let token = UUID()
 
         return await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<T?, Never>) in
+                if Task.isCancelled {
+                    continuation.resume(returning: nil)
+                    return
+                }
                 let request = PendingRequest(
                     id: id,
+                    token: token,
                     execute: {
                         if Task.isCancelled {
                             continuation.resume(returning: nil)
@@ -67,7 +79,7 @@ actor HydrationQueueActor {
             }
         } onCancel: {
             Task {
-                await self.cancel(id: id)
+                await self.cancel(id: id, token: token)
             }
         }
     }
@@ -77,8 +89,19 @@ actor HydrationQueueActor {
             let removed = pendingQueue.remove(at: idx)
             removed.cancel()
         }
-        if let task = activeTasks.removeValue(forKey: id) {
-            task.cancel()
+        if let active = activeTasks.removeValue(forKey: id) {
+            active.task.cancel()
+        }
+    }
+
+    func cancel(id: String, token: UUID) {
+        if let idx = pendingQueue.firstIndex(where: { $0.id == id && $0.token == token }) {
+            let removed = pendingQueue.remove(at: idx)
+            removed.cancel()
+        }
+        if let active = activeTasks[id], active.token == token {
+            activeTasks.removeValue(forKey: id)
+            active.task.cancel()
         }
     }
 
@@ -87,8 +110,8 @@ actor HydrationQueueActor {
             request.cancel()
         }
         pendingQueue.removeAll()
-        for (_, task) in activeTasks {
-            task.cancel()
+        for (_, active) in activeTasks {
+            active.task.cancel()
         }
         activeTasks.removeAll()
     }
@@ -98,16 +121,19 @@ actor HydrationQueueActor {
             let next = pendingQueue.removeFirst()
             activeWorkers += 1
             let itemID = next.id
+            let requestToken = next.token
 
             let workerTask = Task {
                 defer {
                     self.activeWorkers -= 1
-                    self.activeTasks.removeValue(forKey: itemID)
+                    if self.activeTasks[itemID]?.token == requestToken {
+                        self.activeTasks.removeValue(forKey: itemID)
+                    }
                     self.pump()
                 }
                 await next.execute()
             }
-            activeTasks[itemID] = workerTask
+            activeTasks[itemID] = ActiveTask(token: requestToken, task: workerTask)
         }
     }
 }
@@ -775,12 +801,7 @@ final class MetadataSyncEngine {
         guard let sidecarURL else {
             return .none
         }
-        let data: Data?
-        if let asyncData = await SidecarCodec.readData(from: sidecarURL) {
-            data = asyncData
-        } else {
-            data = try? Data(contentsOf: sidecarURL)
-        }
+        let data = SidecarCodec.readData(from: sidecarURL)
         guard let data else {
             return .none
         }

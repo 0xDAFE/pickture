@@ -104,10 +104,6 @@ nonisolated enum SidecarCodec {
 
     // MARK: - Safe Disk I/O & Invalidation Helpers
 
-    static func readData(from url: URL) async -> Data? {
-        try? Data(contentsOf: url)
-    }
-
     static func readData(from url: URL) -> Data? {
         try? Data(contentsOf: url)
     }
@@ -183,11 +179,9 @@ nonisolated enum SidecarCodec {
         let initialExists = fm.fileExists(atPath: url.path)
         var lastAttempt = attemptWrite(useReplacing: !initialExists)
 
-        if lastAttempt.error == nil {
+        guard let error = lastAttempt.error else {
             return url
         }
-
-        let error = lastAttempt.error!
         if isStaleOrMissingFileError(error) {
             // Progressive backoff with .forReplacing
             let retryDelays: [UInt64] = [50_000_000, 150_000_000]
