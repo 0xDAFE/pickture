@@ -29,11 +29,15 @@ struct PicktureToolbarContent: ToolbarContent {
     var body: some ToolbarContent {
         ToolbarItemGroup(placement: .primaryAction) {
             if effectiveHorizontalSizeClass == .compact {
-                if session.viewMode == .filmstrip && (session.isSwipeModeEnabled || session.canUndoSwipe) {
-                    undoSwipeButton
+                if session.currentFolderURL != nil {
+                    if session.viewMode == .filmstrip && (session.isSwipeModeEnabled || session.canUndoSwipe) {
+                        undoSwipeButton
+                    }
+                    viewModePicker
                 }
-                viewModePicker
-                syncStateBadge
+                if session.currentFolderURL != nil || session.syncSummaryState != .synced {
+                    syncStateBadge
+                }
                 moreMenu
             } else {
                 regularPrimaryToolbarItems
@@ -58,78 +62,73 @@ struct PicktureToolbarContent: ToolbarContent {
     @ViewBuilder
     private var moreMenu: some View {
         Menu("More", systemImage: "ellipsis.circle") {
-            if session.viewMode == .filmstrip {
-                Menu {
-                    Picker(
-                        "Dock Position",
-                        selection: Binding(
-                            get: { session.filmstripDockPosition },
-                            set: { session.setFilmstripDockPosition($0) }
-                        )
-                    ) {
-                        ForEach(FilmstripDockPosition.allCases, id: \.self) { position in
-                            Text(position == .bottom ? "Bottom Dock" : "Right Dock").tag(position)
+            if session.currentFolderURL != nil {
+                if session.viewMode == .filmstrip {
+                    Menu {
+                        Picker(
+                            "Dock Position",
+                            selection: Binding(
+                                get: { session.filmstripDockPosition },
+                                set: { session.setFilmstripDockPosition($0) }
+                            )
+                        ) {
+                            ForEach(FilmstripDockPosition.allCases, id: \.self) { position in
+                                Text(position == .bottom ? "Bottom Dock" : "Right Dock").tag(position)
+                            }
                         }
+                        .pickerStyle(.inline)
+                    } label: {
+                        Label(
+                            "Dock: \(session.filmstripDockPosition.displayName)",
+                            systemImage: session.filmstripDockPosition == .bottom ? "dock.rectangle" : "sidebar.right"
+                        )
                     }
-                    .pickerStyle(.inline)
-                } label: {
-                    Label(
-                        "Dock: \(session.filmstripDockPosition.displayName)",
-                        systemImage: session.filmstripDockPosition == .bottom ? "dock.rectangle" : "sidebar.right"
-                    )
+
+                    Button {
+                        session.toggleBorderTapNavigation()
+                    } label: {
+                        Label(
+                            session.isBorderTapNavigationEnabled ? "Edge Tap: On" : "Edge Tap: Off",
+                            systemImage: session.isBorderTapNavigationEnabled ? "hand.tap.fill" : "hand.tap"
+                        )
+                    }
+
+                    Button {
+                        session.toggleSwipeMode()
+                    } label: {
+                        Label(
+                            session.isSwipeModeEnabled ? "Swipe Culling: On" : "Swipe Culling: Off",
+                            systemImage: session.isSwipeModeEnabled ? "hand.draw.fill" : "hand.draw"
+                        )
+                    }
+
+                    Divider()
                 }
 
                 Button {
-                    session.toggleBorderTapNavigation()
+                    session.togglePreviewSource()
                 } label: {
                     Label(
-                        session.isBorderTapNavigationEnabled ? "Edge Tap: On" : "Edge Tap: Off",
-                        systemImage: session.isBorderTapNavigationEnabled ? "hand.tap.fill" : "hand.tap"
+                        "Preview: \(session.previewSource.shortLabel)",
+                        systemImage: "photo.stack"
                     )
                 }
 
-                Button {
-                    session.toggleSwipeMode()
-                } label: {
-                    Label(
-                        session.isSwipeModeEnabled ? "Swipe Culling: On" : "Swipe Culling: Off",
-                        systemImage: session.isSwipeModeEnabled ? "hand.draw.fill" : "hand.draw"
-                    )
+                autoAdvanceMenuButton
+
+                if session.storageVolumeProfile == .networkShare {
+                    Button {
+                        session.toggleHighSpeedLANOverride()
+                    } label: {
+                        Label(
+                            session.isHighSpeedLANOverrideEnabled ? "High-Speed LAN: On" : "High-Speed LAN: Off",
+                            systemImage: session.isHighSpeedLANOverrideEnabled ? "bolt.horizontal.fill" : "network"
+                        )
+                    }
                 }
 
                 Divider()
             }
-
-            Button {
-                session.togglePreviewSource()
-            } label: {
-                Label(
-                    "Preview: \(session.previewSource.shortLabel)",
-                    systemImage: "photo.stack"
-                )
-            }
-
-            Button {
-                session.toggleAutoAdvance()
-            } label: {
-                Label(
-                    session.isAutoAdvanceEnabled ? "Auto-Advance: On" : "Auto-Advance: Off",
-                    systemImage: session.isAutoAdvanceEnabled ? "forward.fill" : "forward"
-                )
-            }
-
-            if session.storageVolumeProfile == .networkShare {
-                Button {
-                    session.toggleHighSpeedLANOverride()
-                } label: {
-                    Label(
-                        session.isHighSpeedLANOverrideEnabled ? "High-Speed LAN: On" : "High-Speed LAN: Off",
-                        systemImage: session.isHighSpeedLANOverrideEnabled ? "bolt.horizontal.fill" : "network"
-                    )
-                }
-            }
-
-            Divider()
 
             Toggle("Include Subfolders", isOn: $session.isRecursiveSubfolderMode)
 
@@ -204,35 +203,57 @@ struct PicktureToolbarContent: ToolbarContent {
         .help("Undo Last Swipe (⌘Z)")
     }
 
+    @ViewBuilder
+    private var autoAdvanceLabel: some View {
+        Label(
+            session.isAutoAdvanceEnabled ? "Auto-Advance: On" : "Auto-Advance: Off",
+            systemImage: session.isAutoAdvanceEnabled ? "forward.fill" : "forward"
+        )
+    }
+
+    @ViewBuilder
+    private var autoAdvanceMenuButton: some View {
+        Button {
+            session.toggleAutoAdvance()
+        } label: {
+            autoAdvanceLabel
+        }
+        .help("Toggle Auto-Advance after rating (A)")
+    }
+
+    @ViewBuilder
+    private var autoAdvanceToolbarButton: some View {
+        Button {
+            session.toggleAutoAdvance()
+        } label: {
+            autoAdvanceLabel
+                .foregroundStyle(session.isAutoAdvanceEnabled ? Color.accentColor : Color.primary)
+        }
+        .help("Toggle Auto-Advance after rating (A)")
+    }
+
     // MARK: - Regular Toolbar Items
 
     @ViewBuilder
     private var regularPrimaryToolbarItems: some View {
-        viewModePicker
+        if session.currentFolderURL != nil {
+            viewModePicker
 
-        if session.viewMode == .filmstrip {
-            filmstripControls
+            if session.viewMode == .filmstrip {
+                filmstripControls
+            }
+
+            Button {
+                session.togglePreviewSource()
+            } label: {
+                Label(session.previewSource.shortLabel, systemImage: "photo.stack")
+            }
+            .help("Switch between Raster (JPEG/HEIC) and RAW preview (J)")
         }
 
-        Button {
-            session.togglePreviewSource()
-        } label: {
-            Label(session.previewSource.shortLabel, systemImage: "photo.stack")
+        if session.currentFolderURL != nil || session.syncSummaryState != .synced {
+            syncStateBadge
         }
-        .help("Switch between Raster (JPEG/HEIC) and RAW preview (J)")
-
-        Button {
-            session.toggleAutoAdvance()
-        } label: {
-            Label(
-                session.isAutoAdvanceEnabled ? "Auto-Advance: On" : "Auto-Advance: Off",
-                systemImage: session.isAutoAdvanceEnabled ? "forward.fill" : "forward"
-            )
-            .foregroundStyle(session.isAutoAdvanceEnabled ? Color.accentColor : Color.primary)
-        }
-        .help("Toggle Auto-Advance after rating (A)")
-
-        syncStateBadge
     }
 
     @ViewBuilder
@@ -311,6 +332,12 @@ struct PicktureToolbarContent: ToolbarContent {
             #endif
         }
 
+        if session.currentFolderURL != nil && session.viewMode == .grid {
+            Divider()
+
+            autoAdvanceMenuButton
+        }
+
         #if !os(macOS)
         if session.viewMode == .filmstrip {
             Divider()
@@ -372,6 +399,8 @@ struct PicktureToolbarContent: ToolbarContent {
             .foregroundStyle(session.isSwipeModeEnabled ? Color.accentColor : Color.primary)
         }
         .help("Swipe left or right to rate and advance")
+
+        autoAdvanceToolbarButton
 
         if session.isSwipeModeEnabled || session.canUndoSwipe {
             undoSwipeButton
