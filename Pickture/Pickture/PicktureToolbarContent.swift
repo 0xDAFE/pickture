@@ -29,27 +29,31 @@ struct PicktureToolbarContent: ToolbarContent {
     var body: some ToolbarContent {
         ToolbarItemGroup(placement: .primaryAction) {
             if effectiveHorizontalSizeClass == .compact {
-                filterMenu
+                if session.viewMode == .filmstrip && (session.isSwipeModeEnabled || session.canUndoSwipe) {
+                    undoSwipeButton
+                }
                 viewModePicker
                 syncStateBadge
                 moreMenu
             } else {
-                regularToolbarItems
+                regularPrimaryToolbarItems
             }
+        }
+
+        if effectiveHorizontalSizeClass != .compact {
+            #if os(macOS)
+            ToolbarItem(placement: .secondaryAction) {
+                workspaceMenu
+            }
+            #else
+            ToolbarItemGroup(placement: .secondaryAction) {
+                workspaceMenuItems
+            }
+            #endif
         }
     }
 
     // MARK: - Compact Menus
-
-    @ViewBuilder
-    private var filterMenu: some View {
-        Menu {
-            Toggle("Subfolder Mode", isOn: $session.isRecursiveSubfolderMode)
-        } label: {
-            Label("Filter", systemImage: "line.3.horizontal.decrease.circle")
-        }
-        .help("Filter and subfolder options")
-    }
 
     @ViewBuilder
     private var moreMenu: some View {
@@ -79,7 +83,7 @@ struct PicktureToolbarContent: ToolbarContent {
                     session.toggleBorderTapNavigation()
                 } label: {
                     Label(
-                        session.isBorderTapNavigationEnabled ? "Border Tap: On" : "Border Tap: Off",
+                        session.isBorderTapNavigationEnabled ? "Edge Tap: On" : "Edge Tap: Off",
                         systemImage: session.isBorderTapNavigationEnabled ? "hand.tap.fill" : "hand.tap"
                     )
                 }
@@ -88,18 +92,29 @@ struct PicktureToolbarContent: ToolbarContent {
                     session.toggleSwipeMode()
                 } label: {
                     Label(
-                        session.isSwipeModeEnabled ? "SwipeMode: On" : "SwipeMode: Off",
+                        session.isSwipeModeEnabled ? "Swipe Culling: On" : "Swipe Culling: Off",
                         systemImage: session.isSwipeModeEnabled ? "hand.draw.fill" : "hand.draw"
                     )
                 }
+
+                Divider()
             }
 
             Button {
                 session.togglePreviewSource()
             } label: {
                 Label(
-                    session.previewSource == .preferRaster ? "Raster" : "RAW",
+                    "Preview: \(session.previewSource.shortLabel)",
                     systemImage: "photo.stack"
+                )
+            }
+
+            Button {
+                session.toggleAutoAdvance()
+            } label: {
+                Label(
+                    session.isAutoAdvanceEnabled ? "Auto-Advance: On" : "Auto-Advance: Off",
+                    systemImage: session.isAutoAdvanceEnabled ? "forward.fill" : "forward"
                 )
             }
 
@@ -114,20 +129,32 @@ struct PicktureToolbarContent: ToolbarContent {
                 }
             }
 
+            Divider()
+
+            Toggle("Include Subfolders", isOn: $session.isRecursiveSubfolderMode)
+
             Button {
-                session.toggleAutoAdvance()
+                refreshFolder()
             } label: {
-                Label(
-                    session.isAutoAdvanceEnabled ? "Auto-Advance: On" : "Auto-Advance: Off",
-                    systemImage: session.isAutoAdvanceEnabled ? "forward.fill" : "forward"
-                )
+                Label("Refresh Folder", systemImage: "arrow.clockwise")
             }
+            .disabled(session.currentFolderURL == nil || session.isDiscovering)
+
+            Button {
+                isFolderImporterPresented = true
+            } label: {
+                Label("Open Folder…", systemImage: "folder.badge.plus")
+            }
+
+            #if !os(macOS)
+            Divider()
 
             Button {
                 isSettingsPresented = true
             } label: {
                 Label("Settings", systemImage: "gearshape")
             }
+            #endif
         }
         .help("More session options")
     }
@@ -138,19 +165,19 @@ struct PicktureToolbarContent: ToolbarContent {
     private var viewModePicker: some View {
         Picker("View Mode", selection: $session.viewMode) {
             if effectiveHorizontalSizeClass == .compact {
-                Image(systemName: "square.grid.3x3")
-                    .accessibilityLabel("Grid")
+                Label("Grid", systemImage: "square.grid.3x3")
+                    .labelStyle(.iconOnly)
                     .tag(ViewMode.grid)
-                Image(systemName: "rectangle.split.3x1")
-                    .accessibilityLabel("Filmstrip")
+                Label("Filmstrip", systemImage: "rectangle.split.3x1")
+                    .labelStyle(.iconOnly)
                     .tag(ViewMode.filmstrip)
             } else {
-                Label("Grid (G)", systemImage: "square.grid.3x3").tag(ViewMode.grid)
-                Label("Filmstrip (E)", systemImage: "rectangle.split.3x1").tag(ViewMode.filmstrip)
+                Label("Grid", systemImage: "square.grid.3x3").tag(ViewMode.grid)
+                Label("Filmstrip", systemImage: "rectangle.split.3x1").tag(ViewMode.filmstrip)
             }
         }
         .pickerStyle(.segmented)
-        .help("Toggle between Grid View (G) and Filmstrip View (E or Space)")
+        .help("Switch between Grid View (G) and Filmstrip View (E or Space)")
     }
 
     @ViewBuilder
@@ -161,10 +188,22 @@ struct PicktureToolbarContent: ToolbarContent {
         )
     }
 
+    @ViewBuilder
+    private var undoSwipeButton: some View {
+        Button {
+            session.undoLastSwipe()
+        } label: {
+            Label("Undo", systemImage: "arrow.uturn.backward")
+        }
+        .disabled(!session.canUndoSwipe)
+        .accessibilityLabel("Undo Last Swipe")
+        .help("Undo Last Swipe (⌘Z)")
+    }
+
     // MARK: - Regular Toolbar Items
 
     @ViewBuilder
-    private var regularToolbarItems: some View {
+    private var regularPrimaryToolbarItems: some View {
         viewModePicker
 
         if session.viewMode == .filmstrip {
@@ -174,25 +213,9 @@ struct PicktureToolbarContent: ToolbarContent {
         Button {
             session.togglePreviewSource()
         } label: {
-            Label(
-                session.previewSource == .preferRaster ? "Raster" : "RAW",
-                systemImage: "photo.stack"
-            )
+            Label(session.previewSource.shortLabel, systemImage: "photo.stack")
         }
-        .help("Toggle PreviewSource (PreferRaster ↔ PreferRAW) (J)")
-
-        if session.storageVolumeProfile == .networkShare {
-            Button {
-                session.toggleHighSpeedLANOverride()
-            } label: {
-                Label(
-                    session.isHighSpeedLANOverrideEnabled ? "High-Speed LAN" : "LAN Throttled",
-                    systemImage: session.isHighSpeedLANOverrideEnabled ? "bolt.horizontal.fill" : "network"
-                )
-                .foregroundStyle(session.isHighSpeedLANOverrideEnabled ? Color.accentColor : Color.secondary)
-            }
-            .help(session.isHighSpeedLANOverrideEnabled ? "High-Speed LAN Mode active (4 concurrent workers)" : "Network share throttled (2 concurrent workers). Click to enable High-Speed LAN mode.")
-        }
+        .help("Switch between Raster (JPEG/HEIC) and RAW preview (J)")
 
         Button {
             session.toggleAutoAdvance()
@@ -205,22 +228,46 @@ struct PicktureToolbarContent: ToolbarContent {
         }
         .help("Toggle Auto-Advance after rating (A)")
 
+        syncStateBadge
+    }
+
+    @ViewBuilder
+    private var workspaceMenu: some View {
+        Menu {
+            workspaceMenuItems
+        } label: {
+            Label("Workspace", systemImage: "folder.badge.gearshape")
+        }
+        .help("Folder and workspace options")
+    }
+
+    @ViewBuilder
+    private var workspaceMenuItems: some View {
         Button {
             isFolderImporterPresented = true
         } label: {
-            Label("Open Folder", systemImage: "folder.badge.plus")
+            Label("Open Folder…", systemImage: "folder.badge.plus")
         }
 
         Button {
-            Task {
-                try? await session.refreshFolder()
-            }
+            refreshFolder()
         } label: {
-            Label("Refresh", systemImage: "arrow.clockwise")
+            Label("Refresh Folder", systemImage: "arrow.clockwise")
         }
-        .help("Refresh Folder and re-check sidecars")
+        .disabled(session.currentFolderURL == nil || session.isDiscovering)
+        .help("Refresh folder and re-check sidecars (⌘R)")
 
-        syncStateBadge
+        Button {
+            toggleSubfolderMode()
+        } label: {
+            Label(
+                session.subfolderMode == .recursive ? "Include Subfolders: On" : "Include Subfolders: Off",
+                systemImage: session.subfolderMode == .recursive
+                    ? "folder.fill.badge.gearshape"
+                    : "folder"
+            )
+        }
+        .help("Include photos and videos in subfolders")
 
         Menu {
             if session.recentFolders.isEmpty {
@@ -236,25 +283,37 @@ struct PicktureToolbarContent: ToolbarContent {
             Label("Recent Folders", systemImage: "clock.arrow.circlepath")
         }
 
-        Button {
-            Task {
-                try? await session.toggleSubfolderMode()
+        if session.storageVolumeProfile == .networkShare {
+            Button {
+                session.toggleHighSpeedLANOverride()
+            } label: {
+                Label(
+                    session.isHighSpeedLANOverrideEnabled ? "High-Speed LAN: On" : "High-Speed LAN: Off",
+                    systemImage: session.isHighSpeedLANOverrideEnabled ? "bolt.horizontal.fill" : "network"
+                )
             }
-        } label: {
-            Label(
-                session.subfolderMode == .recursive ? "Subfolders: On" : "Subfolders: Off",
-                systemImage: session.subfolderMode == .recursive
-                    ? "folder.fill.badge.gearshape"
-                    : "folder"
+            #if os(iOS)
+            .help(
+                session.isHighSpeedLANOverrideEnabled
+                    ? "High-Speed LAN mode active (4 concurrent workers)"
+                    : "Network share throttled (2 concurrent workers). Tap to enable High-Speed LAN mode (4 workers)."
             )
+            #else
+            .help(
+                session.isHighSpeedLANOverrideEnabled
+                    ? "High-Speed LAN mode active (4 concurrent workers)"
+                    : "Network share throttled (2 concurrent workers). Click to enable High-Speed LAN mode (4 workers)."
+            )
+            #endif
         }
-        .help("Toggle recursive Subfolder Mode")
 
+        #if !os(macOS)
         Button {
             isSettingsPresented = true
         } label: {
             Label("Settings", systemImage: "gearshape")
         }
+        #endif
     }
 
     @ViewBuilder
@@ -284,36 +343,50 @@ struct PicktureToolbarContent: ToolbarContent {
             session.toggleBorderTapNavigation()
         } label: {
             Label(
-                session.isBorderTapNavigationEnabled ? "Border Tap: On" : "Border Tap: Off",
+                session.isBorderTapNavigationEnabled ? "Edge Tap: On" : "Edge Tap: Off",
                 systemImage: session.isBorderTapNavigationEnabled ? "hand.tap.fill" : "hand.tap"
             )
             .foregroundStyle(session.isBorderTapNavigationEnabled ? Color.accentColor : Color.secondary)
         }
-        .help("Toggle BorderTapNavigation edge touch zones")
+        .help("Tap left or right edge to navigate")
 
         Button {
             session.toggleSwipeMode()
         } label: {
             Label(
-                session.isSwipeModeEnabled ? "SwipeMode: On" : "SwipeMode: Off",
+                session.isSwipeModeEnabled ? "Swipe Culling: On" : "Swipe Culling: Off",
                 systemImage: session.isSwipeModeEnabled ? "hand.draw.fill" : "hand.draw"
             )
             .foregroundStyle(session.isSwipeModeEnabled ? Color.accentColor : Color.primary)
         }
-        .help("Toggle SwipeMode Culling (Swipe left/right to cull)")
+        .help("Swipe left or right to rate and advance")
 
-        Button {
-            session.undoLastSwipe()
-        } label: {
-            Label("Undo Swipe", systemImage: "arrow.uturn.backward")
+        undoSwipeButton
+    }
+
+    private func refreshFolder() {
+        Task {
+            do {
+                try await session.refreshFolder()
+            } catch {
+                session.lastErrorMessage = error.localizedDescription
+            }
         }
-        .keyboardShortcut("z", modifiers: .command)
-        .disabled(!session.canUndoSwipe)
-        .help("Undo Last Swipe (⌘Z)")
+    }
+
+    private func toggleSubfolderMode() {
+        Task {
+            do {
+                try await session.toggleSubfolderMode()
+            } catch {
+                session.lastErrorMessage = error.localizedDescription
+            }
+        }
     }
 }
 
 struct SyncStateBadgeView: View {
+    @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
     @Bindable var session: CullingSession
     var isCompact: Bool
     @State private var isErrorPopoverPresented: Bool = false
@@ -363,35 +436,102 @@ struct SyncStateBadgeView: View {
                         .font(.caption2.weight(.bold))
                 }
             }
-            .padding(.horizontal, isCompact ? 6 : 8)
+            .padding(.horizontal, isCompact ? 8 : 8)
             .padding(.vertical, 4)
             .background(
                 Capsule()
-                    .fill(
-                        session.syncSummaryState == .conflicted
-                            ? Color.orange.opacity(0.2)
-                            : (session.syncSummaryState == .syncError ? Color.red.opacity(0.15) : Color.secondary.opacity(0.12))
-                    )
+                    .fill(badgeBackgroundColor)
             )
+            .overlay(
+                Capsule()
+                    .strokeBorder(badgeStrokeColor, lineWidth: differentiateWithoutColor ? 1.5 : 0)
+            )
+            #if os(iOS)
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
+            #endif
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(syncBadgeHelpText)
+        .accessibilityLabel(syncBadgeAccessibilityLabel)
+        .accessibilityHint(syncBadgeAccessibilityHint)
         .help(syncBadgeHelpText)
         .popover(isPresented: $isErrorPopoverPresented) {
             syncErrorPopover
         }
     }
 
-    private var syncBadgeHelpText: String {
+    private var badgeBackgroundColor: Color {
         switch session.syncSummaryState {
         case .conflicted:
-            return "Sync Conflicts — Click to resolve conflicts"
+            return Color.orange.opacity(0.2)
         case .syncError:
-            return "Sync Error — Click for details and retry"
-        case .pendingWrite:
-            return "Pending Writes — Click to flush pending writes"
+            return Color.red.opacity(0.15)
+        case .pendingWrite, .loading, .synced:
+            return Color.secondary.opacity(0.12)
+        }
+    }
+
+    private var badgeStrokeColor: Color {
+        switch session.syncSummaryState {
+        case .conflicted, .pendingWrite:
+            return Color.orange
+        case .syncError:
+            return Color.red
+        case .synced:
+            return Color.green
         case .loading:
-            return "Syncing..."
+            return Color.secondary
+        }
+    }
+
+    private var syncBadgeAccessibilityLabel: String {
+        switch session.syncSummaryState {
+        case .conflicted:
+            let count = session.conflictedItemsCount
+            return "\(count) sync conflict\(count == 1 ? "" : "s")"
+        case .syncError:
+            let count = session.syncErrorItemsCount
+            return count > 0
+                ? "\(count) sync error\(count == 1 ? "" : "s")"
+                : "Sync error"
+        case .pendingWrite:
+            let count = session.pendingWritesCount
+            return "\(count) pending write\(count == 1 ? "" : "s")"
+        case .loading:
+            return "Syncing metadata"
+        case .synced:
+            return "All changes saved"
+        }
+    }
+
+    private var syncBadgeAccessibilityHint: String {
+        switch session.syncSummaryState {
+        case .conflicted:
+            return "Opens conflict resolution"
+        case .syncError:
+            return "Shows error details and retry option"
+        case .pendingWrite:
+            return "Flushes pending writes to disk"
+        case .loading, .synced:
+            return ""
+        }
+    }
+
+    private var syncBadgeHelpText: String {
+        #if os(iOS)
+        let verb = "Tap"
+        #else
+        let verb = "Click"
+        #endif
+        switch session.syncSummaryState {
+        case .conflicted:
+            return "Sync Conflicts — \(verb) to resolve conflicts"
+        case .syncError:
+            return "Sync Error — \(verb) for details and retry"
+        case .pendingWrite:
+            return "Pending Writes — \(verb) to flush pending writes"
+        case .loading:
+            return "Syncing…"
         case .synced:
             return "Sync Status — All changes saved"
         }
@@ -404,6 +544,7 @@ struct SyncStateBadgeView: View {
                 Image(systemName: "exclamationmark.circle.fill")
                     .foregroundStyle(.red)
                     .font(.title3)
+                    .accessibilityHidden(true)
                 Text("Sync Error")
                     .font(.headline)
             }
@@ -418,9 +559,15 @@ struct SyncStateBadgeView: View {
                     .foregroundStyle(.primary)
             }
 
+            #if os(iOS)
             Text("If using a network share, disconnecting and reconnecting the server in the Files app may help restore write access.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            #else
+            Text("If using a network share, disconnecting and reconnecting the server in Finder may help restore write access.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            #endif
 
             HStack {
                 Spacer()

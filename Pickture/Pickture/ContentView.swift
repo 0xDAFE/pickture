@@ -12,7 +12,12 @@ import UniformTypeIdentifiers
 
 struct ContentView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #if os(macOS)
+    @Environment(\.openSettings) private var openSettings
+    #endif
     @Bindable var session: CullingSession
+    let openFolderRequestID: Int
+    let closeFolderRequestID: Int
     /// Intentional one-time state seed: on compact screens (iPhone / Slide Over), the app
     /// always launches anchored to the sidebar (.sidebar) per ADR 0004.
     @State private var preferredCompactColumn: NavigationSplitViewColumn = .sidebar
@@ -20,9 +25,16 @@ struct ContentView: View {
     @State private var isSettingsPresented = false
     @State private var isCloseConfirmationPresented = false
     @State private var pendingWritesCountForClose = 0
+    @FocusState private var isWorkspaceFocused: Bool
 
-    init(session: CullingSession) {
+    init(
+        session: CullingSession,
+        openFolderRequestID: Int = 0,
+        closeFolderRequestID: Int = 0
+    ) {
         self.session = session
+        self.openFolderRequestID = openFolderRequestID
+        self.closeFolderRequestID = closeFolderRequestID
     }
 
     var body: some View {
@@ -71,13 +83,60 @@ struct ContentView: View {
             }
             Button("Keep Waiting", role: .cancel) {}
         } message: {
-            Text("\(pendingWritesCountForClose) pending write\(pendingWritesCountForClose == 1 ? "" : "s") have not finished syncing to disk. If you close now, curation metadata changes are safely preserved in the local journal and will sync when you reopen this folder.")
+            Text("\(pendingWritesCountForClose) pending change\(pendingWritesCountForClose == 1 ? "" : "s") haven't finished saving to disk. Your ratings and flags are saved locally and will sync when you reopen this folder.")
         }
+        #if !os(macOS)
         .sheet(isPresented: $isSettingsPresented) {
             SettingsSheetView(session: session)
         }
+        #else
+        .onChange(of: isSettingsPresented) { _, newValue in
+            if newValue {
+                isSettingsPresented = false
+                openSettings()
+            }
+        }
+        #endif
         .sheet(isPresented: $session.isConflictSheetPresented) {
             ConflictResolutionSheetView(session: session)
+        }
+        .onChange(of: openFolderRequestID) { _, _ in
+            isFolderImporterPresented = true
+        }
+        .onChange(of: closeFolderRequestID) { _, _ in
+            if session.currentFolderURL != nil {
+                handleCloseFolder(force: false)
+            }
+        }
+        .onChange(of: isSettingsPresented) { _, newValue in
+            if !newValue && !session.isSearchFieldFocused {
+                isWorkspaceFocused = true
+            }
+        }
+        .onChange(of: session.isConflictSheetPresented) { _, newValue in
+            if !newValue && !session.isSearchFieldFocused {
+                isWorkspaceFocused = true
+            }
+        }
+        .onChange(of: isFolderImporterPresented) { _, newValue in
+            if !newValue && !session.isSearchFieldFocused {
+                isWorkspaceFocused = true
+            }
+        }
+        .onChange(of: session.isSearchFieldFocused) { _, newValue in
+            if !newValue {
+                isWorkspaceFocused = true
+            }
+        }
+        .onChange(of: session.currentFolderURL) { _, newURL in
+            if newURL != nil && !session.isSearchFieldFocused {
+                isWorkspaceFocused = true
+            }
+        }
+        .onChange(of: session.viewMode) { _, _ in
+            if !session.isSearchFieldFocused {
+                isWorkspaceFocused = true
+            }
         }
     }
 
@@ -131,6 +190,11 @@ struct ContentView: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel(
+                        session.openFolderProgress.map { "Discovering files, \(Int($0 * 100)) percent" }
+                            ?? "Discovering files"
+                    )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     emptyFolderView
@@ -148,8 +212,15 @@ struct ContentView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .focusable()
-        .focusEffectDisabled()
+        .background {
+            // Isolate focusable key-capture target in the background so .focusEffectDisabled()
+            // does not strip focus rings from interactive controls for Full Keyboard Access users.
+            Color.clear
+                .focusable()
+                .focused($isWorkspaceFocused)
+                .focusEffectDisabled()
+        }
+        .defaultFocus($isWorkspaceFocused, true)
         .onKeyPress(phases: .down) { press in
             // When search field is focused, do not intercept single-key curation shortcuts
             if session.isSearchFieldFocused {
@@ -161,8 +232,24 @@ struct ContentView: View {
                 return .ignored
             }
 
-            if press.modifiers.contains(.command) && press.characters.lowercased() == "z" {
-                if session.undoLastSwipe() { return .handled }
+            if press.modifiers == .command && press.characters.lowercased() == "z" {
+                return session.undoLastSwipe() ? .handled : .ignored
+            }
+            if press.modifiers == .command && press.characters.lowercased() == "f" {
+                if session.currentFolderURL != nil && !session.items.isEmpty {
+                    session.isSearchFieldFocused = true
+                    return .handled
+                }
+                return .ignored
+            }
+
+            guard press.modifiers.intersection([.command, .control, .option]).isEmpty else {
+                return .ignored
+            }
+
+            if press.key == .return && session.viewMode == .grid && session.selectedItemID != nil {
+                session.setViewMode(.filmstrip)
+                return .handled
             }
             if session.handleShortcutKey(press.characters) {
                 return .handled
@@ -194,18 +281,22 @@ struct ContentView: View {
 
     private var emptyFolderView: some View {
         ContentUnavailableView {
-            Label("No MediaItems Found", systemImage: "photo.on.rectangle.angled")
+            Label("No Photos or Videos Found", systemImage: "photo.on.rectangle.angled")
         } description: {
             Text(
                 session.subfolderMode == .immediate
-                    ? "No supported RAW, raster, or video files in this folder. Try enabling Subfolder Mode to scan subdirectories."
-                    : "No supported RAW, raster, or video files were found in this folder or its subdirectories."
+                    ? "No supported RAW, image, or video files in this folder. Try enabling Include Subfolders to scan subdirectories."
+                    : "No supported RAW, image, or video files were found in this folder or its subdirectories."
             )
         } actions: {
             if session.subfolderMode == .immediate {
-                Button("Enable Subfolder Mode") {
+                Button("Include Subfolders") {
                     Task {
-                        try? await session.setSubfolderMode(.recursive)
+                        do {
+                            try await session.setSubfolderMode(.recursive)
+                        } catch {
+                            session.lastErrorMessage = error.localizedDescription
+                        }
                     }
                 }
                 .buttonStyle(.borderedProminent)
@@ -218,7 +309,7 @@ struct ContentView: View {
 
     private var noMatchingItemsView: some View {
         ContentUnavailableView {
-            Label("No Matching MediaItems", systemImage: "line.3.horizontal.decrease.circle")
+            Label("No Matching Items", systemImage: "line.3.horizontal.decrease.circle")
         } description: {
             Text("No items match your active filter criteria. Try adjusting or resetting filters.")
         } actions: {

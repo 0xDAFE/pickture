@@ -5,6 +5,8 @@ struct EmptyWorkspaceView: View {
     var explicitRecentFolders: [RecentFolder]?
     @Binding var isFolderImporterPresented: Bool
     let onReopenRecentFolder: (RecentFolder) -> Void
+    @ScaledMetric(relativeTo: .largeTitle) private var heroIconSize: CGFloat = 48
+    @State private var hoveredFolderID: String?
 
     init(
         session: CullingSession,
@@ -37,11 +39,12 @@ struct EmptyWorkspaceView: View {
             VStack(spacing: 24) {
                 VStack(spacing: 10) {
                     Image(systemName: "photo.stack.fill")
-                        .font(.system(size: 48))
+                        .font(.system(size: min(heroIconSize, 88)))
                         .foregroundStyle(.tint)
+                        .accessibilityHidden(true)
                     Text("Open a Folder to Start Culling")
                         .font(.title2.weight(.semibold))
-                    Text("Select a local folder, SD card, or network share (NAS/SMB) in Files.app. RAW + JPEG/HEIC files in the same directory are paired into a single MediaPair automatically.")
+                    Text("Choose a local folder, SD card, or network share (NAS/SMB). Matching RAW and JPEG/HEIC files in the same folder are automatically paired.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -52,7 +55,7 @@ struct EmptyWorkspaceView: View {
                 Button {
                     isFolderImporterPresented = true
                 } label: {
-                    Label("Open Folder in Files…", systemImage: "folder.badge.plus")
+                    Label("Open Folder…", systemImage: "folder.badge.plus")
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
                 }
@@ -72,6 +75,7 @@ struct EmptyWorkspaceView: View {
                                     Image(systemName: "folder.fill")
                                         .font(.title3)
                                         .foregroundStyle(.tint)
+                                        .accessibilityHidden(true)
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(recent.name)
                                             .font(.body.weight(.medium))
@@ -85,14 +89,33 @@ struct EmptyWorkspaceView: View {
                                     Image(systemName: "chevron.right")
                                         .font(.caption)
                                         .foregroundStyle(.tertiary)
+                                        .accessibilityHidden(true)
                                 }
                                 .padding(12)
                                 .background(
                                     RoundedRectangle(cornerRadius: 10)
-                                        .fill(.quaternary.opacity(0.4))
+                                        .fill(
+                                            hoveredFolderID == recent.id
+                                                ? AnyShapeStyle(.quaternary.opacity(0.7))
+                                                : AnyShapeStyle(.quaternary.opacity(0.4))
+                                        )
                                 )
+                                .contentShape(RoundedRectangle(cornerRadius: 10))
+                                #if os(iOS)
+                                .hoverEffect(.highlight)
+                                #endif
                             }
                             .buttonStyle(.plain)
+                            .accessibilityElement(children: .combine)
+                            .accessibilityLabel("\(recent.name), \(recent.displayPath)")
+                            .accessibilityHint("Opens this folder")
+                            .onHover { hovering in
+                                if hovering {
+                                    hoveredFolderID = recent.id
+                                } else if hoveredFolderID == recent.id {
+                                    hoveredFolderID = nil
+                                }
+                            }
                         }
                     }
                     .frame(maxWidth: 500)
