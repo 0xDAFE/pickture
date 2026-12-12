@@ -25,7 +25,6 @@ struct MediaGridCellView: View, Equatable {
     @State private var isHovered = false
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @ScaledMetric(relativeTo: .caption) private var scaledDeckReference: CGFloat = 48.0
 
@@ -103,6 +102,13 @@ struct MediaGridCellView: View, Equatable {
                     isSelected: isSelected,
                     isConflicted: syncState == .conflicted,
                     nextColorLabel: nextColorLabel,
+                    onPrimaryAction: {
+                        if syncState == .conflicted {
+                            onResolveConflict?()
+                        } else {
+                            onSelect?()
+                        }
+                    },
                     onDoubleClick: onDoubleClick,
                     onResolveConflict: onResolveConflict,
                     onCurationAction: onCurationAction
@@ -249,8 +255,8 @@ struct MediaGridCellView: View, Equatable {
 
     @ViewBuilder
     private var formatBadgeView: some View {
-        if let pair = item.mediaPair {
-            Text("RAW+\(pair.rasterFile.fileExtension.uppercased())")
+        if item.isMediaPair {
+            Text(item.badgeText)
                 .font(.caption2.weight(.bold))
                 .padding(.horizontal, 6)
                 .padding(.vertical, 3)
@@ -488,32 +494,8 @@ struct MediaGridCellView: View, Equatable {
         .help("Assign Color Label")
     }
 
-    @ViewBuilder
     private var colorLabelIndicator: some View {
-        if curation.colorLabel == .none {
-            Image(systemName: "tag")
-                .font(.caption2)
-                .foregroundStyle(.secondary.opacity(0.65))
-        } else if differentiateWithoutColor {
-            Text(curation.colorLabel.shortBadgeText)
-                .font(.caption2.weight(.bold))
-                .foregroundStyle(curation.colorLabel == .yellow ? .black : .white)
-                .padding(.horizontal, 4)
-                .padding(.vertical, 1)
-                .background(curation.colorLabel.displayColor, in: Capsule())
-                .overlay(
-                    Capsule()
-                        .strokeBorder(Color.primary.opacity(0.25), lineWidth: 0.5)
-                )
-        } else {
-            Circle()
-                .fill(curation.colorLabel.displayColor)
-                .frame(width: 10, height: 10)
-                .overlay(
-                    Circle()
-                        .strokeBorder(Color.primary.opacity(0.2), lineWidth: 0.5)
-                )
-        }
+        ColorLabelIndicatorView(label: curation.colorLabel, diameter: 10, showEmptyAsTagIcon: true, strokeColor: .primary.opacity(0.25))
     }
 
     // MARK: - Context Menu
@@ -562,6 +544,7 @@ private struct MediaGridCellAccessibilityModifier: ViewModifier {
     let isSelected: Bool
     let isConflicted: Bool
     let nextColorLabel: ColorLabel
+    let onPrimaryAction: (() -> Void)?
     let onDoubleClick: (() -> Void)?
     let onResolveConflict: (() -> Void)?
     let onCurationAction: ((CurationAction) -> Void)?
@@ -570,12 +553,15 @@ private struct MediaGridCellAccessibilityModifier: ViewModifier {
         content
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(summary)
-            .accessibilityAddTraits(isSelected ? .isSelected : [])
+            .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
             .accessibilityHint(
                 isConflicted
                     ? "Resolves metadata conflict"
                     : "Selects item. Double-tap or use actions to inspect in Filmstrip."
             )
+            .accessibilityAction {
+                onPrimaryAction?()
+            }
             .accessibilityAction(named: "Inspect in Filmstrip") {
                 onDoubleClick?()
             }

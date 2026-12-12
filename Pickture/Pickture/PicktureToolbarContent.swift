@@ -123,7 +123,7 @@ struct PicktureToolbarContent: ToolbarContent {
                     session.toggleHighSpeedLANOverride()
                 } label: {
                     Label(
-                        session.isHighSpeedLANOverrideEnabled ? "High-Speed LAN: On" : "LAN Throttled: Off",
+                        session.isHighSpeedLANOverrideEnabled ? "High-Speed LAN: On" : "High-Speed LAN: Off",
                         systemImage: session.isHighSpeedLANOverrideEnabled ? "bolt.horizontal.fill" : "network"
                     )
                 }

@@ -51,9 +51,6 @@ struct FilmstripView: View {
             }
         }
         .sensoryFeedback(.selection, trigger: curationFeedbackCounter)
-        .sensoryFeedback(.success, trigger: session.viewMode) { oldMode, newMode in
-            oldMode == .filmstrip && newMode == .grid
-        }
     }
 
     // MARK: - Main Canvas Area
@@ -361,7 +358,7 @@ struct FilmstripView: View {
                     session.setColorLabel(color, for: item)
                     curationFeedbackCounter &+= 1
                 } label: {
-                    colorSwatchView(color: color, isSelected: isSelected)
+                    colorLabelIndicatorView(color: color, isSelected: isSelected)
                         #if !os(macOS)
                         .frame(minWidth: 44, minHeight: 44)
                         .contentShape(Rectangle())
@@ -394,7 +391,7 @@ struct FilmstripView: View {
             } label: {
                 Group {
                     if isExtraSelected {
-                        colorSwatchView(color: curation.colorLabel, isSelected: true)
+                        colorLabelIndicatorView(color: curation.colorLabel, isSelected: true)
                     } else {
                         Image(systemName: "ellipsis.circle")
                             .font(.subheadline)
@@ -423,24 +420,14 @@ struct FilmstripView: View {
     }
 
     @ViewBuilder
-    private func colorSwatchView(color: ColorLabel, isSelected: Bool) -> some View {
-        let diameter: CGFloat = differentiateWithoutColor ? 20 : 14
-        ZStack {
-            Circle()
-                .fill(color.displayColor)
-                .frame(width: diameter, height: diameter)
-                .overlay(
-                    Circle()
-                        .strokeBorder(Color.white, lineWidth: isSelected ? 2 : 0.5)
-                )
-
-            if differentiateWithoutColor {
-                Text(color.shortBadgeText)
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(color == .yellow ? .black : .white)
-                    .minimumScaleFactor(0.7)
-            }
-        }
+    private func colorLabelIndicatorView(color: ColorLabel, isSelected: Bool) -> some View {
+        ColorLabelIndicatorView(
+            label: color,
+            diameter: differentiateWithoutColor ? 20 : 14,
+            showEmptyAsTagIcon: false,
+            strokeColor: .white,
+            strokeLineWidth: isSelected ? 2 : 0.5
+        )
     }
 
     private func touchAdjustedSpacing(_ defaultSpacing: CGFloat) -> CGFloat {
@@ -1007,7 +994,7 @@ private struct FilmstripSwipePinchModifier: ViewModifier {
     }
 }
 
-private struct FilmstripCanvasAccessibilityActionsModifier: ViewModifier {
+private struct FilmstripPreviewAccessibilityActionsModifier: ViewModifier {
     let item: MediaItem
     let session: CullingSession
 
@@ -1197,7 +1184,7 @@ struct FilmstripImageCanvasView: View {
                 ? Angle.degrees(Double(min(12.0, max(-12.0, swipeTranslation / 25.0))))
                 : .zero
 
-            canvasContent(containerSize: geo.size, currentPan: currentPan, tiltAngle: tiltAngle, isSwipeOffsetActive: isSwipeCullingActive || isSwipeNavActive)
+            previewContent(containerSize: geo.size, currentPan: currentPan, tiltAngle: tiltAngle, isSwipeOffsetActive: isSwipeCullingActive || isSwipeNavActive)
                 .gesture(
                     SpatialTapGesture(count: 2)
                         .onEnded { event in
@@ -1232,6 +1219,22 @@ struct FilmstripImageCanvasView: View {
                     )
                 )
                 .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.6), trigger: zoomScale > 1.0)
+                .onChange(of: session.zoomLockState) { _, newValue in
+                    if newValue == nil && (zoomScale > 1.0 || panOffset != .zero || dragOffset != .zero) {
+                        let resetZoom = {
+                            zoomScale = 1.0
+                            panOffset = .zero
+                            dragOffset = .zero
+                        }
+                        if reduceMotion {
+                            resetZoom()
+                        } else {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                resetZoom()
+                            }
+                        }
+                    }
+                }
                 .onAppear {
                     restoreInitialZoomLockPan(in: geo.size)
                 }
@@ -1242,7 +1245,7 @@ struct FilmstripImageCanvasView: View {
     }
 
     @ViewBuilder
-    private func canvasContent(
+    private func previewContent(
         containerSize: CGSize,
         currentPan: CGSize,
         tiltAngle: Angle,
@@ -1386,7 +1389,7 @@ private struct FilmstripImageAccessibilityModifier: ViewModifier {
                     : "Double-tap to zoom, or pinch to return to grid"
             )
             .accessibilityAction(named: effectiveScale > 1.0 ? "Reset Zoom" : "Zoom In", onToggleZoom)
-            .modifier(FilmstripCanvasAccessibilityActionsModifier(item: item, session: session))
+            .modifier(FilmstripPreviewAccessibilityActionsModifier(item: item, session: session))
     }
 }
 
@@ -1444,7 +1447,7 @@ struct FilmstripVideoCanvasView: View {
             .accessibilityElement(children: .contain)
             .accessibilityLabel("\(item.displayFileName), Video")
             .accessibilityValue(accessibilityCurationSummary)
-            .modifier(FilmstripCanvasAccessibilityActionsModifier(item: item, session: session))
+            .modifier(FilmstripPreviewAccessibilityActionsModifier(item: item, session: session))
             .onAppear {
                 player = AVPlayer(url: url)
             }
@@ -1563,8 +1566,8 @@ struct FilmstripThumbnailCell: View, Equatable {
                     VStack {
                         // Top row: format and sync badges with 3pt spacing and corner offsets
                         HStack(spacing: 3) {
-                            if let pair = item.mediaPair {
-                                Text("RAW+\(pair.rasterFile.fileExtension.uppercased())")
+                            if item.isMediaPair {
+                                Text(item.badgeText)
                                     .font(.caption2.weight(.bold))
                                     .padding(.horizontal, 4)
                                     .padding(.vertical, 2)

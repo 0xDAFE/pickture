@@ -34,6 +34,24 @@ struct MediaDiscoveryTests {
         #expect(item.sidecarURL != nil)
     }
 
+    @Test("MediaItem.badgeText reflects actual raster extension for RAW+HEIC MediaPair")
+    func mediaPairBadgeTextReflectsRasterExtension() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        try Data("raw".utf8).write(to: root.appendingPathComponent("DSC_2002.ARW"))
+        try Data("heic".utf8).write(to: root.appendingPathComponent("DSC_2002.HEIC"))
+
+        let items = try MediaDiscovery.discoverItems(
+            inSingleDirectory: root,
+            rootURL: root
+        )
+
+        #expect(items.count == 1)
+        #expect(items[0].isMediaPair == true)
+        #expect(items[0].badgeText == "RAW+HEIC")
+    }
+
     @Test("MediaDiscovery isolates video files even when matching photo basename")
     func discoveryIsolatesVideoFiles() throws {
         let root = try makeTemporaryDirectory()

@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct PicktureCommands: Commands {
-    let session: CullingSession
+    @Bindable var session: CullingSession
     let onOpenFolder: () -> Void
     let onCloseFolder: () -> Void
 
@@ -39,11 +39,12 @@ struct PicktureCommands: Commands {
             #endif
         }
 
-        CommandGroup(replacing: .undoRedo) {
+        CommandGroup(after: .undoRedo) {
+            Divider()
+
             Button("Undo Swipe") {
                 session.undoLastSwipe()
             }
-            .keyboardShortcut("z", modifiers: .command)
             .disabled(!session.canUndoSwipe || session.isSearchFieldFocused)
         }
 
@@ -74,23 +75,17 @@ struct PicktureCommands: Commands {
             .keyboardShortcut("j", modifiers: [.command, .option])
             .disabled(session.currentFolderURL == nil)
 
+            Button("Reset Zoom") {
+                session.clearZoomLock()
+            }
+            .keyboardShortcut("0", modifiers: [.command, .option])
+            .disabled(session.viewMode != .filmstrip || !session.isZoomLocked)
+
             Divider()
 
-            Toggle(
-                "Include Subfolders",
-                isOn: Binding(
-                    get: { session.isRecursiveSubfolderMode },
-                    set: { session.isRecursiveSubfolderMode = $0 }
-                )
-            )
+            Toggle("Include Subfolders", isOn: $session.isRecursiveSubfolderMode)
 
-            Picker(
-                "Filmstrip Dock Position",
-                selection: Binding(
-                    get: { session.filmstripDockPosition },
-                    set: { session.setFilmstripDockPosition($0) }
-                )
-            ) {
+            Picker("Filmstrip Dock Position", selection: $session.filmstripDockPosition) {
                 Text("Bottom").tag(FilmstripDockPosition.bottom)
                 Text("Right").tag(FilmstripDockPosition.right)
             }
@@ -200,30 +195,12 @@ struct PicktureCommands: Commands {
 
             Divider()
 
-            Toggle(
-                "Auto-Advance",
-                isOn: Binding(
-                    get: { session.isAutoAdvanceEnabled },
-                    set: { session.setAutoAdvance($0) }
-                )
-            )
-            .keyboardShortcut("a", modifiers: [.command, .option])
+            Toggle("Auto-Advance", isOn: $session.isAutoAdvanceEnabled)
+                .keyboardShortcut("a", modifiers: [.command, .option])
 
-            Toggle(
-                "Swipe Culling",
-                isOn: Binding(
-                    get: { session.isSwipeModeEnabled },
-                    set: { session.setSwipeMode($0) }
-                )
-            )
+            Toggle("Swipe Culling", isOn: $session.isSwipeModeEnabled)
 
-            Toggle(
-                "Edge Tap Navigation",
-                isOn: Binding(
-                    get: { session.isBorderTapNavigationEnabled },
-                    set: { session.isBorderTapNavigationEnabled = $0 }
-                )
-            )
+            Toggle("Edge Tap Navigation", isOn: $session.isBorderTapNavigationEnabled)
 
             Divider()
 

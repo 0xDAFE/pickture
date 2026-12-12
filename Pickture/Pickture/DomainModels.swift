@@ -95,8 +95,9 @@ nonisolated struct MediaItem: Identifiable, Hashable, Codable, Sendable {
     }
 
     var badgeText: String {
-        if isMediaPair {
-            return "RAW+JPG"
+        if let pair = mediaPair {
+            let rasterExt = pair.rasterFile.fileExtension.uppercased()
+            return rasterExt.isEmpty ? "RAW+JPG" : "RAW+\(rasterExt)"
         }
         switch kind {
         case .photo:

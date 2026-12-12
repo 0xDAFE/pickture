@@ -97,7 +97,7 @@ struct CullingSessionDiscoveryAndCacheTests {
             $0.baseName.uppercased() == "DSC0020" && $0.relativeDirectoryPath == "Day1"
         })
         #expect(day1Pair.isMediaPair == true)
-        #expect(day1Pair.badgeText == "RAW+JPG")
+        #expect(day1Pair.badgeText == "RAW+HEIC")
 
         let day2Standalone = try #require(session.items.first {
             $0.baseName.uppercased() == "DSC0020" && $0.relativeDirectoryPath == "Day2/Nested"

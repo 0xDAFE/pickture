@@ -143,8 +143,6 @@ public nonisolated struct StorageVolumeDetector {
         public var volumeTypeName: String?
         public var volumeURLForRemounting: URL?
         public var volumeMountFromLocation: String?
-        public var statfsIsLocal: Bool?
-        public var statfsFSTypeName: String?
 
         public init(
             path: String,
@@ -154,9 +152,7 @@ public nonisolated struct StorageVolumeDetector {
             volumeIsEjectable: Bool? = nil,
             volumeTypeName: String? = nil,
             volumeURLForRemounting: URL? = nil,
-            volumeMountFromLocation: String? = nil,
-            statfsIsLocal: Bool? = nil,
-            statfsFSTypeName: String? = nil
+            volumeMountFromLocation: String? = nil
         ) {
             self.path = path
             self.volumeIsLocal = volumeIsLocal
@@ -166,8 +162,6 @@ public nonisolated struct StorageVolumeDetector {
             self.volumeTypeName = volumeTypeName
             self.volumeURLForRemounting = volumeURLForRemounting
             self.volumeMountFromLocation = volumeMountFromLocation
-            self.statfsIsLocal = statfsIsLocal
-            self.statfsFSTypeName = statfsFSTypeName
         }
     }
 
@@ -191,14 +185,6 @@ public nonisolated struct StorageVolumeDetector {
             if mountLocation.hasPrefix("//") || mountLocation.contains("smb:") || mountLocation.contains("nfs:") || mountLocation.contains("afp:") {
                 return .networkShare
             }
-        }
-
-        // Tier 2: Darwin POSIX statfs checks
-        if let statfsLocal = attributes.statfsIsLocal, !statfsLocal {
-            return .networkShare
-        }
-        if let fsName = attributes.statfsFSTypeName, isNetworkFilesystemType(fsName) {
-            return .networkShare
         }
 
         // Fallback: Standard network mount paths (/net/)

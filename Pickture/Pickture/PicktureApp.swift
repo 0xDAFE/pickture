@@ -13,6 +13,7 @@ import AppKit
 final class PicktureAppDelegate: NSObject, NSApplicationDelegate {
     weak var session: CullingSession?
     private var isCompletingTermination = false
+    private var didReplyToTermination = false
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !isCompletingTermination, let session else {
@@ -20,22 +21,24 @@ final class PicktureAppDelegate: NSObject, NSApplicationDelegate {
         }
         isCompletingTermination = true
 
-        Task { @MainActor in
-            await withTaskGroup(of: Void.self) { group in
-                group.addTask { @MainActor in
-                    await session.flushPendingWrites()
-                    await session.flushMediaCacheIndex()
-                }
-                group.addTask {
-                    try? await Task.sleep(for: .seconds(3))
-                }
-                await group.next()
-                group.cancelAll()
-            }
-            sender.reply(toApplicationShouldTerminate: true)
+        Task { @MainActor [weak self] in
+            await session.flushPendingWrites()
+            await session.flushMediaCacheIndex()
+            self?.finishTermination(sender)
+        }
+
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(3))
+            self?.finishTermination(sender)
         }
 
         return .terminateLater
+    }
+
+    private func finishTermination(_ sender: NSApplication) {
+        guard !didReplyToTermination else { return }
+        didReplyToTermination = true
+        sender.reply(toApplicationShouldTerminate: true)
     }
 }
 #endif

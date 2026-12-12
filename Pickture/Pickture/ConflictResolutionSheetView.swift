@@ -58,9 +58,7 @@ struct ConflictResolutionSheetView: View {
                 }
             }
             .navigationTitle("Resolve Metadata Conflicts")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
+            .toolbarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") {
@@ -249,25 +247,8 @@ struct ConflictResolutionSheetView: View {
             if isCompact {
                 VStack(alignment: .leading, spacing: 10) {
                     summaryLabel
-
                     VStack(spacing: 8) {
-                        Button {
-                            pendingBulkResolution = .local
-                        } label: {
-                            Text("Keep Pickture for All (\(count))")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(isResolving)
-
-                        Button {
-                            pendingBulkResolution = .remote
-                        } label: {
-                            Text("Keep File on Disk for All (\(count))")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(isResolving)
+                        batchActionButtons(count: count, fullWidth: true)
                     }
                 }
             } else {
@@ -275,33 +256,13 @@ struct ConflictResolutionSheetView: View {
                     HStack(spacing: 12) {
                         summaryLabel
                         Spacer()
-                        Button("Keep Pickture for All (\(count))") {
-                            pendingBulkResolution = .local
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(isResolving)
-
-                        Button("Keep File on Disk for All (\(count))") {
-                            pendingBulkResolution = .remote
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(isResolving)
+                        batchActionButtons(count: count, fullWidth: false)
                     }
 
                     VStack(alignment: .leading, spacing: 10) {
                         summaryLabel
                         HStack(spacing: 10) {
-                            Button("Keep Pickture for All (\(count))") {
-                                pendingBulkResolution = .local
-                            }
-                            .buttonStyle(.bordered)
-                            .disabled(isResolving)
-
-                            Button("Keep File on Disk for All (\(count))") {
-                                pendingBulkResolution = .remote
-                            }
-                            .buttonStyle(.bordered)
-                            .disabled(isResolving)
+                            batchActionButtons(count: count, fullWidth: false)
                         }
                     }
                 }
@@ -313,65 +274,57 @@ struct ConflictResolutionSheetView: View {
     }
 
     @ViewBuilder
+    private func batchActionButtons(count: Int, fullWidth: Bool) -> some View {
+        Button {
+            pendingBulkResolution = .local
+        } label: {
+            Text("Keep Pickture for All (\(count))")
+                .frame(maxWidth: fullWidth ? .infinity : nil)
+        }
+        .buttonStyle(.bordered)
+        .disabled(isResolving)
+
+        Button {
+            pendingBulkResolution = .remote
+        } label: {
+            Text("Keep File on Disk for All (\(count))")
+                .frame(maxWidth: fullWidth ? .infinity : nil)
+        }
+        .buttonStyle(.bordered)
+        .disabled(isResolving)
+    }
+
     private var resolutionActionButtons: some View {
-        if isCompact {
-            VStack(spacing: 10) {
-                Button {
-                    resolveCurrentItem(strategy: .useLocal)
-                } label: {
-                    Label("Keep Pickture", systemImage: "arrow.left.circle.fill")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.large)
-
-                Button {
-                    resolveCurrentItem(strategy: .useRemote)
-                } label: {
-                    Label("Keep File on Disk", systemImage: "arrow.right.circle.fill")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.large)
-
-                Button {
-                    resolveCurrentItem(strategy: .cherryPick(cherryPickedMetadata))
-                } label: {
-                    Label("Apply Selected Fields", systemImage: "slider.horizontal.3")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
+        let layout = isCompact
+            ? AnyLayout(VStackLayout(spacing: 10))
+            : AnyLayout(HStackLayout(spacing: 12))
+        return layout {
+            Button {
+                resolveCurrentItem(strategy: .useLocal)
+            } label: {
+                Label("Keep Pickture", systemImage: "arrow.left.circle.fill")
+                    .frame(maxWidth: .infinity)
             }
-        } else {
-            HStack(spacing: 12) {
-                Button {
-                    resolveCurrentItem(strategy: .useLocal)
-                } label: {
-                    Label("Keep Pickture", systemImage: "arrow.left.circle.fill")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.large)
+            .buttonStyle(.bordered)
+            .controlSize(.large)
 
-                Button {
-                    resolveCurrentItem(strategy: .useRemote)
-                } label: {
-                    Label("Keep File on Disk", systemImage: "arrow.right.circle.fill")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.large)
-
-                Button {
-                    resolveCurrentItem(strategy: .cherryPick(cherryPickedMetadata))
-                } label: {
-                    Label("Apply Selected Fields", systemImage: "slider.horizontal.3")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
+            Button {
+                resolveCurrentItem(strategy: .useRemote)
+            } label: {
+                Label("Keep File on Disk", systemImage: "arrow.right.circle.fill")
+                    .frame(maxWidth: .infinity)
             }
+            .buttonStyle(.bordered)
+            .controlSize(.large)
+
+            Button {
+                resolveCurrentItem(strategy: .cherryPick(cherryPickedMetadata))
+            } label: {
+                Label("Apply Selected Fields", systemImage: "slider.horizontal.3")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
         }
     }
 
@@ -636,7 +589,7 @@ struct ConflictResolutionSheetView: View {
                 Spacer()
                 HStack(spacing: 6) {
                     if cherryPickedMetadata.colorLabel != .none {
-                        colorSwatchCircle(for: cherryPickedMetadata.colorLabel)
+                        colorLabelIndicator(for: cherryPickedMetadata.colorLabel)
                     }
                     Picker("Color Label", selection: $cherryPickedMetadata.colorLabel) {
                         ForEach(ColorLabel.allCases, id: \.self) { label in
@@ -738,7 +691,7 @@ struct ConflictResolutionSheetView: View {
 
             HStack(spacing: 6) {
                 if cherryPickedMetadata.colorLabel != .none {
-                    colorSwatchCircle(for: cherryPickedMetadata.colorLabel)
+                    colorLabelIndicator(for: cherryPickedMetadata.colorLabel)
                 }
                 Picker("Color Label", selection: $cherryPickedMetadata.colorLabel) {
                     ForEach(ColorLabel.allCases, id: \.self) { label in
@@ -765,22 +718,14 @@ struct ConflictResolutionSheetView: View {
     }
 
     @ViewBuilder
-    private func colorSwatchCircle(for label: ColorLabel) -> some View {
-        HStack(spacing: 4) {
-            Circle()
-                .fill(label == .none ? Color.secondary.opacity(0.3) : label.displayColor)
-                .frame(width: 10, height: 10)
-                .overlay(
-                    Circle()
-                        .strokeBorder(.primary.opacity(0.25), lineWidth: 0.5)
-                )
-            if differentiateWithoutColor && label != .none {
-                Text(label.shortBadgeText)
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .accessibilityHidden(true)
+    private func colorLabelIndicator(for label: ColorLabel) -> some View {
+        ColorLabelIndicatorView(
+            label: label,
+            diameter: 10,
+            showEmptyAsTagIcon: false,
+            strokeColor: .primary.opacity(0.25),
+            showMonogramInline: true
+        )
     }
 
     @ViewBuilder

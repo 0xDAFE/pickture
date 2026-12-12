@@ -229,7 +229,6 @@ struct SwipeActionDetailEditorView: View {
     let title: String
     let direction: SwipeDirection
     @Binding var action: CurationAction
-    @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
 
     private var pickFlagBinding: Binding<PickFlagSelection> {
         Binding(
@@ -367,7 +366,7 @@ struct SwipeActionDetailEditorView: View {
                 LabeledContent("Color Label") {
                     HStack(spacing: 8) {
                         if let selectedColor = action.colorLabelValue, selectedColor != .none {
-                            colorSwatchIndicator(for: selectedColor)
+                            colorLabelIndicator(for: selectedColor)
                         }
 
                         Picker("Color Label", selection: colorLabelBinding) {
@@ -389,21 +388,13 @@ struct SwipeActionDetailEditorView: View {
     }
 
     @ViewBuilder
-    private func colorSwatchIndicator(for label: ColorLabel) -> some View {
-        HStack(spacing: 4) {
-            Circle()
-                .fill(label.displayColor)
-                .frame(width: 12, height: 12)
-                .overlay(
-                    Circle()
-                        .strokeBorder(.primary.opacity(0.25), lineWidth: 0.5)
-                )
-            if differentiateWithoutColor {
-                Text(label.shortBadgeText)
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .accessibilityHidden(true)
+    private func colorLabelIndicator(for label: ColorLabel) -> some View {
+        ColorLabelIndicatorView(
+            label: label,
+            diameter: 12,
+            showEmptyAsTagIcon: false,
+            strokeColor: .primary.opacity(0.25),
+            showMonogramInline: true
+        )
     }
 }

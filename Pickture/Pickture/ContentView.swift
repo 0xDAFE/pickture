@@ -12,9 +12,6 @@ import UniformTypeIdentifiers
 
 struct ContentView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    #if os(macOS)
-    @Environment(\.openSettings) private var openSettings
-    #endif
     @Bindable var session: CullingSession
     let openFolderRequestID: Int
     let closeFolderRequestID: Int
@@ -89,11 +86,9 @@ struct ContentView: View {
         .sheet(isPresented: $isSettingsPresented) {
             SettingsSheetView(session: session)
         }
-        #else
         .onChange(of: isSettingsPresented) { _, newValue in
-            if newValue {
-                isSettingsPresented = false
-                openSettings()
+            if !newValue && !session.isSearchFieldFocused {
+                isWorkspaceFocused = true
             }
         }
         #endif
@@ -108,10 +103,8 @@ struct ContentView: View {
                 handleCloseFolder(force: false)
             }
         }
-        .onChange(of: isSettingsPresented) { _, newValue in
-            if !newValue && !session.isSearchFieldFocused {
-                isWorkspaceFocused = true
-            }
+        .sensoryFeedback(.success, trigger: session.viewMode) { oldMode, newMode in
+            oldMode == .filmstrip && newMode == .grid
         }
         .onChange(of: session.isConflictSheetPresented) { _, newValue in
             if !newValue && !session.isSearchFieldFocused {
