@@ -32,6 +32,7 @@ jobs:
             -project Pickture/Pickture.xcodeproj \
             -scheme Pickture \
             -destination "${{ matrix.destination }}" \
+            -parallel-testing-enabled NO \
             CODE_SIGN_IDENTITY="${{ matrix.code_sign_identity }}" \
             CODE_SIGNING_REQUIRED=NO \
             DEVELOPMENT_TEAM="" \
