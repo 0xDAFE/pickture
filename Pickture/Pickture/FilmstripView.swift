@@ -99,11 +99,6 @@ struct FilmstripView: View {
                 }
             }
         }
-        .onChange(of: session.selectedItemID) { _, _ in
-            if pageDragOffset != 0 {
-                pageDragOffset = 0
-            }
-        }
     }
 
     // MARK: - Main Canvas Area
@@ -340,6 +335,33 @@ struct FilmstripView: View {
         }
     }
 
+    private func commitPageTurn(
+        to item: MediaItem?,
+        direction: BorderTapDirection,
+        pageStride: CGFloat
+    ) {
+        guard let item else {
+            withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) {
+                pageDragOffset = 0
+            }
+            return
+        }
+        let compensatedOffset = CullingLayoutCalculator.compensatedPageDragOffset(
+            currentOffset: pageDragOffset,
+            direction: direction,
+            pageStride: pageStride
+        )
+        var tx = Transaction(animation: nil)
+        tx.disablesAnimations = true
+        withTransaction(tx) {
+            session.selectedItemID = item.id
+            pageDragOffset = compensatedOffset
+        }
+        withAnimation(.spring(response: 0.26, dampingFraction: 0.88)) {
+            pageDragOffset = 0
+        }
+    }
+
     private func commitCarouselPageTurn(
         _ direction: BorderTapDirection?,
         containerWidth: CGFloat,
@@ -348,41 +370,9 @@ struct FilmstripView: View {
         let pageStride = max(1.0, containerWidth + CullingLayoutCalculator.filmstripInterPageGutter)
         switch direction {
         case .previous:
-            guard let prev = neighbors.previous else {
-                withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) {
-                    pageDragOffset = 0
-                }
-                return
-            }
-            withAnimation(.spring(response: 0.26, dampingFraction: 0.88)) {
-                pageDragOffset = pageStride
-            } completion: {
-                var tx = Transaction(animation: nil)
-                tx.disablesAnimations = true
-                withTransaction(tx) {
-                    session.selectedItemID = prev.id
-                    pageDragOffset = 0
-                }
-            }
-
+            commitPageTurn(to: neighbors.previous, direction: .previous, pageStride: pageStride)
         case .next:
-            guard let next = neighbors.next else {
-                withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) {
-                    pageDragOffset = 0
-                }
-                return
-            }
-            withAnimation(.spring(response: 0.26, dampingFraction: 0.88)) {
-                pageDragOffset = -pageStride
-            } completion: {
-                var tx = Transaction(animation: nil)
-                tx.disablesAnimations = true
-                withTransaction(tx) {
-                    session.selectedItemID = next.id
-                    pageDragOffset = 0
-                }
-            }
-
+            commitPageTurn(to: neighbors.next, direction: .next, pageStride: pageStride)
         case nil:
             withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) {
                 pageDragOffset = 0
@@ -654,8 +644,13 @@ struct FilmstripScrubber: View {
             },
             set: { newID in
                 scrubbedItemID = newID
-                guard isUserScrolling, !isProgrammaticJump else { return }
-                guard let newID, newID != session.selectedItemID else { return }
+                guard CullingLayoutCalculator.shouldApplyScrubberSelection(
+                    newID: newID,
+                    currentSelectedID: session.selectedItemID,
+                    isUserScrolling: isUserScrolling,
+                    isScrubbing: session.isScrubbing,
+                    isProgrammaticJump: isProgrammaticJump
+                ), let newID else { return }
                 var tx = Transaction(animation: nil)
                 tx.disablesAnimations = true
                 withTransaction(tx) {
@@ -678,6 +673,7 @@ struct FilmstripScrubber: View {
                 return CullingLayoutCalculator.filmstripThumbnailSize(aspectRatio: 1.5, dockPosition: dockPosition)
             }()
             let activeTileSpan = isHorizontal ? activeTileRawSize.width : activeTileRawSize.height
+            let activeSlotSpan = activeTileSpan + CullingLayoutCalculator.scrubberActiveTileBreathingMargin * 2.0
             let inactiveTileRawSize = CullingLayoutCalculator.scrubberInactiveTileSize(for: dockPosition)
             let inactiveTileSpan = isHorizontal ? inactiveTileRawSize.width : inactiveTileRawSize.height
             let referenceSlotSpan = inactiveTileSpan + CullingLayoutCalculator.scrubberActiveTileBreathingMargin * 2.0
@@ -726,6 +722,11 @@ struct FilmstripScrubber: View {
                             isUserScrolling = isScrolling
                             if !isScrolling {
                                 isProgrammaticJump = false
+                                if let selectedID = session.selectedItemID {
+                                    withAnimation(.snappy(duration: 0.22)) {
+                                        proxy.scrollTo(selectedID, anchor: .center)
+                                    }
+                                }
                             }
                             session.updateScrubState(
                                 isScrubbing: isScrolling,
@@ -749,17 +750,31 @@ struct FilmstripScrubber: View {
                 .onAppear {
                     scrubbedItemID = session.selectedItemID
                     if let selectedID = session.selectedItemID {
-                        proxy.scrollTo(selectedID, anchor: .center)
+                        Task { @MainActor in
+                            proxy.scrollTo(selectedID, anchor: .center)
+                        }
                     }
                 }
                 .onChange(of: session.selectedItemID) { _, newID in
                     guard let newID else { return }
+                    let isTapJumpTarget = isProgrammaticJump && scrubbedItemID == newID
                     scrubbedItemID = newID
-                    guard !isUserScrolling, !isProgrammaticJump else { return }
+                    guard !isUserScrolling, !isTapJumpTarget else { return }
                     proxy.scrollTo(newID, anchor: .center)
+                }
+                .onChange(of: activeSlotSpan) { _, _ in
+                    centerPlayheadIfNeeded(proxy: proxy)
+                }
+                .onChange(of: scrubberSpan) { _, _ in
+                    centerPlayheadIfNeeded(proxy: proxy)
                 }
             }
         }
+    }
+
+    private func centerPlayheadIfNeeded(proxy: ScrollViewProxy) {
+        guard !isUserScrolling, !isProgrammaticJump, let selectedID = session.selectedItemID else { return }
+        proxy.scrollTo(selectedID, anchor: .center)
     }
 
     private func scrubberCell(for item: MediaItem, proxy: ScrollViewProxy) -> some View {
@@ -867,7 +882,6 @@ private struct ScrubberScrollPhaseAndVelocityModifier: ViewModifier {
     func body(content: Content) -> some View {
         if #available(iOS 18.0, macOS 15.0, *) {
             content
-                .scrollTargetBehavior(.viewAligned(limitBehavior: .never))
                 .onScrollGeometryChange(for: CGFloat.self) { geo in
                     isHorizontal ? geo.contentOffset.x : geo.contentOffset.y
                 } action: { oldOffset, newOffset in
@@ -895,7 +909,6 @@ private struct ScrubberScrollPhaseAndVelocityModifier: ViewModifier {
                 }
         } else {
             content
-                .scrollTargetBehavior(.viewAligned)
                 .simultaneousGesture(
                     DragGesture(minimumDistance: 4)
                         .onChanged { value in
@@ -1234,6 +1247,7 @@ struct FilmstripImageCanvasView: View {
     @State private var liveClampedPanOffset: CGSize? = nil
     @State private var swipeTranslation: CGFloat = 0.0
     @State private var activeDragMode: CanvasDragMode = .undecided
+    @State private var dragInitialPageOffset: CGFloat = 0.0
     @State private var isLoading = false
 
     private var rawCombinedScale: CGFloat {
@@ -1410,6 +1424,7 @@ struct FilmstripImageCanvasView: View {
                     .onChanged { value in
                         guard isCurrentPage else { return }
                         if activeDragMode == .undecided {
+                            dragInitialPageOffset = pageDragOffset.wrappedValue
                             if effectiveScale > 1.01 {
                                 activeDragMode = .zoomedPanAndHandoff
                             } else if session.isVerticalPullToGridAllowed
@@ -1443,8 +1458,9 @@ struct FilmstripImageCanvasView: View {
                             swipeTranslation = value.translation.width
 
                         case .horizontalPaging:
+                            let proposedOffset = dragInitialPageOffset + value.translation.width
                             pageDragOffset.wrappedValue = CullingLayoutCalculator.rubberBandedPageOffset(
-                                value.translation.width,
+                                proposedOffset,
                                 hasPrevious: neighbors.previous != nil,
                                 hasNext: neighbors.next != nil
                             )
@@ -1460,6 +1476,7 @@ struct FilmstripImageCanvasView: View {
 
                         switch completedMode {
                         case .zoomedPanAndHandoff:
+                            dragInitialPageOffset = 0.0
                             let handoff = CullingLayoutCalculator.resolveZoomPanAndPageHandoff(
                                 currentPanOffset: panOffset,
                                 dragTranslation: value.translation,
@@ -1489,9 +1506,11 @@ struct FilmstripImageCanvasView: View {
                             }
 
                         case .verticalPullToGrid:
+                            dragInitialPageOffset = 0.0
                             onHeroGestureEnded?()
 
                         case .swipeCuration:
+                            dragInitialPageOffset = 0.0
                             completeSwipeCurationGesture(
                                 translationWidth: value.translation.width,
                                 threshold: threshold,
@@ -1502,20 +1521,32 @@ struct FilmstripImageCanvasView: View {
                             )
 
                         case .horizontalPaging:
+                            let predictedOffset = dragInitialPageOffset + value.predictedEndTranslation.width
                             let committedDirection = CullingLayoutCalculator.shouldCommitPageTurn(
                                 pageDragOffset: pageDragOffset.wrappedValue,
-                                predictedEndTranslationX: value.predictedEndTranslation.width,
+                                predictedEndTranslationX: predictedOffset,
                                 containerWidth: geo.size.width,
                                 hasPrevious: neighbors.previous != nil,
                                 hasNext: neighbors.next != nil
                             )
+                            dragInitialPageOffset = 0.0
                             onCommitPageTurn?(committedDirection)
 
                         case .undecided:
-                            break
+                            dragInitialPageOffset = 0.0
                         }
                     }
             )
+            .onChange(of: isCurrentPage) { _, isCurrent in
+                if !isCurrent {
+                    activeDragMode = .undecided
+                    dragInitialPageOffset = 0.0
+                }
+            }
+            .onDisappear {
+                activeDragMode = .undecided
+                dragInitialPageOffset = 0.0
+            }
             .task(id: "\(item.id)-\(session.previewSource.rawValue)-\(session.cacheGeneration)-\(session.isHighVelocityScrubbing)") {
                 if let inMemory = session.inMemoryPreviewImage(for: item, maxPixelSize: 2048) {
                     previewImage = inMemory
@@ -1569,6 +1600,7 @@ struct FilmstripVideoCanvasView: View {
     @State private var player: AVPlayer?
     @State private var swipeTranslation: CGFloat = 0.0
     @State private var activeDragMode: CanvasDragMode = .undecided
+    @State private var dragInitialPageOffset: CGFloat = 0.0
 
     var body: some View {
         GeometryReader { geo in
@@ -1640,6 +1672,7 @@ struct FilmstripVideoCanvasView: View {
                         guard isCurrentPage, let session else { return }
                         if activeDragMode == .undecided {
                             player?.pause()
+                            dragInitialPageOffset = pageDragOffset.wrappedValue
                             if session.isVerticalPullToGridAllowed
                                 && value.translation.height > 12.0
                                 && value.translation.height > abs(value.translation.width) * 1.15 {
@@ -1659,8 +1692,9 @@ struct FilmstripVideoCanvasView: View {
                             swipeTranslation = value.translation.width
 
                         case .horizontalPaging:
+                            let proposedOffset = dragInitialPageOffset + value.translation.width
                             pageDragOffset.wrappedValue = CullingLayoutCalculator.rubberBandedPageOffset(
-                                value.translation.width,
+                                proposedOffset,
                                 hasPrevious: neighbors.previous != nil,
                                 hasNext: neighbors.next != nil
                             )
@@ -1676,9 +1710,11 @@ struct FilmstripVideoCanvasView: View {
 
                         switch completedMode {
                         case .verticalPullToGrid:
+                            dragInitialPageOffset = 0.0
                             onHeroGestureEnded?()
 
                         case .swipeCuration:
+                            dragInitialPageOffset = 0.0
                             guard let item else { return }
                             completeSwipeCurationGesture(
                                 translationWidth: value.translation.width,
@@ -1690,20 +1726,28 @@ struct FilmstripVideoCanvasView: View {
                             )
 
                         case .horizontalPaging:
+                            let predictedOffset = dragInitialPageOffset + value.predictedEndTranslation.width
                             let committedDirection = CullingLayoutCalculator.shouldCommitPageTurn(
                                 pageDragOffset: pageDragOffset.wrappedValue,
-                                predictedEndTranslationX: value.predictedEndTranslation.width,
+                                predictedEndTranslationX: predictedOffset,
                                 containerWidth: geo.size.width,
                                 hasPrevious: neighbors.previous != nil,
                                 hasNext: neighbors.next != nil
                             )
+                            dragInitialPageOffset = 0.0
                             onCommitPageTurn?(committedDirection)
 
                         default:
-                            break
+                            dragInitialPageOffset = 0.0
                         }
                     }
             )
+            .onChange(of: isCurrentPage) { _, isCurrent in
+                if !isCurrent {
+                    activeDragMode = .undecided
+                    dragInitialPageOffset = 0.0
+                }
+            }
             .onChange(of: isExternalGestureActive) { _, isActive in
                 if isActive {
                     player?.pause()
@@ -1713,6 +1757,8 @@ struct FilmstripVideoCanvasView: View {
                 player = AVPlayer(url: url)
             }
             .onDisappear {
+                activeDragMode = .undecided
+                dragInitialPageOffset = 0.0
                 player?.pause()
                 player = nil
             }

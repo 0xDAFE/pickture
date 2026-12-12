@@ -1198,4 +1198,237 @@ struct CullingSessionFilmstripAndShortcutTests {
         #expect(inactiveCellBefore.thumbnailSize == CGSize(width: 40.0, height: 72.0))
         #expect(inactiveCellAfter.thumbnailSize == CGSize(width: 40.0, height: 72.0))
     }
+
+    // MARK: - Slice 11: Immediate Selection on Page Turn & Rapid Consecutive Swipes (#74 / #77)
+
+    @Test("Compensated page drag offset preserves seamless on-screen visual positions during immediate page turn commits")
+    func compensatedPageDragOffsetMaintainsVisualPositions() {
+        let containerWidth: CGFloat = 1000.0
+        let pageStride = containerWidth + CullingLayoutCalculator.filmstripInterPageGutter // 1016.0
+
+        // 1. Committing .next at mid-drag (-240pt):
+        // Incoming item was at: pageStride + (-240) = 776pt
+        // Compensated offset for .next becomes: -240 + pageStride = +776pt
+        let dragOffsetNext: CGFloat = -240.0
+        let visualPosNextBefore = pageStride + dragOffsetNext // 776.0
+        let compensatedNext = CullingLayoutCalculator.compensatedPageDragOffset(
+            currentOffset: dragOffsetNext,
+            direction: .next,
+            pageStride: pageStride
+        )
+        #expect(compensatedNext == visualPosNextBefore)
+        #expect(compensatedNext == 776.0)
+
+        // The outgoing item (now previous) is at: -pageStride + compensatedNext = -1016 + 776 = -240pt (identical to old position)
+        let outgoingPosAfterNext = -pageStride + compensatedNext
+        #expect(outgoingPosAfterNext == dragOffsetNext)
+
+        // 2. Committing .previous at mid-drag (+240pt):
+        // Incoming item was at: -pageStride + (+240) = -776pt
+        // Compensated offset for .previous becomes: +240 - pageStride = -776pt
+        let dragOffsetPrev: CGFloat = 240.0
+        let visualPosPrevBefore = -pageStride + dragOffsetPrev // -776.0
+        let compensatedPrev = CullingLayoutCalculator.compensatedPageDragOffset(
+            currentOffset: dragOffsetPrev,
+            direction: .previous,
+            pageStride: pageStride
+        )
+        #expect(compensatedPrev == visualPosPrevBefore)
+        #expect(compensatedPrev == -776.0)
+
+        // The outgoing item (now next) is at: +pageStride + compensatedPrev = 1016 - 776 = +240pt (identical to old position)
+        let outgoingPosAfterPrev = pageStride + compensatedPrev
+        #expect(outgoingPosAfterPrev == dragOffsetPrev)
+    }
+
+    @Test("Rapid consecutive page turns immediately update selection and resolve next neighbors without wedging")
+    func rapidConsecutivePageTurnsImmediatelyAdvanceSelection() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        for i in 1...5 {
+            let url = root.appendingPathComponent("IMG00\(i).JPG")
+            try createTestJPEG(at: url, width: 320, height: 240)
+        }
+
+        let storeRoot = root.appendingPathComponent(".test-store", isDirectory: true)
+        let session = CullingSession(storageRootURL: storeRoot)
+        try session.openFolder(at: root)
+
+        #expect(session.items.count == 5)
+        let item0 = session.items[0]
+        let item1 = session.items[1]
+        let item2 = session.items[2]
+        let item3 = session.items[3]
+
+        session.selectedItemID = item0.id
+
+        // First rapid swipe right-to-left: commits .next
+        var neighbors = session.adjacentItems(for: session.selectedItemID!)
+        #expect(neighbors.current?.id == item0.id)
+        #expect(neighbors.next?.id == item1.id)
+
+        // Simulated immediate commit: advances selection instantly to item1
+        session.selectedItemID = neighbors.next?.id
+        #expect(session.selectedItemID == item1.id)
+
+        // Second rapid swipe immediately commits .next again without waiting:
+        neighbors = session.adjacentItems(for: session.selectedItemID!)
+        #expect(neighbors.previous?.id == item0.id)
+        #expect(neighbors.current?.id == item1.id)
+        #expect(neighbors.next?.id == item2.id)
+
+        session.selectedItemID = neighbors.next?.id
+        #expect(session.selectedItemID == item2.id)
+
+        // Third rapid swipe immediately commits .next again:
+        neighbors = session.adjacentItems(for: session.selectedItemID!)
+        #expect(neighbors.previous?.id == item1.id)
+        #expect(neighbors.current?.id == item2.id)
+        #expect(neighbors.next?.id == item3.id)
+
+        session.selectedItemID = neighbors.next?.id
+        #expect(session.selectedItemID == item3.id)
+    }
+
+    // MARK: - Slice 12: Scrubber Playhead Centering & Unidirectional Synchronization (#74 / #78)
+
+    @Test("FilmstripScrubber playhead centering calculations accurately align active tile center across iPad dock orientations and aspect ratios")
+    func filmstripScrubberPlayheadCenteringCalculationsAcrossDocksAndAspectRatios() {
+        // Test various iPad viewports (iPad 11": 834pt, iPad 13": 1024pt, Split View: 504pt, 375pt)
+        let ipadSpans: [CGFloat] = [375.0, 504.0, 834.0, 1024.0, 1366.0]
+        let aspectRatios: [CGFloat] = [1.5, 1.777, 1.0, 0.667, 0.5625]
+
+        for span in ipadSpans {
+            for ratio in aspectRatios {
+                // Bottom dock
+                let activeSizeBottom = CullingLayoutCalculator.scrubberTileSize(
+                    isSelected: true,
+                    aspectRatio: ratio,
+                    dockPosition: .bottom
+                )
+                let activeSlotSpanBottom = activeSizeBottom.width + CullingLayoutCalculator.scrubberActiveTileBreathingMargin * 2.0
+                let insetBottom = CullingLayoutCalculator.scrubberHalfViewportInset(
+                    scrubberSpan: span,
+                    activeTileSpan: activeSlotSpanBottom
+                )
+                if span >= activeSlotSpanBottom {
+                    let tileCenter = insetBottom + (activeSlotSpanBottom / 2.0)
+                    let viewportCenter = span / 2.0
+                    #expect(abs(tileCenter - viewportCenter) < 0.001)
+                }
+
+                // Right dock
+                let activeSizeRight = CullingLayoutCalculator.scrubberTileSize(
+                    isSelected: true,
+                    aspectRatio: ratio,
+                    dockPosition: .right
+                )
+                let activeSlotSpanRight = activeSizeRight.height + CullingLayoutCalculator.scrubberActiveTileBreathingMargin * 2.0
+                let insetRight = CullingLayoutCalculator.scrubberHalfViewportInset(
+                    scrubberSpan: span,
+                    activeTileSpan: activeSlotSpanRight
+                )
+                if span >= activeSlotSpanRight {
+                    let tileCenter = insetRight + (activeSlotSpanRight / 2.0)
+                    let viewportCenter = span / 2.0
+                    #expect(abs(tileCenter - viewportCenter) < 0.001)
+                }
+            }
+        }
+    }
+
+    @Test("Scrubber selection synchronization only mutates session selection during active user interaction")
+    func scrubberSelectionSynchronizationGatedOnUserInteraction() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        for i in 1...4 {
+            let url = root.appendingPathComponent("IMG00\(i).JPG")
+            try createTestJPEG(at: url, width: 320, height: 240)
+        }
+
+        let storeRoot = root.appendingPathComponent(".test-store", isDirectory: true)
+        let session = CullingSession(storageRootURL: storeRoot)
+        try session.openFolder(at: root)
+
+        let item0 = session.items[0]
+        let item1 = session.items[1]
+        let item2 = session.items[2]
+        session.selectedItemID = item0.id
+
+        // 1. Programmatic jump or main-canvas swipe offset shifts ($scrubbedItemID changes while isUserScrolling == false):
+        // Must NOT overwrite session.selectedItemID
+        let nonUserChange = CullingLayoutCalculator.shouldApplyScrubberSelection(
+            newID: item1.id,
+            currentSelectedID: item0.id,
+            isUserScrolling: false,
+            isScrubbing: false,
+            isProgrammaticJump: false
+        )
+        #expect(nonUserChange == false)
+
+        // 2. Programmatic scroll in-flight:
+        let programmaticChange = CullingLayoutCalculator.shouldApplyScrubberSelection(
+            newID: item2.id,
+            currentSelectedID: item0.id,
+            isUserScrolling: false,
+            isScrubbing: false,
+            isProgrammaticJump: true
+        )
+        #expect(programmaticChange == false)
+
+        // 3. Active user scrubbing on scrubber ribbon:
+        let userScrubChange = CullingLayoutCalculator.shouldApplyScrubberSelection(
+            newID: item1.id,
+            currentSelectedID: item0.id,
+            isUserScrolling: true,
+            isScrubbing: true,
+            isProgrammaticJump: false
+        )
+        #expect(userScrubChange == true)
+    }
+
+    @Test("Async aspect ratio loads keep inactive scrubber tiles stable while selected tile dynamically sizes")
+    func asyncAspectRatioStabilityPreservesInactiveTileDimensions() {
+        // Inactive tiles must always retain stable fixed dimensions (40x72 bottom dock, 112x44 right dock)
+        // regardless of whether their aspect ratio is nil (unloaded), 1.0 (square), 1.5 (3:2), or 0.667 (portrait),
+        // preventing neighbor tiles from sliding during background thumbnail hydration.
+        let testAspectRatios: [CGFloat?] = [nil, 0.5625, 0.667, 1.0, 1.5, 1.777]
+
+        for ratio in testAspectRatios {
+            let inactiveSizeBottom = CullingLayoutCalculator.scrubberTileSize(
+                isSelected: false,
+                aspectRatio: ratio,
+                dockPosition: .bottom
+            )
+            #expect(inactiveSizeBottom.width == 40.0)
+            #expect(inactiveSizeBottom.height == 72.0)
+
+            let inactiveSizeRight = CullingLayoutCalculator.scrubberTileSize(
+                isSelected: false,
+                aspectRatio: ratio,
+                dockPosition: .right
+            )
+            #expect(inactiveSizeRight.width == 112.0)
+            #expect(inactiveSizeRight.height == 44.0)
+        }
+
+        // When selected, the active tile dynamically sizes to true aspect ratio:
+        let selectedLandscapeBottom = CullingLayoutCalculator.scrubberTileSize(
+            isSelected: true,
+            aspectRatio: 1.5,
+            dockPosition: .bottom
+        )
+        #expect(selectedLandscapeBottom.width == 108.0)
+        #expect(selectedLandscapeBottom.height == 72.0)
+
+        let selectedPortraitBottom = CullingLayoutCalculator.scrubberTileSize(
+            isSelected: true,
+            aspectRatio: 0.667,
+            dockPosition: .bottom
+        )
+        #expect(abs(selectedPortraitBottom.width - 48.0) < 0.1)
+        #expect(selectedPortraitBottom.height == 72.0)
+    }
 }
