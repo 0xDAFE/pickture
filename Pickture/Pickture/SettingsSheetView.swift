@@ -41,26 +41,31 @@ struct SettingsSheetView: View {
                         .accessibilityValue(session.formattedCacheLimit)
                         .accessibilityHint("Adjusts cache limit from 250 megabytes to 20 gigabytes")
 
-                        ScrollView(.horizontal) {
-                            HStack(spacing: 8) {
-                                ForEach(MediaCache.quotaPresetsBytes, id: \.bytes) { preset in
-                                    Button(preset.label) {
-                                        session.setUserConfiguredCacheSizeLimitBytes(preset.bytes)
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .tint(session.cacheSizeLimitBytes == preset.bytes ? .accentColor : .secondary)
-                                    #if os(iOS)
-                                    .controlSize(.regular)
-                                    .frame(minHeight: 44)
-                                    .contentShape(Rectangle())
-                                    #else
-                                    .controlSize(.small)
-                                    #endif
-                                    .accessibilityAddTraits(session.cacheSizeLimitBytes == preset.bytes ? .isSelected : [])
+                        LazyVGrid(
+                            columns: [GridItem(.adaptive(minimum: 74), spacing: 8)],
+                            spacing: 8
+                        ) {
+                            ForEach(MediaCache.quotaPresetsBytes, id: \.bytes) { preset in
+                                Button {
+                                    session.setUserConfiguredCacheSizeLimitBytes(preset.bytes)
+                                } label: {
+                                    Text(preset.label)
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.85)
+                                        .frame(maxWidth: .infinity)
                                 }
+                                .buttonStyle(.bordered)
+                                .tint(session.cacheSizeLimitBytes == preset.bytes ? .accentColor : .secondary)
+                                #if os(iOS)
+                                .controlSize(.small)
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
+                                #else
+                                .controlSize(.small)
+                                #endif
+                                .accessibilityAddTraits(session.cacheSizeLimitBytes == preset.bytes ? .isSelected : [])
                             }
                         }
-                        .scrollIndicators(.hidden)
                     }
 
                     Button(role: .destructive) {

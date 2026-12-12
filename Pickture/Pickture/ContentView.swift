@@ -12,6 +12,7 @@ import UniformTypeIdentifiers
 
 struct ContentView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Bindable var session: CullingSession
     let openFolderRequestID: Int
     let closeFolderRequestID: Int
@@ -193,7 +194,15 @@ struct ContentView: View {
                     emptyFolderView
                 }
             } else {
-                FilterCriteriaBarView(session: session)
+                let hideFilterBarForCompactLandscapeFilmstrip =
+                    verticalSizeClass == .compact
+                    && session.viewMode == .filmstrip
+                    && !session.filterCriteria.isActive
+                    && !session.isSearchFieldFocused
+
+                if !hideFilterBarForCompactLandscapeFilmstrip {
+                    FilterCriteriaBarView(session: session)
+                }
 
                 if session.visibleItems.isEmpty {
                     noMatchingItemsView

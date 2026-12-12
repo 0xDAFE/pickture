@@ -1,6 +1,8 @@
 import SwiftUI
 
 struct FilterCriteriaBarView: View {
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Bindable var session: CullingSession
     @FocusState private var isSearchFocused: Bool
 
@@ -27,8 +29,8 @@ struct FilterCriteriaBarView: View {
             }
             .accessibilityElement(children: .contain)
             .accessibilityLabel("Filter and Sort Controls")
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
+            .padding(.horizontal, horizontalSizeClass == .compact ? 12 : 16)
+            .padding(.vertical, verticalSizeClass == .compact ? 3 : 8)
             .background(.bar)
 
             Divider()
@@ -104,7 +106,10 @@ struct FilterCriteriaBarView: View {
                 .font(.caption)
                 .accessibilityHidden(true)
 
-            TextField("Filter filename…", text: $session.filterCriteria.searchQuery)
+            TextField(
+                horizontalSizeClass == .compact ? "Filter…" : "Filter filename…",
+                text: $session.filterCriteria.searchQuery
+            )
                 .textFieldStyle(.plain)
                 .font(.caption)
                 .focused($isSearchFocused)
@@ -146,7 +151,11 @@ struct FilterCriteriaBarView: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
-        .frame(minWidth: 80, idealWidth: idealWidth, maxWidth: idealWidth + 40)
+        .frame(
+            minWidth: horizontalSizeClass == .compact ? 72 : 80,
+            idealWidth: idealWidth,
+            maxWidth: idealWidth + 40
+        )
         .background(
             RoundedRectangle(cornerRadius: 6)
                 .fill(Color.secondary.opacity(0.12))
@@ -796,6 +805,20 @@ struct FilterCriteriaBarView: View {
 
     // MARK: - Sort Menu
 
+    private var compactSortTitle: String {
+        let shortField: String
+        switch session.sortOption.field {
+        case .fileName:
+            shortField = "Name"
+        case .captureDate:
+            shortField = "Date"
+        case .starRating:
+            shortField = "Rating"
+        }
+        let arrow = session.sortOption.order == .ascending ? "↑" : "↓"
+        return "\(shortField) \(arrow)"
+    }
+
     private var sortMenu: some View {
         Menu {
             Picker("Sort Field", selection: Binding(
@@ -819,7 +842,9 @@ struct FilterCriteriaBarView: View {
             FilterPillLabel(
                 systemImage: "arrow.up.arrow.down",
                 iconColor: .secondary,
-                title: "\(session.sortOption.field.displayName) (\(session.sortOption.order.displayName))",
+                title: horizontalSizeClass == .compact
+                    ? compactSortTitle
+                    : "\(session.sortOption.field.displayName) (\(session.sortOption.order.displayName))",
                 isActive: false
             )
         }

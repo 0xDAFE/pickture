@@ -3,19 +3,36 @@ import SwiftUI
 struct GridContentView: View {
     let session: CullingSession
     var gridColumns: [GridItem]
+    private let usesCustomGridColumns: Bool
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     @State private var curationFeedbackCounter = 0
 
     init(
         session: CullingSession,
-        gridColumns: [GridItem] = [GridItem(.adaptive(minimum: 185, maximum: 260), spacing: 12)]
+        gridColumns: [GridItem]? = nil
     ) {
         self.session = session
-        self.gridColumns = gridColumns
+        self.usesCustomGridColumns = gridColumns != nil
+        self.gridColumns = gridColumns ?? [GridItem(.adaptive(minimum: 185, maximum: 260), spacing: 12)]
+    }
+
+    private var effectiveGridColumns: [GridItem] {
+        if usesCustomGridColumns {
+            return gridColumns
+        }
+        if horizontalSizeClass == .compact {
+            return [GridItem(.adaptive(minimum: 155, maximum: 260), spacing: 10)]
+        }
+        return gridColumns
+    }
+
+    private var gridPaddingAndSpacing: CGFloat {
+        horizontalSizeClass == .compact ? 10 : 12
     }
 
     private var shouldStackConflictBanner: Bool {
@@ -98,8 +115,8 @@ struct GridContentView: View {
             }
             .scrollIndicators(.hidden)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
+        .padding(.horizontal, horizontalSizeClass == .compact ? 12 : 16)
+        .padding(.vertical, verticalSizeClass == .compact ? 4 : 8)
         .background(.bar)
     }
 
@@ -152,7 +169,7 @@ struct GridContentView: View {
     private var gridLayout: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVGrid(columns: gridColumns, spacing: 12) {
+                LazyVGrid(columns: effectiveGridColumns, spacing: gridPaddingAndSpacing) {
                     ForEach(session.visibleItems) { item in
                         MediaGridCellView(
                             item: item,
@@ -197,7 +214,7 @@ struct GridContentView: View {
                         .id(item.id)
                     }
                 }
-                .padding(16)
+                .padding(horizontalSizeClass == .compact ? 12 : 16)
             }
             .onChange(of: session.selectedItemID) { _, newID in
                 if let newID, session.viewMode == .grid {

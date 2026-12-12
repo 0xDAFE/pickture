@@ -130,7 +130,12 @@ struct PicktureToolbarContent: ToolbarContent {
                 Divider()
             }
 
-            Toggle("Include Subfolders", isOn: $session.isRecursiveSubfolderMode)
+            Toggle(isOn: $session.isRecursiveSubfolderMode) {
+                Label(
+                    "Include Subfolders",
+                    systemImage: session.isRecursiveSubfolderMode ? "folder.fill.badge.gearshape" : "folder"
+                )
+            }
 
             Button {
                 refreshFolder()

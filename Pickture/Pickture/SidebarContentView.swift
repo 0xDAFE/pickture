@@ -66,11 +66,14 @@ struct SidebarContentView: View {
                             .padding(.vertical, 2)
 
                             Button {
-                                session.viewMode = .grid
                                 preferredCompactColumn = .detail
                             } label: {
-                                Label("Return to Grid", systemImage: "arrow.right.circle.fill")
-                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                HStack(spacing: 6) {
+                                    Image(systemName: "arrow.right.circle")
+                                    Text(session.viewMode == .filmstrip ? "Return to Filmstrip" : "Return to Grid")
+                                }
+                                .foregroundStyle(.white)
+                                .frame(maxWidth: .infinity, alignment: .center)
                             }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.regular)
@@ -78,10 +81,14 @@ struct SidebarContentView: View {
                             Button(role: .destructive) {
                                 onCloseFolder()
                             } label: {
-                                Label("Close Folder", systemImage: "xmark.circle")
-                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                HStack(spacing: 6) {
+                                    Image(systemName: "xmark.circle")
+                                    Text("Close Folder")
+                                }
+                                .frame(maxWidth: .infinity, alignment: .center)
                             }
                             .buttonStyle(.bordered)
+                            .tint(.red)
                             .controlSize(.regular)
                         }
                         .padding(.vertical, 4)

@@ -11,12 +11,31 @@ struct FilmstripView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     @ScaledMetric(relativeTo: .caption) private var bottomDockHeight: CGFloat = 138
+    @ScaledMetric(relativeTo: .caption) private var compactBottomDockHeight: CGFloat = 112
     @ScaledMetric(relativeTo: .caption) private var rightDockWidth: CGFloat = 144
+    @ScaledMetric(relativeTo: .caption) private var compactRightDockWidth: CGFloat = 132
 
     @State private var curationFeedbackCounter = 0
+
+    private var isCompactWidth: Bool {
+        horizontalSizeClass == .compact
+    }
+
+    private var isCompactHeight: Bool {
+        verticalSizeClass == .compact
+    }
+
+    private var effectiveDockPosition: FilmstripDockPosition {
+        isCompactHeight ? .right : session.filmstripDockPosition
+    }
+
+    private var usesDedicatedCurationFooter: Bool {
+        isCompactWidth || isCompactHeight
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -25,32 +44,45 @@ struct FilmstripView: View {
                 Divider()
             }
 
-            switch session.filmstripDockPosition {
+            switch effectiveDockPosition {
             case .bottom:
                 VStack(spacing: 0) {
-                    mainCanvasArea
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    canvasWithOptionalFooter
 
                     Divider()
 
                     thumbnailStrip(position: .bottom)
-                        .frame(height: max(138, bottomDockHeight))
+                        .frame(height: isCompactWidth ? max(112, compactBottomDockHeight) : max(138, bottomDockHeight))
                         .background(.bar)
                 }
             case .right:
                 HStack(spacing: 0) {
-                    mainCanvasArea
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    canvasWithOptionalFooter
 
                     Divider()
 
                     thumbnailStrip(position: .right)
-                        .frame(width: max(144, rightDockWidth))
+                        .frame(width: isCompactHeight ? max(132, compactRightDockWidth) : max(144, rightDockWidth))
                         .background(.bar)
                 }
             }
         }
         .sensoryFeedback(.selection, trigger: curationFeedbackCounter)
+    }
+
+    @ViewBuilder
+    private var canvasWithOptionalFooter: some View {
+        VStack(spacing: 0) {
+            mainCanvasArea
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
+
+            if usesDedicatedCurationFooter, let currentItem = session.selectedItem {
+                Divider()
+                compactCurationFooterBar(for: currentItem)
+            }
+        }
+        .background(Color.black.opacity(0.92), ignoresSafeAreaEdges: [.leading, .bottom])
     }
 
     // MARK: - Main Canvas Area
@@ -63,7 +95,6 @@ struct FilmstripView: View {
 
                 ZStack {
                     Color.black.opacity(0.92)
-                        .ignoresSafeArea()
 
                     if currentItem.kind == .video {
                         FilmstripVideoCanvasView(url: currentItem.primaryFile.url, item: currentItem, session: session)
@@ -101,13 +132,15 @@ struct FilmstripView: View {
                                 FilmstripRepresentationControls(item: currentItem, session: session)
                             }
                         }
-                        .padding(12)
+                        .padding(isCompactHeight ? 8 : 12)
 
                         Spacer()
 
-                        floatingCurationBar(for: currentItem)
-                            .padding(.horizontal, 12)
-                            .padding(.bottom, 12)
+                        if !usesDedicatedCurationFooter {
+                            floatingCurationBar(for: currentItem)
+                                .padding(.horizontal, 12)
+                                .padding(.bottom, 12)
+                        }
                     }
                 }
             }
@@ -172,7 +205,7 @@ struct FilmstripView: View {
             .accessibilityLabel("Next Item")
             .accessibilityHint("Navigates to the next item")
         }
-        .padding(.vertical, 72)
+        .padding(.vertical, isCompactHeight ? 44 : 72)
     }
 
     // MARK: - Floating Curation Bar
@@ -205,7 +238,47 @@ struct FilmstripView: View {
         .accessibilityLabel("Curation Controls")
     }
 
-    private func starRatingCapsule(for item: MediaItem, curation: CurationMetadata) -> some View {
+    @ViewBuilder
+    private func compactCurationFooterBar(for item: MediaItem) -> some View {
+        let curation = session.curationMetadata(for: item)
+        let buttonWidth: CGFloat = isCompactHeight ? 34 : 36
+        let buttonHeight: CGFloat = isCompactHeight ? 38 : 44
+
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                starRatingCapsule(for: item, curation: curation, minButtonWidth: buttonWidth, minButtonHeight: buttonHeight)
+                pickFlagCapsule(for: item, curation: curation, minButtonWidth: buttonWidth, minButtonHeight: buttonHeight)
+                colorLabelCapsule(for: item, curation: curation, minButtonWidth: buttonWidth, minButtonHeight: buttonHeight)
+            }
+
+            VStack(spacing: 6) {
+                starRatingCapsule(for: item, curation: curation, minButtonWidth: buttonWidth, minButtonHeight: buttonHeight)
+                HStack(spacing: 8) {
+                    pickFlagCapsule(for: item, curation: curation, minButtonWidth: buttonWidth, minButtonHeight: buttonHeight)
+                    colorLabelCapsule(for: item, curation: curation, minButtonWidth: buttonWidth, minButtonHeight: buttonHeight)
+                }
+            }
+
+            VStack(spacing: 6) {
+                starRatingCapsule(for: item, curation: curation, minButtonWidth: buttonWidth, minButtonHeight: buttonHeight)
+                pickFlagCapsule(for: item, curation: curation, minButtonWidth: buttonWidth, minButtonHeight: buttonHeight)
+                colorLabelCapsule(for: item, curation: curation, minButtonWidth: buttonWidth, minButtonHeight: buttonHeight)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 8)
+        .padding(.vertical, isCompactHeight ? 4 : 6)
+        .background(Color.black.opacity(0.92))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Curation Controls")
+    }
+
+    private func starRatingCapsule(
+        for item: MediaItem,
+        curation: CurationMetadata,
+        minButtonWidth: CGFloat = 44,
+        minButtonHeight: CGFloat = 44
+    ) -> some View {
         HStack(spacing: touchAdjustedSpacing(4)) {
             Button {
                 session.setStarRating(0, for: item)
@@ -215,7 +288,7 @@ struct FilmstripView: View {
                     .font(.caption)
                     .foregroundStyle(curation.starRating == 0 ? .white : .white.opacity(0.55))
                     #if !os(macOS)
-                    .frame(minWidth: 44, minHeight: 44)
+                    .frame(minWidth: minButtonWidth, minHeight: minButtonHeight)
                     .contentShape(Rectangle())
                     #endif
             }
@@ -236,7 +309,7 @@ struct FilmstripView: View {
                         .font(.subheadline)
                         .foregroundStyle(isActiveStar ? .yellow : .white.opacity(0.55))
                         #if !os(macOS)
-                        .frame(minWidth: 44, minHeight: 44)
+                        .frame(minWidth: minButtonWidth, minHeight: minButtonHeight)
                         .contentShape(Rectangle())
                         #endif
                 }
@@ -247,14 +320,19 @@ struct FilmstripView: View {
                 .help("Set Rating \(star) (\(star))")
             }
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, minButtonWidth < 40 ? 6 : 8)
         #if os(macOS)
         .padding(.vertical, 6)
         #endif
         .background(.black.opacity(0.65), in: Capsule())
     }
 
-    private func pickFlagCapsule(for item: MediaItem, curation: CurationMetadata) -> some View {
+    private func pickFlagCapsule(
+        for item: MediaItem,
+        curation: CurationMetadata,
+        minButtonWidth: CGFloat = 44,
+        minButtonHeight: CGFloat = 44
+    ) -> some View {
         HStack(spacing: touchAdjustedSpacing(6)) {
             Button {
                 session.setPickFlag(.picked, for: item)
@@ -265,7 +343,7 @@ struct FilmstripView: View {
                     .padding(6)
                     .background(curation.pickFlag == .picked ? Color.green : Color.clear, in: Circle())
                     #if !os(macOS)
-                    .frame(minWidth: 44, minHeight: 44)
+                    .frame(minWidth: minButtonWidth, minHeight: minButtonHeight)
                     .contentShape(Rectangle())
                     #endif
             }
@@ -284,7 +362,7 @@ struct FilmstripView: View {
                     .padding(6)
                     .background(curation.pickFlag == .unflagged ? Color.secondary : Color.clear, in: Circle())
                     #if !os(macOS)
-                    .frame(minWidth: 44, minHeight: 44)
+                    .frame(minWidth: minButtonWidth, minHeight: minButtonHeight)
                     .contentShape(Rectangle())
                     #endif
             }
@@ -303,7 +381,7 @@ struct FilmstripView: View {
                     .padding(6)
                     .background(curation.pickFlag == .rejected ? Color.red : Color.clear, in: Circle())
                     #if !os(macOS)
-                    .frame(minWidth: 44, minHeight: 44)
+                    .frame(minWidth: minButtonWidth, minHeight: minButtonHeight)
                     .contentShape(Rectangle())
                     #endif
             }
@@ -313,14 +391,19 @@ struct FilmstripView: View {
             .accessibilityAddTraits(curation.pickFlag == .rejected ? .isSelected : [])
             .help("Reject (X or -)")
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, minButtonWidth < 40 ? 6 : 8)
         #if os(macOS)
         .padding(.vertical, 4)
         #endif
         .background(.black.opacity(0.65), in: Capsule())
     }
 
-    private func colorLabelCapsule(for item: MediaItem, curation: CurationMetadata) -> some View {
+    private func colorLabelCapsule(
+        for item: MediaItem,
+        curation: CurationMetadata,
+        minButtonWidth: CGFloat = 44,
+        minButtonHeight: CGFloat = 44
+    ) -> some View {
         let primaryColors: [ColorLabel] = [.red, .yellow, .green, .blue]
         let extraColors: [ColorLabel] = [.orange, .purple, .grey]
         let isExtraSelected = extraColors.contains(curation.colorLabel)
@@ -342,7 +425,7 @@ struct FilmstripView: View {
                     }
                 }
                 #if !os(macOS)
-                .frame(minWidth: 44, minHeight: 44)
+                .frame(minWidth: minButtonWidth, minHeight: minButtonHeight)
                 .contentShape(Rectangle())
                 #endif
             }
@@ -360,7 +443,7 @@ struct FilmstripView: View {
                 } label: {
                     colorLabelIndicatorView(color: color, isSelected: isSelected)
                         #if !os(macOS)
-                        .frame(minWidth: 44, minHeight: 44)
+                        .frame(minWidth: minButtonWidth, minHeight: minButtonHeight)
                         .contentShape(Rectangle())
                         #endif
                 }
@@ -399,7 +482,7 @@ struct FilmstripView: View {
                     }
                 }
                 #if !os(macOS)
-                .frame(minWidth: 44, minHeight: 44)
+                .frame(minWidth: minButtonWidth, minHeight: minButtonHeight)
                 .contentShape(Rectangle())
                 #endif
             }
@@ -412,7 +495,7 @@ struct FilmstripView: View {
             .accessibilityHint("Choose Orange, Purple, or Grey label")
             .help("More Colors (Orange, Purple, Grey)")
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, minButtonWidth < 40 ? 6 : 8)
         #if os(macOS)
         .padding(.vertical, 6)
         #endif
