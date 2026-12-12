@@ -633,6 +633,34 @@ struct FilmstripScrubber: View {
     @State private var isUserScrolling: Bool = false
     @State private var macDragAnchorIndex: Int? = nil
 
+    private var effectiveSelectedItemID: String? {
+        isUserScrolling ? (scrubbedItemID ?? session.selectedItemID) : session.selectedItemID
+    }
+
+    private var scrollPositionBinding: Binding<String?> {
+        Binding(
+            get: {
+                effectiveSelectedItemID
+            },
+            set: { newID in
+                scrubbedItemID = newID
+                guard CullingLayoutCalculator.shouldApplyScrubberSelection(
+                    newID: newID,
+                    currentSelectedID: session.selectedItemID,
+                    isUserScrolling: isUserScrolling,
+                    isScrubbing: session.isScrubbing,
+                    isProgrammaticJump: isProgrammaticJump
+                ), let newID else { return }
+                var tx = Transaction(animation: nil)
+                tx.disablesAnimations = true
+                withTransaction(tx) {
+                    session.selectedItemID = newID
+                }
+                ScrubberHaptics.fireSelectionChanged()
+            }
+        )
+    }
+
     var body: some View {
         GeometryReader { geo in
             let isHorizontal = dockPosition == .bottom
@@ -646,9 +674,12 @@ struct FilmstripScrubber: View {
             }()
             let activeTileSpan = isHorizontal ? activeTileRawSize.width : activeTileRawSize.height
             let activeSlotSpan = activeTileSpan + CullingLayoutCalculator.scrubberActiveTileBreathingMargin * 2.0
+            let inactiveTileRawSize = CullingLayoutCalculator.scrubberInactiveTileSize(for: dockPosition)
+            let inactiveTileSpan = isHorizontal ? inactiveTileRawSize.width : inactiveTileRawSize.height
+            let referenceSlotSpan = inactiveTileSpan + CullingLayoutCalculator.scrubberActiveTileBreathingMargin * 2.0
             let halfViewportInset = CullingLayoutCalculator.scrubberHalfViewportInset(
                 scrubberSpan: scrubberSpan,
-                activeTileSpan: activeSlotSpan
+                activeTileSpan: referenceSlotSpan
             )
             let pageStride = max(1.0, mainCanvasWidth + CullingLayoutCalculator.filmstripInterPageGutter)
             let liveSwipeOffset = CullingLayoutCalculator.scrubberDragInterpolationOffset(
@@ -667,9 +698,6 @@ struct FilmstripScrubber: View {
                             }
                         }
                         .scrollTargetLayout()
-                        .transaction { transaction in
-                            transaction.animation = nil
-                        }
                         .offset(x: liveSwipeOffset)
                     } else {
                         LazyVStack(spacing: CullingLayoutCalculator.scrubberInterTileSpacing) {
@@ -678,14 +706,14 @@ struct FilmstripScrubber: View {
                             }
                         }
                         .scrollTargetLayout()
-                        .transaction { transaction in
-                            transaction.animation = nil
-                        }
                         .offset(y: liveSwipeOffset)
                     }
                 }
+                .transaction { transaction in
+                    transaction.animation = nil
+                }
                 .contentMargins(isHorizontal ? .horizontal : .vertical, halfViewportInset, for: .scrollContent)
-                .scrollPosition(id: $scrubbedItemID, anchor: .center)
+                .scrollPosition(id: scrollPositionBinding, anchor: .center)
                 .scrollIndicators(.hidden)
                 .modifier(
                     ScrubberScrollPhaseAndVelocityModifier(
@@ -727,31 +755,12 @@ struct FilmstripScrubber: View {
                         }
                     }
                 }
-                .onChange(of: scrubbedItemID) { _, newID in
-                    guard CullingLayoutCalculator.shouldApplyScrubberSelection(
-                        newID: newID,
-                        currentSelectedID: session.selectedItemID,
-                        isUserScrolling: isUserScrolling,
-                        isScrubbing: session.isScrubbing,
-                        isProgrammaticJump: isProgrammaticJump
-                    ), let newID else { return }
-                    var tx = Transaction(animation: nil)
-                    tx.disablesAnimations = true
-                    withTransaction(tx) {
-                        session.selectedItemID = newID
-                    }
-                    ScrubberHaptics.fireSelectionChanged()
-                }
                 .onChange(of: session.selectedItemID) { _, newID in
                     guard let newID else { return }
+                    let isTapJumpTarget = isProgrammaticJump && scrubbedItemID == newID
                     scrubbedItemID = newID
-                    guard !isUserScrolling else { return }
-                    isProgrammaticJump = true
-                    withAnimation(.snappy(duration: 0.22)) {
-                        proxy.scrollTo(newID, anchor: .center)
-                    } completion: {
-                        isProgrammaticJump = false
-                    }
+                    guard !isUserScrolling, !isTapJumpTarget else { return }
+                    proxy.scrollTo(newID, anchor: .center)
                 }
                 .onChange(of: activeSlotSpan) { _, _ in
                     centerPlayheadIfNeeded(proxy: proxy)
@@ -769,7 +778,7 @@ struct FilmstripScrubber: View {
     }
 
     private func scrubberCell(for item: MediaItem, proxy: ScrollViewProxy) -> some View {
-        let isSelected = session.selectedItemID == item.id
+        let isSelected = effectiveSelectedItemID == item.id
         return FilmstripThumbnailCell(
             item: item,
             curation: session.curationMetadata(for: item),
@@ -788,11 +797,11 @@ struct FilmstripScrubber: View {
                 var tx = Transaction(animation: nil)
                 tx.disablesAnimations = true
                 withTransaction(tx) {
+                    scrubbedItemID = item.id
                     session.selectedItemID = item.id
                 }
                 // Smoothly scroll the scrubber ribbon to center the tapped tile
                 withAnimation(.snappy(duration: 0.22)) {
-                    scrubbedItemID = item.id
                     proxy.scrollTo(item.id, anchor: .center)
                 } completion: {
                     isProgrammaticJump = false
@@ -802,7 +811,7 @@ struct FilmstripScrubber: View {
                 await session.loadThumbnailImage(for: item, maxPixelSize: 360)
             },
             onThumbnailLoaded: { [session, item] image in
-                session.recordThumbnailAspectRatio(image.aspectRatio, for: item.id)
+                session.recordThumbnailAspectRatio(image.aspectRatio, for: item)
             },
             hydrateMetadata: { [session, item] in
                 await session.hydrateMetadata(for: item)
