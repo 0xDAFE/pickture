@@ -428,4 +428,103 @@ struct UIResponsivenessPerformanceRegressionTests {
 
         _ = await session.closeFolder(force: true)
     }
+
+    // MARK: - Code Review Follow-Ups: SMB EXIF Preload Gate & Superseded Discovery Cancellation
+
+    @Test("Throttled .networkShare skips eager background EXIF preloading while High-Speed LAN and .internalSSD run it")
+    func throttledNetworkShareSkipsEagerExifPreloading() async throws {
+        let root = try makeTemporaryDirectory(prefix: "PicktureUISMBExifGate")
+        let mediaDir = root.appendingPathComponent("Shoot", isDirectory: true)
+        let storeDir = root.appendingPathComponent(".store", isDirectory: true)
+        try FileManager.default.createDirectory(at: mediaDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        for i in 1...10 {
+            try writeSampleJPEG(
+                to: mediaDir.appendingPathComponent("SMB_\(String(format: "%02d", i)).JPG"),
+                width: 16,
+                height: 16,
+                cameraModel: "Leica Q3",
+                lensModel: "Summilux 28mm f/1.7"
+            )
+        }
+
+        let session = CullingSession(storageRootURL: storeDir)
+        session.isSyncSuspended = true
+        try await session.openFolderAsync(at: mediaDir, lazySidecars: true)
+        await session.waitForBackgroundExifPreloading()
+        // Baseline: .internalSSD eagerly preloaded EXIF on open
+        #expect(session.storageVolumeProfile == .internalSSD)
+        #expect(session.availableCameraModels == ["Leica Q3"])
+
+        // Reset cached EXIF & switch to throttled .networkShare (High-Speed LAN off)
+        await session.resetMetadataSyncStore()
+        #expect(session.availableCameraModels.isEmpty)
+
+        session.setStorageVolumeProfile(.networkShare)
+        session.setHighSpeedLANOverride(false)
+        let flushesBeforeNetworkPreload = session.exifProgressFlushCount
+        session.startBackgroundExifPreloading(for: session.items)
+        await session.waitForBackgroundExifPreloading()
+
+        #expect(session.isExifPreloading == false)
+        #expect(session.exifProgressFlushCount == flushesBeforeNetworkPreload)
+        #expect(session.availableCameraModels.isEmpty)
+
+        // Enabling High-Speed LAN override on .networkShare allows background EXIF preloading
+        session.setHighSpeedLANOverride(true)
+        await session.waitForBackgroundExifPreloading()
+
+        #expect(session.isExifPreloading == false)
+        #expect(session.indexedExifCount == 10)
+        #expect(session.availableCameraModels == ["Leica Q3"])
+        #expect(session.availableLensModels == ["Summilux 28mm f/1.7"])
+
+        _ = await session.closeFolder(force: true)
+    }
+
+    @Test("Switching folders immediately cancels a superseded in-flight folder open without leaking stale items")
+    func switchingFoldersCancelsSupersededDiscoveryCleanly() async throws {
+        let root = try makeTemporaryDirectory(prefix: "PicktureUICancelOpen")
+        let folderA = root.appendingPathComponent("LargeFolderA", isDirectory: true)
+        let folderB = root.appendingPathComponent("TargetFolderB", isDirectory: true)
+        let storeDir = root.appendingPathComponent(".store", isDirectory: true)
+        try FileManager.default.createDirectory(at: folderA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: folderB, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let emptyByte = Data("x".utf8)
+        for sub in 0..<25 {
+            let subDir = folderA.appendingPathComponent(String(format: "Sub_%02d", sub), isDirectory: true)
+            try FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
+            for idx in 0..<20 {
+                try emptyByte.write(to: subDir.appendingPathComponent(String(format: "OLD_%02d_%02d.JPG", sub, idx)))
+            }
+        }
+
+        for idx in 1...3 {
+            try emptyByte.write(to: folderB.appendingPathComponent("FINAL_\(idx).JPG"))
+        }
+
+        let session = CullingSession(storageRootURL: storeDir, subfolderMode: .recursive)
+        session.isSyncSuspended = true
+
+        // Launch a multi-directory open on Folder A, then immediately supersede with Folder B
+        let supersededTask = Task { @MainActor in
+            try? await session.openFolderAsync(at: folderA, lazySidecars: true)
+        }
+        await Task.yield()
+
+        try await session.openFolderAsync(at: folderB, lazySidecars: true)
+        await supersededTask.value
+
+        #expect(session.isDiscovering == false)
+        #expect(session.currentFolderURL?.standardizedFileURL == folderB.standardizedFileURL)
+        #expect(session.items.count == 3)
+        #expect(session.items.allSatisfy { $0.baseName.hasPrefix("FINAL_") })
+        #expect(session.metadataSyncEngine.syncStateByItemID.count == 3)
+        #expect(session.lastErrorMessage == nil)
+
+        _ = await session.closeFolder(force: true)
+    }
 }

@@ -982,15 +982,6 @@ nonisolated struct PreparedFilterCriteria: Sendable {
 
         return true
     }
-
-    public func matches(
-        item: MediaItem,
-        curation: CurationMetadata,
-        exif: ExifMetadata?,
-        syncState: SyncState
-    ) -> Bool {
-        matches(item: item, metadata: curation, exif: exif, syncState: syncState)
-    }
 }
 
 nonisolated enum SortField: String, Codable, CaseIterable, Hashable, Sendable {

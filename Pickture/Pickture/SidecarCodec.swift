@@ -258,16 +258,7 @@ nonisolated enum SidecarCodec {
             }
 
             let writtenDir = writtenURL.deletingLastPathComponent().standardizedFileURL
-            if var cached = DirectoryListingCache.shared.contents(for: writtenDir) {
-                let stdWritten = writtenURL.standardizedFileURL
-                if DirectoryListingCache.shared.fileURL(
-                    namedLowercased: stdWritten.lastPathComponent.lowercased(),
-                    in: writtenDir
-                ) == nil {
-                    cached.append(stdWritten)
-                    DirectoryListingCache.shared.setContents(cached, for: writtenDir)
-                }
-            }
+            DirectoryListingCache.shared.insertURL(writtenURL, for: writtenDir)
         }
 
         return WriteResult(writtenURLs: actualWritten, primaryWrittenData: primaryWrittenData)

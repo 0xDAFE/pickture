@@ -201,6 +201,16 @@ actor MediaCache {
         return urlsToRemove
     }
 
+    private nonisolated func removeEvictedFiles(_ urls: [URL]) async {
+        guard !urls.isEmpty else { return }
+        await BlockingIOExecutor.run(qos: .userInitiated) {
+            let fm = FileManager.default
+            for url in urls {
+                try? fm.removeItem(at: url)
+            }
+        }
+    }
+
     @concurrent
     nonisolated func storeData(_ data: Data, forKey key: String, pixelWidth: Int? = nil, pixelHeight: Int? = nil) async {
         guard !Task.isCancelled else { return }
@@ -212,20 +222,11 @@ actor MediaCache {
         }
         guard !Task.isCancelled else {
             let fileURL = cacheDirectoryURL.appendingPathComponent(fileName)
-            await BlockingIOExecutor.run(qos: .utility) {
-                try? FileManager.default.removeItem(at: fileURL)
-            }
+            await removeEvictedFiles([fileURL])
             return
         }
         let evictedURLs = await recordEntry(key: key, fileName: fileName, byteSize: byteSize, pixelWidth: pixelWidth, pixelHeight: pixelHeight)
-        if !evictedURLs.isEmpty {
-            await BlockingIOExecutor.run(qos: .utility) {
-                let fm = FileManager.default
-                for url in evictedURLs {
-                    try? fm.removeItem(at: url)
-                }
-            }
-        }
+        await removeEvictedFiles(evictedURLs)
     }
 
     private func applyNewCacheSizeLimit(_ newLimitBytes: Int64) -> [URL] {
@@ -237,14 +238,7 @@ actor MediaCache {
     @concurrent
     nonisolated func setCacheSizeLimitBytes(_ newLimitBytes: Int64) async {
         let evictedURLs = await applyNewCacheSizeLimit(newLimitBytes)
-        if !evictedURLs.isEmpty {
-            await BlockingIOExecutor.run(qos: .userInitiated) {
-                let fm = FileManager.default
-                for url in evictedURLs {
-                    try? fm.removeItem(at: url)
-                }
-            }
-        }
+        await removeEvictedFiles(evictedURLs)
     }
 
     private func clearIndexAndCollectFiles() -> [URL] {
@@ -261,14 +255,7 @@ actor MediaCache {
     @concurrent
     nonisolated func clear() async {
         let urls = await clearIndexAndCollectFiles()
-        if !urls.isEmpty {
-            await BlockingIOExecutor.run(qos: .userInitiated) {
-                let fm = FileManager.default
-                for url in urls {
-                    try? fm.removeItem(at: url)
-                }
-            }
-        }
+        await removeEvictedFiles(urls)
     }
 
     func metrics() -> (totalBytes: Int64, limitBytes: Int64, count: Int) {

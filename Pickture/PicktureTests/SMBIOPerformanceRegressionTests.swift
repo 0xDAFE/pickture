@@ -499,23 +499,119 @@ struct SMBIOPerformanceRegressionTests {
         #expect(survivingPreviews == 5, "All 5x 2048px previews must survive 200x 360px thumbnail insertions")
     }
 
-    // MARK: - P1-6: FileProvider / CloudStorage / LiveFiles / FUSE Detection & ExifHeaderExtractor
+    private final class BlockingGate: @unchecked Sendable {
+        private let condition = NSCondition()
+        private var isOpen = false
 
-    @Test("StorageVolumeDetector classifies FileProvider, CloudStorage, LiveFiles, CIFS, and FUSE mounts as .networkShare")
+        func wait(timeoutSeconds: TimeInterval) {
+            condition.lock()
+            defer { condition.unlock() }
+            let deadline = Date().addingTimeInterval(timeoutSeconds)
+            while !isOpen {
+                if !condition.wait(until: deadline) {
+                    break
+                }
+            }
+        }
+
+        func open() {
+            condition.lock()
+            isOpen = true
+            condition.broadcast()
+            condition.unlock()
+        }
+    }
+
+    // MARK: - P0-4: Cooperative Thread Pool Non-Starvation Under 16x Blocking I/O
+
+    @Test("16 concurrent blocking I/O operations on BlockingIOExecutor do not starve cooperative actors (< 20ms)")
+    func blockingIOExecutorDoesNotStarveCooperativeActors() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let cache = MediaCache(cacheDirectoryURL: root.appendingPathComponent("cache", isDirectory: true))
+        let prefetch = PrefetchCoordinator(
+            isItemCached: { _, _ in false },
+            previewFetcher: { _, _ in }
+        )
+
+        let gate = BlockingGate()
+        defer { gate.open() }
+
+        // Launch 16 concurrent blocking operations onto BlockingIOExecutor (up to 500ms timeout,
+        // released immediately after measuring cooperative actor latency so parallel tests aren't starved)
+        let blockingStorm = Task.detached {
+            await withTaskGroup(of: Void.self) { group in
+                for _ in 0..<16 {
+                    group.addTask {
+                        await BlockingIOExecutor.run(qos: .userInitiated) {
+                            gate.wait(timeoutSeconds: 0.5)
+                        }
+                    }
+                }
+                for await _ in group {}
+            }
+        }
+
+        // Give the blocking storm a brief moment to saturate all bounded worker slots
+        try? await Task.sleep(nanoseconds: 40_000_000)
+
+        let clock = ContinuousClock()
+        let actorLatency = await clock.measure {
+            _ = await cache.metrics()
+            _ = await prefetch.activeTaskCount
+        }
+
+        gate.open()
+        #expect(actorLatency < .milliseconds(20), "Cooperative actors must remain responsive (< 20ms) under 16x blocking I/O, got \(actorLatency)")
+        await blockingStorm.value
+    }
+
+    // MARK: - P1-6: FileProvider OS-Contract Detection, Atomic Cache Insert & Coalesced Cancel
+
+    @Test("StorageVolumeDetector classifies OS-contract FileProvider, ubiquitous, lifs, cifs, webdavfs, and FUSE mounts as .networkShare")
     func storageVolumeDetectorClassifiesFileProviderAndRemoteTypes() {
         let cases: [StorageVolumeDetector.VolumeAttributes] = [
-            .init(path: "/Users/alice/Library/CloudStorage/SynologyDrive-NAS/Photos", volumeIsLocal: true, volumeIsInternal: true, statfsIsLocal: true, statfsFSTypeName: "apfs"),
-            .init(path: "/private/var/mobile/Library/LiveFiles/com.apple.filesystems.smbclientd/Share", volumeIsLocal: true, volumeIsInternal: true, statfsIsLocal: true, statfsFSTypeName: "apfs"),
-            .init(path: "/private/var/mobile/Containers/Shared/AppGroup/1234/File Provider Storage/Photos", volumeIsLocal: true, volumeIsInternal: true, statfsIsLocal: true, statfsFSTypeName: "apfs"),
             .init(path: "/Users/alice/Photos", volumeIsLocal: true, volumeIsInternal: true, isUbiquitousItem: true),
+            .init(path: "/Users/alice/Photos", volumeIsLocal: true, volumeIsInternal: true, isFileProviderItem: true),
             .init(path: "/Volumes/Share", volumeIsLocal: true, statfsIsLocal: true, statfsFSTypeName: "lifs"),
             .init(path: "/Volumes/Share", volumeIsLocal: true, statfsIsLocal: true, statfsFSTypeName: "cifs"),
+            .init(path: "/Volumes/Share", volumeIsLocal: true, statfsIsLocal: true, statfsFSTypeName: "webdavfs"),
             .init(path: "/Volumes/RemoteSSH", volumeIsLocal: true, statfsIsLocal: true, statfsFSTypeName: "macfuse"),
+            .init(path: "/Volumes/RemoteSSH", volumeIsLocal: true, statfsIsLocal: true, statfsFSTypeName: "fuse-t"),
             .init(path: "/Volumes/RemoteSSH", volumeIsLocal: true, statfsIsLocal: true, statfsFSTypeName: "sshfs")
         ]
 
         for attrs in cases {
             #expect(StorageVolumeDetector.profile(for: attrs) == .networkShare, "Expected .networkShare for \(attrs.path) / \(attrs.statfsFSTypeName ?? "nil")")
+        }
+    }
+
+    @Test("DirectoryListingCache.insertURL atomically updates listings and lowercased index under concurrent writes")
+    func directoryListingCacheAtomicInsertURL() async {
+        let dir = URL(fileURLWithPath: "/tmp/pickture_atomic_insert_\(UUID().uuidString)")
+        let cache = DirectoryListingCache()
+        let initialURL = dir.appendingPathComponent("DSC_0000.ARW")
+        cache.setContents([initialURL], for: dir)
+
+        await withTaskGroup(of: Void.self) { group in
+            for i in 1...50 {
+                let xmpURL = dir.appendingPathComponent(String(format: "DSC_%04d.xmp", i))
+                group.addTask {
+                    cache.insertURL(xmpURL, for: dir)
+                }
+            }
+            for await _ in group {}
+        }
+
+        let all = cache.contents(for: dir) ?? []
+        let snapshot = cache.lowercasedIndexSnapshot(for: dir) ?? [:]
+        #expect(all.count == 51)
+        #expect(snapshot.count == 51)
+        for i in 1...50 {
+            let key = String(format: "dsc_%04d.xmp", i)
+            #expect(cache.fileURL(namedLowercased: key, in: dir) != nil)
+            #expect(snapshot[key] != nil)
         }
     }
 
@@ -583,5 +679,69 @@ struct SMBIOPerformanceRegressionTests {
         let (img1, img2) = await (first, second)
         #expect(img1 != nil)
         #expect(img2 != nil)
+    }
+
+    @Test("Cancelled coalesced loadPreviewImage waiter returns nil immediately while remaining waiter succeeds")
+    @MainActor
+    func cancelledCoalescedPreviewWaiterReturnsImmediatelyWithoutStalling() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let imgURL = root.appendingPathComponent("coalesce_cancel.jpg")
+        try makeJPEGData(width: 800, height: 600).write(to: imgURL)
+        let file = MediaFile(url: imgURL, formatKind: .raster)
+        let item = MediaItem(
+            id: file.id,
+            baseName: file.baseName,
+            directoryURL: root,
+            relativeDirectoryPath: "",
+            kind: .photo,
+            primaryFile: file,
+            mediaPair: nil,
+            sidecarURL: nil
+        )
+
+        let limiter = HeavyDecodeLimiter(maxConcurrent: 1)
+        let pipeline = MediaPipeline(
+            cacheDirectoryURL: root.appendingPathComponent("cache", isDirectory: true),
+            heavyDecodeLimiter: limiter
+        )
+
+        // Hold the sole decode permit so the shared loadPreviewImage task stays parked
+        let permitHeld = AsyncSignal()
+        let releasePermit = AsyncSignal()
+        let blocker = Task {
+            await limiter.withPermit {
+                await permitHeld.signal()
+                await releasePermit.wait()
+            }
+        }
+        await permitHeld.wait()
+
+        let waiterA = Task { @MainActor in
+            await pipeline.loadPreviewImage(for: item, previewSource: .preferRaster, maxPixelSize: 2048)
+        }
+        let waiterB = Task { @MainActor in
+            await pipeline.loadPreviewImage(for: item, previewSource: .preferRaster, maxPixelSize: 2048)
+        }
+
+        // Allow both waiters to register onto the shared in-flight entry
+        try? await Task.sleep(nanoseconds: 25_000_000)
+
+        let cancelClock = ContinuousClock()
+        var waiterAResult: CGImage? = nil
+        let cancelElapsed = await cancelClock.measure {
+            waiterA.cancel()
+            waiterAResult = await waiterA.value
+        }
+
+        #expect(waiterAResult == nil)
+        #expect(cancelElapsed < .milliseconds(100), "Cancelled waiter must return promptly without blocking behind remaining waiter, took \(cancelElapsed)")
+
+        // Release permit; waiterB must still complete and receive the decoded image
+        await releasePermit.signal()
+        await blocker.value
+        let waiterBResult = await waiterB.value
+        #expect(waiterBResult != nil)
     }
 }

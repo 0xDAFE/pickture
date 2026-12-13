@@ -553,4 +553,159 @@ struct SyncAndPrefetchPerformanceRegressionTests {
         #expect(!results.contains("PAIR_3#preferRaster"))
         await coordinator.cancelAll()
     }
+
+    // MARK: - Review Findings Regression Tests
+
+    @Test("Flush finishing after resetSessionState does not leak Folder A snapshots or sync state into Folder B")
+    @MainActor
+    func flushFinishingAfterResetSessionStateDoesNotLeakIntoNewFolder() async throws {
+        let rootA = try makeTemporaryDirectory()
+        let rootB = try makeTemporaryDirectory()
+        defer {
+            DirectoryListingCache.shared.clear(for: rootA)
+            DirectoryListingCache.shared.clear(for: rootB)
+            try? FileManager.default.removeItem(at: rootA)
+            try? FileManager.default.removeItem(at: rootB)
+        }
+
+        let itemA = try makePhotoItem(in: rootA, fileName: "FOLDER_A.JPG")
+        let itemB = try makePhotoItem(in: rootB, fileName: "FOLDER_B.JPG")
+
+        let storeRoot = rootA.appendingPathComponent(".sync-store", isDirectory: true)
+        let engine = MetadataSyncEngine(storeDirectoryURL: storeRoot)
+        engine.isSyncSuspended = true
+        DirectoryListingCache.shared.setContents([itemA.primaryFile.url], for: rootA)
+        engine.initializeMetadata(for: [itemA], isLazy: true)
+        engine.updateCurationMetadata(CurationMetadata(starRating: 5, pickFlag: .picked), for: itemA)
+
+        // Deterministically switch folders (resetSessionState + initialize Folder B) the instant
+        // itemA's flush enters .loading while performDiskFlush is still in flight.
+        var didSwitchFoldersMidFlush = false
+        engine.onStateChange = {
+            if !didSwitchFoldersMidFlush && engine.syncState(for: itemA) == .loading {
+                didSwitchFoldersMidFlush = true
+                engine.resetSessionState()
+                DirectoryListingCache.shared.setContents([itemB.primaryFile.url], for: rootB)
+                engine.initializeMetadata(for: [itemB], isLazy: true)
+            }
+        }
+
+        await engine.flushPendingWrites(in: [itemA])
+
+        #expect(didSwitchFoldersMidFlush == true)
+        // Folder A's completing flush must NOT leak into Folder B's in-memory maps
+        #expect(engine.baseSnapshotByItemID[itemA.id] == nil)
+        #expect(engine.syncStateByItemID[itemA.id] == nil)
+        #expect(engine.metadataByItemID[itemA.id] == nil)
+        #expect(engine.conflictsByItemID[itemA.id] == nil)
+        #expect(engine.pendingWritesCount == 0)
+        #expect(engine.syncSummaryState == .synced)
+        #expect(engine.syncState(for: itemB) == .synced)
+    }
+
+    @Test("HydrationQueueActor and MetadataSyncEngine coalesce background and visible-cell hydration without cancelling or duplicating reads")
+    func backgroundAndVisibleCellHydrationCoalesceWithoutCancellingOrDuplicating() async throws {
+        // 1. Direct HydrationQueueActor coalescing & promotion test:
+        //    - Active in-flight read: background (highPriority: false) + visible cell (highPriority: true)
+        //      on the same ID must execute the operation ONCE and deliver the result to BOTH waiters.
+        let queue = HydrationQueueActor(maxConcurrentWorkers: 1)
+        let executionCount = LockedArray<String>()
+        let started = AsyncSignal()
+        let release = AsyncSignal()
+
+        let bgTask = Task {
+            await queue.enqueue(id: "shared_item", highPriority: false) { () -> String? in
+                executionCount.append("bg")
+                await started.signal()
+                await release.wait()
+                return "hydrated_value"
+            }
+        }
+        await started.wait()
+
+        // Visible cell requests the exact same ID while bgTask is in-flight
+        let cellTask = Task {
+            await queue.enqueue(id: "shared_item", highPriority: true) { () -> String? in
+                executionCount.append("cell_duplicate")
+                return "should_not_run"
+            }
+        }
+
+        // Also test LIFO promotion of a queued low-priority request behind the active blocker
+        let queuedBgTask = Task {
+            await queue.enqueue(id: "queued_target", highPriority: false) { () -> String? in
+                executionCount.append("queued_target")
+                return "promoted_value"
+            }
+        }
+        while await queue.pendingCount < 1 {
+            await Task.yield()
+        }
+        let queuedOtherTask = Task {
+            await queue.enqueue(id: "other_item", highPriority: false) { () -> String? in
+                executionCount.append("other_item")
+                return "other_value"
+            }
+        }
+        while await queue.pendingCount < 2 {
+            await Task.yield()
+        }
+        // Visible cell arrives for "queued_target" -> promotes to front & coalesces without duplicating
+        let promotedCellTask = Task {
+            await queue.enqueue(id: "queued_target", highPriority: true) { () -> String? in
+                executionCount.append("promoted_duplicate")
+                return "should_not_run"
+            }
+        }
+
+        // Wait deterministically until both visible-cell callers have coalesced onto the existing entries
+        while true {
+            let sharedWaiters = await queue.waiterCount(for: "shared_item")
+            let queuedWaiters = await queue.waiterCount(for: "queued_target")
+            if sharedWaiters >= 2 && queuedWaiters >= 2 { break }
+            await Task.yield()
+        }
+
+        await release.signal()
+
+        let bgResult = await bgTask.value
+        let cellResult = await cellTask.value
+        let queuedBgResult = await queuedBgTask.value
+        let promotedCellResult = await promotedCellTask.value
+        _ = await queuedOtherTask.value
+
+        #expect(bgResult == "hydrated_value")
+        #expect(cellResult == "hydrated_value")
+        #expect(queuedBgResult == "promoted_value")
+        #expect(promotedCellResult == "promoted_value")
+
+        let runs = executionCount.elements
+        #expect(runs.filter { $0 == "bg" || $0 == "cell_duplicate" } == ["bg"])
+        #expect(runs.filter { $0 == "queued_target" || $0 == "promoted_duplicate" } == ["queued_target"])
+
+        // 2. End-to-end MetadataSyncEngine concurrent startBackgroundSidecarHydration + hydrateMetadata
+        let root = try makeTemporaryDirectory()
+        defer {
+            DirectoryListingCache.shared.clear(for: root)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let item = try makePhotoItem(in: root, fileName: "COALESCE.JPG")
+        let xmpURL = root.appendingPathComponent("COALESCE.xmp")
+        let expected = CurationMetadata(starRating: 4, pickFlag: .picked, colorLabel: .green)
+        try SidecarCodec.update(xmlData: nil, with: expected).write(to: xmpURL)
+        DirectoryListingCache.shared.setContents([item.primaryFile.url, xmpURL], for: root)
+
+        let storeRoot = root.appendingPathComponent(".sync-store", isDirectory: true)
+        let engine = await MetadataSyncEngine(storeDirectoryURL: storeRoot)
+        await engine.initializeMetadata(for: [item], isLazy: true)
+
+        await MainActor.run {
+            engine.startBackgroundSidecarHydration(for: [item])
+        }
+        await engine.hydrateMetadata(for: item)
+        await engine.waitForBackgroundHydration()
+
+        #expect(await engine.syncState(for: item) == .synced)
+        #expect(await engine.curationMetadata(for: item) == expected)
+    }
 }

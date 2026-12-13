@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Encapsulates directory traversal, cache folder skipping, and MediaPair matching
 /// behind a deep module seam.
@@ -227,19 +228,6 @@ nonisolated enum MediaDiscovery {
         return directories.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
     }
 
-    private nonisolated final class StreamCancelFlag: @unchecked Sendable {
-        private let lock = NSLock()
-        private var cancelled = false
-
-        var isCancelled: Bool {
-            lock.withLock { cancelled }
-        }
-
-        func cancel() {
-            lock.withLock { cancelled = true }
-        }
-    }
-
     /// Streams discovered items asynchronously in single-pass directory batches.
     /// All blocking FileManager traversal runs via `BlockingIOExecutor` off `@MainActor`
     /// and off Swift Concurrency's cooperative thread pool, yielding results immediately
@@ -251,7 +239,7 @@ nonisolated enum MediaDiscovery {
         fileManagerFactory: (@Sendable () -> FileManager)? = nil
     ) -> AsyncThrowingStream<DiscoveredBatch, Error> {
         AsyncThrowingStream { continuation in
-            let cancelFlag = StreamCancelFlag()
+            let cancelled = OSAllocatedUnfairLock(initialState: false)
             let task = Task.detached(priority: .userInitiated) {
                 do {
                     try await BlockingIOExecutor.run(qos: .userInitiated) {
@@ -269,7 +257,7 @@ nonisolated enum MediaDiscovery {
                         var lastProgress = 0.0
 
                         while cursor < pendingDirs.count {
-                            if cancelFlag.isCancelled { break }
+                            if cancelled.withLock({ $0 }) { break }
                             let dirURL = pendingDirs[cursor]
                             cursor += 1
                             let scanned = try scanSingleDirectory(
@@ -302,7 +290,7 @@ nonisolated enum MediaDiscovery {
                 }
             }
             continuation.onTermination = { _ in
-                cancelFlag.cancel()
+                cancelled.withLock { $0 = true }
                 task.cancel()
             }
         }

@@ -174,12 +174,24 @@ final class CullingSession: CullingInteractionTarget {
     var isHighSpeedLANOverrideEnabled: Bool = false {
         didSet {
             applyActiveVolumeProfile()
+            guard storageVolumeProfile == .networkShare, isHighSpeedLANOverrideEnabled != oldValue else { return }
+            if isHighSpeedLANOverrideEnabled {
+                if !items.isEmpty && !isDiscovering {
+                    startBackgroundExifPreloading(for: items)
+                }
+            } else {
+                backgroundExifTask?.cancel()
+                backgroundExifTask = nil
+                isExifPreloading = false
+            }
         }
     }
     @ObservationIgnored
     private var backgroundExifTask: Task<Void, Never>? = nil
     @ObservationIgnored
     private var prefetchDispatchTask: Task<Void, Never>? = nil
+    @ObservationIgnored
+    private var activeFolderOpenTask: Task<Void, Error>? = nil
     @ObservationIgnored
     private var folderOpenGeneration: UInt64 = 0
     var flushDebounceNanoseconds: UInt64 {
@@ -935,6 +947,17 @@ final class CullingSession: CullingInteractionTarget {
     /// Updates are batched (~200ms / 50 items) per ADR-0011 to avoid MainActor hop storms.
     func startBackgroundExifPreloading(for targetItems: [MediaItem]) {
         backgroundExifTask?.cancel()
+        backgroundExifTask = nil
+
+        // On throttled network shares (SMB/NAS without High-Speed LAN override), skip automatic
+        // eager EXIF preloading so slow links are not saturated competing with initial thumbnails.
+        if storageVolumeProfile == .networkShare && !isHighSpeedLANOverrideEnabled {
+            isExifPreloading = false
+            indexedExifCount = 0
+            totalExifTargetCount = 0
+            return
+        }
+
         var alreadyPopulatedExifs: [ExifMetadata] = []
         let itemsToLoad = targetItems.filter { item in
             guard item.kind != .video else { return false }
@@ -1322,7 +1345,27 @@ final class CullingSession: CullingInteractionTarget {
         return generation
     }
 
+    private func runExclusiveFolderOperation(_ operation: @escaping @MainActor () async throws -> Void) async throws {
+        activeFolderOpenTask?.cancel()
+        let task = Task<Void, Error> { @MainActor in
+            try await operation()
+        }
+        activeFolderOpenTask = task
+        defer {
+            if activeFolderOpenTask == task {
+                activeFolderOpenTask = nil
+            }
+        }
+        try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
     private func cleanCloseSession() {
+        activeFolderOpenTask?.cancel()
+        activeFolderOpenTask = nil
         resetStateForFolderTransition(clearDirectoryCache: true, clearSelection: true, clearItems: false)
         Task { @concurrent [mediaPipeline] in
             await mediaPipeline.flushIndexImmediately()
@@ -1369,41 +1412,50 @@ final class CullingSession: CullingInteractionTarget {
         metadataSyncEngine.scheduleFlushPendingWrites()
     }
 
-    /// Refreshes the active folder by re-discovering items.
-    /// Traversal runs in Task.detached at .userInitiated priority to prevent
-    /// synchronous file system calls from blocking @MainActor.
+    /// Refreshes the active folder by re-discovering items off `@MainActor` and off Swift's
+    /// cooperative thread pool via `MediaDiscovery.discoverItemsAsync`.
     func refreshFolder() async throws {
-        guard let currentFolderURL else { return }
-        let rootURL = currentFolderURL.standardizedFileURL
-        let mode = self.subfolderMode
-        let storeURL = self.storageRootURL
-        let preservedSelectedID = self.selectedItemID
+        try await runExclusiveFolderOperation { [self] in
+            guard let currentFolderURL else { return }
+            let rootURL = currentFolderURL.standardizedFileURL
+            let mode = self.subfolderMode
+            let storeURL = self.storageRootURL
+            let preservedSelectedID = self.selectedItemID
+            let generation = self.folderOpenGeneration
 
-        cancelPendingPrefetch()
-        backgroundExifTask?.cancel()
-        backgroundExifTask = nil
-        isExifPreloading = false
-        DirectoryListingCache.shared.clear()
+            cancelPendingPrefetch()
+            backgroundExifTask?.cancel()
+            backgroundExifTask = nil
+            isExifPreloading = false
+            DirectoryListingCache.shared.clear()
 
-        let discoveredItems = try await Task.detached(priority: .userInitiated) {
-            try MediaDiscovery.discoverItems(in: rootURL, mode: mode, storageRootURL: storeURL)
-        }.value
-        guard self.currentFolderURL == currentFolderURL, self.subfolderMode == mode else { return }
+            let discoveredItems = try await MediaDiscovery.discoverItemsAsync(
+                in: rootURL,
+                mode: mode,
+                storageRootURL: storeURL
+            )
+            guard !Task.isCancelled,
+                  self.folderOpenGeneration == generation,
+                  self.currentFolderURL == currentFolderURL,
+                  self.subfolderMode == mode else {
+                return
+            }
 
-        resetStateForFolderTransition(clearDirectoryCache: false, clearSelection: false, clearItems: false)
-        initializeMetadata(for: discoveredItems)
-        self.items = discoveredItems
-        if let preservedSelectedID, cullingSequence.index(for: preservedSelectedID) != nil {
-            self.selectedItemID = preservedSelectedID
-        } else {
-            self.selectedItemID = nil
-            clearZoomLock()
+            resetStateForFolderTransition(clearDirectoryCache: false, clearSelection: false, clearItems: false)
+            initializeMetadata(for: discoveredItems)
+            self.items = discoveredItems
+            if let preservedSelectedID, cullingSequence.index(for: preservedSelectedID) != nil {
+                self.selectedItemID = preservedSelectedID
+            } else {
+                self.selectedItemID = nil
+                clearZoomLock()
+            }
+            if !isSyncSuspended {
+                await flushPendingWrites()
+            }
+            warmThumbnailAspectRatios(for: self.items)
+            startBackgroundExifPreloading(for: self.items)
         }
-        if !isSyncSuspended {
-            await flushPendingWrites()
-        }
-        warmThumbnailAspectRatios(for: self.items)
-        startBackgroundExifPreloading(for: self.items)
     }
 
     func loadThumbnailImage(for item: MediaItem, maxPixelSize: Int = 360) async -> CGImage? {
@@ -1487,6 +1539,8 @@ final class CullingSession: CullingInteractionTarget {
     }
 
     func openFolder(at url: URL, lazySidecars: Bool? = nil) throws {
+        activeFolderOpenTask?.cancel()
+        activeFolderOpenTask = nil
         if let lazySidecars {
             self.isLazySidecarHydrationEnabled = lazySidecars
         }
@@ -1505,6 +1559,8 @@ final class CullingSession: CullingInteractionTarget {
     }
 
     func reopenRecentFolder(_ recentFolder: RecentFolder, lazySidecars: Bool? = nil) throws {
+        activeFolderOpenTask?.cancel()
+        activeFolderOpenTask = nil
         if let lazySidecars {
             self.isLazySidecarHydrationEnabled = lazySidecars
         }
@@ -1523,13 +1579,19 @@ final class CullingSession: CullingInteractionTarget {
     }
 
     func reopenRecentFolderAsync(_ recentFolder: RecentFolder, lazySidecars: Bool = true) async throws {
-        let (resolvedURL, updatedRecents) = try await folderAccessService.resolveAndAccessAsync(recentFolder: recentFolder)
-        try await openResolvedFolderAsync(resolvedURL: resolvedURL, updatedRecents: updatedRecents, lazySidecars: lazySidecars)
+        try await runExclusiveFolderOperation { [self] in
+            let (resolvedURL, updatedRecents) = try await folderAccessService.resolveAndAccessAsync(recentFolder: recentFolder)
+            guard !Task.isCancelled else { return }
+            try await openResolvedFolderAsync(resolvedURL: resolvedURL, updatedRecents: updatedRecents, lazySidecars: lazySidecars)
+        }
     }
 
     func openFolderAsync(at url: URL, lazySidecars: Bool = true) async throws {
-        let (resolvedURL, updatedRecents) = try await folderAccessService.beginAccessingAndRecordFolderAsync(at: url)
-        try await openResolvedFolderAsync(resolvedURL: resolvedURL, updatedRecents: updatedRecents, lazySidecars: lazySidecars)
+        try await runExclusiveFolderOperation { [self] in
+            let (resolvedURL, updatedRecents) = try await folderAccessService.beginAccessingAndRecordFolderAsync(at: url)
+            guard !Task.isCancelled else { return }
+            try await openResolvedFolderAsync(resolvedURL: resolvedURL, updatedRecents: updatedRecents, lazySidecars: lazySidecars)
+        }
     }
 
     private static func mergeSortedMediaItems(
@@ -1619,6 +1681,9 @@ final class CullingSession: CullingInteractionTarget {
                 }
             }
         } catch {
+            if error is CancellationError || Task.isCancelled || self.folderOpenGeneration != generation {
+                return
+            }
             if !hasSetCurrentFolder && self.folderOpenGeneration == generation {
                 folderAccessService.stopAccessingCurrentFolder()
             }
@@ -1688,47 +1753,60 @@ final class CullingSession: CullingInteractionTarget {
         }
     }
 
-    /// Sets the subfolder mode and re-discovers items asynchronously off the MainActor.
-    /// If a folder is open, directory traversal runs in Task.detached to prevent
-    /// synchronous FileManager operations from blocking @MainActor.
+    /// Sets the subfolder mode and re-discovers items asynchronously off `@MainActor`
+    /// and off Swift's cooperative thread pool via `MediaDiscovery.discoverItemsAsync`.
     func setSubfolderMode(_ mode: SubfolderMode) async throws {
         self.subfolderMode = mode
         try await rediscoverItemsForSubfolderModeChange()
     }
 
     private func rediscoverItemsForSubfolderModeChange() async throws {
-        guard let currentFolderURL else { return }
-        let rootURL = currentFolderURL.standardizedFileURL
-        let mode = self.subfolderMode
-        let storeURL = self.storageRootURL
-        let preservedSelectedID = self.selectedItemID
+        try await runExclusiveFolderOperation { [self] in
+            guard let currentFolderURL else { return }
+            let rootURL = currentFolderURL.standardizedFileURL
+            let mode = self.subfolderMode
+            let storeURL = self.storageRootURL
+            let preservedSelectedID = self.selectedItemID
+            var activeGeneration = self.folderOpenGeneration
 
-        cancelPendingPrefetch()
-        backgroundExifTask?.cancel()
-        backgroundExifTask = nil
-        isExifPreloading = false
+            cancelPendingPrefetch()
+            backgroundExifTask?.cancel()
+            backgroundExifTask = nil
+            isExifPreloading = false
 
-        self.isDiscovering = true
-        defer { self.isDiscovering = false }
-        let discoveredItems = try await Task.detached(priority: .userInitiated) {
-            try MediaDiscovery.discoverItems(in: rootURL, mode: mode, storageRootURL: storeURL)
-        }.value
-        guard self.subfolderMode == mode, self.currentFolderURL == currentFolderURL else { return }
+            self.isDiscovering = true
+            defer {
+                if self.folderOpenGeneration == activeGeneration {
+                    self.isDiscovering = false
+                }
+            }
+            let discoveredItems = try await MediaDiscovery.discoverItemsAsync(
+                in: rootURL,
+                mode: mode,
+                storageRootURL: storeURL
+            )
+            guard !Task.isCancelled,
+                  self.folderOpenGeneration == activeGeneration,
+                  self.subfolderMode == mode,
+                  self.currentFolderURL == currentFolderURL else {
+                return
+            }
 
-        resetStateForFolderTransition(clearDirectoryCache: false, clearSelection: false, clearItems: false)
-        initializeMetadata(for: discoveredItems)
-        self.items = discoveredItems
-        if let preservedSelectedID, cullingSequence.index(for: preservedSelectedID) != nil {
-            self.selectedItemID = preservedSelectedID
-        } else {
-            self.selectedItemID = nil
-            clearZoomLock()
+            activeGeneration = resetStateForFolderTransition(clearDirectoryCache: false, clearSelection: false, clearItems: false)
+            initializeMetadata(for: discoveredItems)
+            self.items = discoveredItems
+            if let preservedSelectedID, cullingSequence.index(for: preservedSelectedID) != nil {
+                self.selectedItemID = preservedSelectedID
+            } else {
+                self.selectedItemID = nil
+                clearZoomLock()
+            }
+            if !isSyncSuspended {
+                scheduleFlushPendingWrites()
+            }
+            warmThumbnailAspectRatios(for: self.items)
+            startBackgroundExifPreloading(for: self.items)
         }
-        if !isSyncSuspended {
-            scheduleFlushPendingWrites()
-        }
-        warmThumbnailAspectRatios(for: self.items)
-        startBackgroundExifPreloading(for: self.items)
     }
 
     func initializeMetadata(for items: [MediaItem]) {

@@ -2,22 +2,32 @@ import Foundation
 import Observation
 import OSLog
 
-/// Bounded LIFO queue for cell on-demand metadata hydration requests with cooperative task cancellation
-/// and off-actor concurrent execution.
+/// Bounded LIFO queue for cell on-demand and background metadata hydration requests
+/// with multi-waiter coalescing, LIFO promotion, per-waiter cancellation, and off-actor execution.
 actor HydrationQueueActor {
     private var maxConcurrentWorkers: Int
     private var activeWorkers: Int = 0
 
+    private struct Waiter {
+        let token: UUID
+        let resume: @Sendable ((any Sendable)?) -> Void
+    }
+
     private struct PendingRequest {
         let id: String
-        let token: UUID
-        let highPriority: Bool
-        let execute: @Sendable () async -> Void
-        let cancel: @Sendable () -> Void
+        var highPriority: Bool
+        let operation: @Sendable () async -> (any Sendable)?
+        var waiters: [Waiter]
+    }
+
+    private struct ActiveRequest {
+        let runID: UUID
+        let task: Task<Void, Never>
+        var waiters: [Waiter]
     }
 
     private var pendingQueue: [PendingRequest] = []
-    private var activeTasks: [String: (token: UUID, task: Task<Void, Never>)] = [:]
+    private var activeTasks: [String: ActiveRequest] = [:]
 
     init(maxConcurrentWorkers: Int = 4) {
         self.maxConcurrentWorkers = max(1, maxConcurrentWorkers)
@@ -40,6 +50,16 @@ actor HydrationQueueActor {
         activeWorkers
     }
 
+    func waiterCount(for id: String) -> Int {
+        if let active = activeTasks[id] {
+            return active.waiters.count
+        }
+        if let pending = pendingQueue.first(where: { $0.id == id }) {
+            return pending.waiters.count
+        }
+        return 0
+    }
+
     func enqueue<T: Sendable>(
         id: String,
         highPriority: Bool = true,
@@ -47,7 +67,6 @@ actor HydrationQueueActor {
     ) async -> T? {
         guard !Task.isCancelled else { return nil }
 
-        cancel(id: id)
         let token = UUID()
 
         return await withTaskCancellationHandler {
@@ -56,21 +75,38 @@ actor HydrationQueueActor {
                     continuation.resume(returning: nil)
                     return
                 }
+                let waiter = Waiter(token: token) { value in
+                    continuation.resume(returning: value as? T)
+                }
+
+                // 1. Coalesce onto an already in-flight read for this id without cancelling it
+                if var active = activeTasks[id] {
+                    active.waiters.append(waiter)
+                    activeTasks[id] = active
+                    return
+                }
+
+                // 2. Coalesce onto a queued request; promote to LIFO front if a visible cell requests it
+                if let idx = pendingQueue.firstIndex(where: { $0.id == id }) {
+                    var existing = pendingQueue[idx]
+                    existing.waiters.append(waiter)
+                    if highPriority && !existing.highPriority {
+                        existing.highPriority = true
+                        pendingQueue.remove(at: idx)
+                        pendingQueue.insert(existing, at: 0)
+                    } else {
+                        pendingQueue[idx] = existing
+                    }
+                    pump()
+                    return
+                }
+
+                // 3. New request
                 let request = PendingRequest(
                     id: id,
-                    token: token,
                     highPriority: highPriority,
-                    execute: {
-                        if Task.isCancelled {
-                            continuation.resume(returning: nil)
-                            return
-                        }
-                        let result = await operation()
-                        continuation.resume(returning: Task.isCancelled ? nil : result)
-                    },
-                    cancel: {
-                        continuation.resume(returning: nil)
-                    }
+                    operation: { await operation() },
+                    waiters: [waiter]
                 )
                 if highPriority {
                     // LIFO: newest visible cell is placed at the front of the queue
@@ -88,36 +124,70 @@ actor HydrationQueueActor {
         }
     }
 
+    /// Promotes a queued low-priority request to the LIFO front if not yet started.
+    func promoteIfPending(id: String) {
+        guard let idx = pendingQueue.firstIndex(where: { $0.id == id }) else { return }
+        var existing = pendingQueue.remove(at: idx)
+        existing.highPriority = true
+        pendingQueue.insert(existing, at: 0)
+    }
+
     func cancel(id: String) {
         if let idx = pendingQueue.firstIndex(where: { $0.id == id }) {
             let removed = pendingQueue.remove(at: idx)
-            removed.cancel()
+            for waiter in removed.waiters {
+                waiter.resume(nil)
+            }
         }
         if let entry = activeTasks.removeValue(forKey: id) {
             entry.task.cancel()
+            for waiter in entry.waiters {
+                waiter.resume(nil)
+            }
         }
     }
 
     private func cancel(id: String, token: UUID) {
-        if let idx = pendingQueue.firstIndex(where: { $0.id == id && $0.token == token }) {
-            let removed = pendingQueue.remove(at: idx)
-            removed.cancel()
+        if let idx = pendingQueue.firstIndex(where: { $0.id == id }) {
+            if let wIdx = pendingQueue[idx].waiters.firstIndex(where: { $0.token == token }) {
+                let waiter = pendingQueue[idx].waiters.remove(at: wIdx)
+                if pendingQueue[idx].waiters.isEmpty {
+                    pendingQueue.remove(at: idx)
+                }
+                waiter.resume(nil)
+            }
+            return
         }
-        if let entry = activeTasks[id], entry.token == token {
-            activeTasks.removeValue(forKey: id)
-            entry.task.cancel()
+        if var active = activeTasks[id] {
+            if let wIdx = active.waiters.firstIndex(where: { $0.token == token }) {
+                let waiter = active.waiters.remove(at: wIdx)
+                if active.waiters.isEmpty {
+                    activeTasks.removeValue(forKey: id)
+                    active.task.cancel()
+                } else {
+                    activeTasks[id] = active
+                }
+                waiter.resume(nil)
+            }
         }
     }
 
     func cancelAll() {
-        for request in pendingQueue {
-            request.cancel()
-        }
+        let queued = pendingQueue
         pendingQueue.removeAll()
-        for (_, entry) in activeTasks {
-            entry.task.cancel()
+        for request in queued {
+            for waiter in request.waiters {
+                waiter.resume(nil)
+            }
         }
+        let active = activeTasks
         activeTasks.removeAll()
+        for (_, entry) in active {
+            entry.task.cancel()
+            for waiter in entry.waiters {
+                waiter.resume(nil)
+            }
+        }
     }
 
     private func pump() {
@@ -125,24 +195,33 @@ actor HydrationQueueActor {
             let next = pendingQueue.removeFirst()
             activeWorkers += 1
             let itemID = next.id
-            let token = next.token
-            let execute = next.execute
+            let runID = UUID()
+            let operation = next.operation
             let workerPriority: TaskPriority = next.highPriority ? .userInitiated : .utility
 
             // Launch detached so worker execution never inherits HydrationQueueActor isolation
             // under Swift 6.2 Approachable Concurrency (NonisolatedNonsendingByDefault).
             let workerTask = Task.detached(priority: workerPriority) { [weak self] in
-                await execute()
-                await self?.workerDidFinish(id: itemID, token: token)
+                let result: (any Sendable)?
+                if Task.isCancelled {
+                    result = nil
+                } else {
+                    let computed = await operation()
+                    result = Task.isCancelled ? nil : computed
+                }
+                await self?.workerDidFinish(id: itemID, runID: runID, result: result)
             }
-            activeTasks[itemID] = (token: token, task: workerTask)
+            activeTasks[itemID] = ActiveRequest(runID: runID, task: workerTask, waiters: next.waiters)
         }
     }
 
-    private func workerDidFinish(id: String, token: UUID) {
+    private func workerDidFinish(id: String, runID: UUID, result: (any Sendable)?) {
         activeWorkers = max(0, activeWorkers - 1)
-        if activeTasks[id]?.token == token {
+        if let active = activeTasks[id], active.runID == runID {
             activeTasks.removeValue(forKey: id)
+            for waiter in active.waiters {
+                waiter.resume(result)
+            }
         }
         pump()
     }
@@ -172,6 +251,9 @@ final class MetadataSyncEngine {
 
     @ObservationIgnored
     private(set) var flushingItemIDs: Set<String> = []
+
+    @ObservationIgnored
+    private var sessionGeneration: Int = 0
 
     private func setSyncState(_ newState: SyncState?, for itemID: String) {
         let oldState = syncStateByItemID[itemID]
@@ -499,6 +581,7 @@ final class MetadataSyncEngine {
     private struct FlushTaskResult: Sendable {
         let item: MediaItem
         let pendingCuration: CurationMetadata
+        let sessionGeneration: Int
         let outcome: Result<FlushOutcome, Error>
     }
 
@@ -529,6 +612,7 @@ final class MetadataSyncEngine {
 
                     let pendingCuration = curationMetadata(for: item.id)
                     let base = baseSnapshot(for: item.id)
+                    let generation = self.sessionGeneration
 
                     // Track flushing state BEFORE transitioning to .loading so cells do not
                     // launch concurrent hydration reads against the file being written.
@@ -553,9 +637,19 @@ final class MetadataSyncEngine {
                                 pendingCuration: pendingCuration,
                                 base: base
                             )
-                            return FlushTaskResult(item: item, pendingCuration: pendingCuration, outcome: .success(outcome))
+                            return FlushTaskResult(
+                                item: item,
+                                pendingCuration: pendingCuration,
+                                sessionGeneration: generation,
+                                outcome: .success(outcome)
+                            )
                         } catch {
-                            return FlushTaskResult(item: item, pendingCuration: pendingCuration, outcome: .failure(error))
+                            return FlushTaskResult(
+                                item: item,
+                                pendingCuration: pendingCuration,
+                                sessionGeneration: generation,
+                                outcome: .failure(error)
+                            )
                         }
                     }
                 }
@@ -572,14 +666,24 @@ final class MetadataSyncEngine {
         let item = result.item
         flushingItemIDs.remove(item.id)
 
+        // Never leak in-memory state from a previous/closed folder into a newly opened folder.
+        guard result.sessionGeneration == sessionGeneration else {
+            if case .success(.success(let newBase)) = result.outcome {
+                await syncStore.markSynced(for: item.id, baseSnapshot: newBase)
+            }
+            return
+        }
+
         let currentState = syncStateByItemID[item.id]
         if currentState != .loading {
             // The user re-edited this item while the flush was in flight (e.g. 3★ -> 5★).
-            // Always advance baseSnapshot on disk write success so the subsequent flush
-            // compares against the bytes just written instead of triggering a false self-conflict.
-            if case .success(.success(let newBase)) = result.outcome {
+            // Only advance baseSnapshot if this item is still active in the current session
+            // (currentState == .pendingWrite) so the subsequent flush compares against the bytes
+            // just written instead of triggering a false self-conflict.
+            if currentState == .pendingWrite,
+               case .success(.success(let newBase)) = result.outcome {
                 baseSnapshotByItemID[item.id] = newBase
-                if currentState == .pendingWrite, let latestLocal = metadataByItemID[item.id] {
+                if let latestLocal = metadataByItemID[item.id] {
                     await syncStore.stagePendingWrite(latestLocal, baseSnapshot: newBase, for: item.id)
                 }
             }
@@ -695,6 +799,7 @@ final class MetadataSyncEngine {
     func flushPendingWrite(for item: MediaItem) async throws {
         let pendingCuration = curationMetadata(for: item.id)
         let base = baseSnapshot(for: item.id)
+        let generation = self.sessionGeneration
 
         flushingItemIDs.insert(item.id)
         defer { flushingItemIDs.remove(item.id) }
@@ -707,9 +812,23 @@ final class MetadataSyncEngine {
                 pendingCuration: pendingCuration,
                 base: base
             )
-            await applyFlushResult(FlushTaskResult(item: item, pendingCuration: pendingCuration, outcome: .success(outcome)))
+            await applyFlushResult(
+                FlushTaskResult(
+                    item: item,
+                    pendingCuration: pendingCuration,
+                    sessionGeneration: generation,
+                    outcome: .success(outcome)
+                )
+            )
         } catch {
-            await applyFlushResult(FlushTaskResult(item: item, pendingCuration: pendingCuration, outcome: .failure(error)))
+            await applyFlushResult(
+                FlushTaskResult(
+                    item: item,
+                    pendingCuration: pendingCuration,
+                    sessionGeneration: generation,
+                    outcome: .failure(error)
+                )
+            )
             throw error
         }
     }
@@ -814,6 +933,31 @@ final class MetadataSyncEngine {
 
     // MARK: - Sidecar Hydration
 
+    private func resolveSidecarWithCache(
+        for item: MediaItem,
+        dirIndexCache: inout [URL: [String: URL]?]
+    ) -> (sidecarURL: URL?, confirmedNoSidecar: Bool) {
+        let dir = item.directoryURL
+        let dirIndex: [String: URL]?
+        if let cached = dirIndexCache[dir] {
+            dirIndex = cached
+        } else {
+            let snapshot = DirectoryListingCache.shared.lowercasedIndexSnapshot(for: dir)
+            dirIndexCache.updateValue(snapshot, forKey: dir)
+            dirIndex = snapshot
+        }
+        let hasListing = (dirIndex != nil)
+        let resolvedSidecar: URL?
+        if let direct = item.sidecarURL {
+            resolvedSidecar = direct
+        } else if let dirIndex {
+            resolvedSidecar = SidecarCodec.resolveSidecarReadURL(for: item, in: dirIndex)
+        } else {
+            resolvedSidecar = nil
+        }
+        return (resolvedSidecar, hasListing && resolvedSidecar == nil)
+    }
+
     func initializeMetadata(for items: [MediaItem], isLazy: Bool = false) {
         currentItems = items
         guard !items.isEmpty else {
@@ -834,27 +978,7 @@ final class MetadataSyncEngine {
         let emptySnapshot = BaseSnapshot(metadata: defaultMetadata, fileDigest: "")
 
         for item in items {
-            let dir = item.directoryURL
-            let dirIndex: [String: URL]?
-            if let cached = dirIndexCache[dir] {
-                dirIndex = cached
-            } else {
-                let snapshot = DirectoryListingCache.shared.lowercasedIndexSnapshot(for: dir)
-                dirIndexCache.updateValue(snapshot, forKey: dir)
-                dirIndex = snapshot
-            }
-
-            let hasListing = (dirIndex != nil)
-            let resolvedSidecar: URL?
-            if let direct = item.sidecarURL {
-                resolvedSidecar = direct
-            } else if let dirIndex {
-                resolvedSidecar = SidecarCodec.resolveSidecarReadURL(for: item, in: dirIndex)
-            } else {
-                resolvedSidecar = nil
-            }
-            let confirmedNoSidecar = hasListing && resolvedSidecar == nil
-
+            let (_, confirmedNoSidecar) = resolveSidecarWithCache(for: item, dirIndexCache: &dirIndexCache)
             let persisted = persistedRecords[item.id]
 
             if let persisted {
@@ -1231,10 +1355,16 @@ final class MetadataSyncEngine {
         }
 
         if let existing = inFlightHydrations[item.id] {
+            let queue = self.hydrationQueue
+            let itemID = item.id
+            Task.detached(priority: .userInitiated) {
+                await queue.promoteIfPending(id: itemID)
+            }
             await existing.value
             return
         }
 
+        let generation = self.sessionGeneration
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
             defer { self.inFlightHydrations.removeValue(forKey: item.id) }
@@ -1252,7 +1382,7 @@ final class MetadataSyncEngine {
                 )
             }
 
-            guard !Task.isCancelled, let result else { return }
+            guard !Task.isCancelled, self.sessionGeneration == generation, let result else { return }
 
             if let idx = self.pendingHydrationBatch.firstIndex(where: { $0.itemID == item.id }) {
                 self.pendingHydrationBatch.remove(at: idx)
@@ -1273,12 +1403,14 @@ final class MetadataSyncEngine {
         let previousTask = backgroundHydrationTask
         let queue = self.hydrationQueue
         let store = self.syncStore
+        let generation = self.sessionGeneration
 
-        backgroundHydrationTask = Task.detached(priority: .utility) { [weak self, queue, store] in
+        backgroundHydrationTask = Task.detached(priority: .utility) { [weak self, queue, store, generation] in
             _ = await previousTask?.value
             guard !Task.isCancelled, let self else { return }
 
             let (workItems, maxWorkers) = await MainActor.run { () -> ([(item: MediaItem, existingExif: ExifMetadata?, localState: LocalItemSyncState?)], Int) in
+                guard self.sessionGeneration == generation else { return ([], 1) }
                 let all = self.resolvedItems(items)
                 var dirIndexCache: [URL: [String: URL]?] = [:]
                 var prepared: [(item: MediaItem, existingExif: ExifMetadata?, localState: LocalItemSyncState?)] = []
@@ -1288,25 +1420,7 @@ final class MetadataSyncEngine {
                     if self.flushingItemIDs.contains(item.id) {
                         continue
                     }
-                    let dir = item.directoryURL
-                    let dirIndex: [String: URL]?
-                    if let cached = dirIndexCache[dir] {
-                        dirIndex = cached
-                    } else {
-                        let snapshot = DirectoryListingCache.shared.lowercasedIndexSnapshot(for: dir)
-                        dirIndexCache[dir] = snapshot
-                        dirIndex = snapshot
-                    }
-                    let hasListing = (dirIndex != nil)
-                    let resolvedSidecar: URL?
-                    if let direct = item.sidecarURL {
-                        resolvedSidecar = direct
-                    } else if let dirIndex {
-                        resolvedSidecar = SidecarCodec.resolveSidecarReadURL(for: item, in: dirIndex)
-                    } else {
-                        resolvedSidecar = nil
-                    }
-                    let confirmedNoSidecar = hasListing && resolvedSidecar == nil
+                    let (_, confirmedNoSidecar) = self.resolveSidecarWithCache(for: item, dirIndexCache: &dirIndexCache)
                     if confirmedNoSidecar {
                         continue
                     }
@@ -1331,9 +1445,12 @@ final class MetadataSyncEngine {
                     index += 1
                     group.addTask {
                         guard !Task.isCancelled else { return nil }
-                        // Deduplicate against on-demand cell hydrations & active flushes
+                        // Skip only if a visible cell or write flush already owns this item;
+                        // HydrationQueueActor also coalesces on id without cancelling active reads.
                         let shouldSkip = await MainActor.run {
-                            self.inFlightHydrations[entry.item.id] != nil || self.flushingItemIDs.contains(entry.item.id)
+                            self.sessionGeneration != generation
+                                || self.inFlightHydrations[entry.item.id] != nil
+                                || self.flushingItemIDs.contains(entry.item.id)
                         }
                         if shouldSkip { return nil }
 
@@ -1368,6 +1485,7 @@ final class MetadataSyncEngine {
                             }
                         }
                         await MainActor.run {
+                            guard self.sessionGeneration == generation else { return }
                             self.recordBatchHydrationResult(result)
                         }
                     }
@@ -1381,6 +1499,7 @@ final class MetadataSyncEngine {
 
             guard !Task.isCancelled else { return }
             await MainActor.run {
+                guard self.sessionGeneration == generation else { return }
                 let hadPending = !self.pendingHydrationBatch.isEmpty
                 self.flushHydrationBatch()
                 if !hadPending {
@@ -1417,6 +1536,7 @@ final class MetadataSyncEngine {
     /// Cancels all active background hydration/flush tasks and resets all per-folder in-memory state
     /// and O(1) counters cleanly without touching durable SQLite records.
     func resetSessionState() {
+        sessionGeneration &+= 1
         cancelTasks()
         activeFlushTask?.cancel()
         activeFlushTask = nil
@@ -1473,6 +1593,7 @@ final class MetadataSyncEngine {
     }
 
     func resetMetadataSyncStore() async {
+        sessionGeneration &+= 1
         await waitForPendingStoreWrites()
         cancelTasks()
         activeFlushTask?.cancel()
@@ -1494,25 +1615,8 @@ final class MetadataSyncEngine {
         let defaultMetadata = CurationMetadata()
         let emptySnapshot = BaseSnapshot(metadata: defaultMetadata, fileDigest: "")
         for item in itemsSnapshot {
-            let dir = item.directoryURL
-            let dirIndex: [String: URL]?
-            if let cached = dirIndexCache[dir] {
-                dirIndex = cached
-            } else {
-                let snapshot = DirectoryListingCache.shared.lowercasedIndexSnapshot(for: dir)
-                dirIndexCache.updateValue(snapshot, forKey: dir)
-                dirIndex = snapshot
-            }
-            let hasListing = (dirIndex != nil)
-            let resolvedSidecar: URL?
-            if let direct = item.sidecarURL {
-                resolvedSidecar = direct
-            } else if let dirIndex {
-                resolvedSidecar = SidecarCodec.resolveSidecarReadURL(for: item, in: dirIndex)
-            } else {
-                resolvedSidecar = nil
-            }
-            if hasListing && resolvedSidecar == nil {
+            let (_, confirmedNoSidecar) = resolveSidecarWithCache(for: item, dirIndexCache: &dirIndexCache)
+            if confirmedNoSidecar {
                 metadataByItemID[item.id] = defaultMetadata
                 setSyncState(.synced, for: item.id)
                 baseSnapshotByItemID[item.id] = emptySnapshot

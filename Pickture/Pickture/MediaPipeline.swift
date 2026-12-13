@@ -140,8 +140,8 @@ final class MediaPipeline {
 
     private struct InFlightPreviewEntry {
         let token: UUID
-        let task: Task<CGImage?, Never>
-        var waiterIDs: Set<UUID>
+        let task: Task<Void, Never>
+        var waiters: [UUID: CheckedContinuation<CGImage?, Never>]
     }
 
     @ObservationIgnored
@@ -382,16 +382,24 @@ final class MediaPipeline {
         return extracted.jpegData
     }
 
-    private func releasePreviewWaiter(forKey key: String, token: UUID, waiterID: UUID, cancelled: Bool) {
+    private func cancelPreviewWaiter(forKey key: String, token: UUID, waiterID: UUID) {
         guard var entry = inFlightPreviewTasks[key], entry.token == token else { return }
-        guard entry.waiterIDs.remove(waiterID) != nil else { return }
-        if entry.waiterIDs.isEmpty {
+        if let continuation = entry.waiters.removeValue(forKey: waiterID) {
+            continuation.resume(returning: nil)
+        }
+        if entry.waiters.isEmpty {
             inFlightPreviewTasks.removeValue(forKey: key)
-            if cancelled {
-                entry.task.cancel()
-            }
+            entry.task.cancel()
         } else {
             inFlightPreviewTasks[key] = entry
+        }
+    }
+
+    private func completeInFlightPreview(forKey key: String, token: UUID, image: CGImage?) {
+        guard let entry = inFlightPreviewTasks[key], entry.token == token else { return }
+        inFlightPreviewTasks.removeValue(forKey: key)
+        for (_, continuation) in entry.waiters {
+            continuation.resume(returning: image)
         }
     }
 
@@ -403,81 +411,86 @@ final class MediaPipeline {
         guard !Task.isCancelled else { return nil }
 
         let waiterID = UUID()
-        let sharedTask: Task<CGImage?, Never>
         let entryToken: UUID
-        if var existing = inFlightPreviewTasks[key] {
-            existing.waiterIDs.insert(waiterID)
-            inFlightPreviewTasks[key] = existing
-            sharedTask = existing.task
+        if let existing = inFlightPreviewTasks[key] {
             entryToken = existing.token
         } else {
             let token = UUID()
             let diskCache = self.cache
             let limiter = self.heavyDecodeLimiter
             let allowFallback = self.allowsRawFullDecodeFallback
-            let task = Task.detached(priority: .userInitiated) { [weak self, diskCache, limiter, item, previewSource, maxPixelSize, key, allowFallback] () -> CGImage? in
-                if let inMemory = DecodedImageCache.shared.image(forKey: key) {
-                    return inMemory
-                }
-                if let cachedData = await diskCache.readData(forKey: key) {
-                    if let decoded = await ImageDecoderActor.shared.decode(from: cachedData) {
-                        DecodedImageCache.shared.setImage(decoded, forKey: key)
-                        return decoded
+            let task = Task.detached(priority: .userInitiated) { [weak self, diskCache, limiter, item, previewSource, maxPixelSize, key, allowFallback, token] in
+                var finalImage: CGImage? = DecodedImageCache.shared.image(forKey: key)
+                if finalImage == nil, !Task.isCancelled {
+                    if let cachedData = await diskCache.readData(forKey: key) {
+                        if let decoded = await ImageDecoderActor.shared.decode(from: cachedData) {
+                            DecodedImageCache.shared.setImage(decoded, forKey: key)
+                            finalImage = decoded
+                        }
                     }
                 }
-                guard !Task.isCancelled else { return nil }
-
-                let extracted = await limiter.withPermitIfNotCancelled { () -> PreviewExtractionResult? in
-                    guard !Task.isCancelled else { return nil }
-                    // Post-permit RAM cache re-check avoids duplicate SMB downloads
-                    if let inMemory = DecodedImageCache.shared.image(forKey: key) {
-                        return PreviewExtractionResult(image: inMemory, jpegData: Data(), strategy: .embeddedPreview)
+                if finalImage == nil, !Task.isCancelled {
+                    let extracted = await limiter.withPermitIfNotCancelled { () -> PreviewExtractionResult? in
+                        guard !Task.isCancelled else { return nil }
+                        // Post-permit RAM cache re-check avoids duplicate SMB downloads
+                        if let inMemory = DecodedImageCache.shared.image(forKey: key) {
+                            return PreviewExtractionResult(image: inMemory, jpegData: Data(), strategy: .embeddedPreview)
+                        }
+                        // Pass useHeavyDecodeLimiter: false because we already hold the permit
+                        return await PreviewLoader.extractThumbnail(
+                            for: item,
+                            previewSource: previewSource,
+                            maxPixelSize: maxPixelSize,
+                            allowFullDecodeFallback: allowFallback,
+                            useHeavyDecodeLimiter: false
+                        )
                     }
-                    // Pass useHeavyDecodeLimiter: false because we already hold the permit
-                    return await PreviewLoader.extractThumbnail(
-                        for: item,
-                        previewSource: previewSource,
-                        maxPixelSize: maxPixelSize,
-                        allowFullDecodeFallback: allowFallback,
-                        useHeavyDecodeLimiter: false
-                    )
-                }
-                guard let extracted, !Task.isCancelled else {
-                    return nil
-                }
-
-                let finalImage: CGImage?
-                if let img = extracted.image {
-                    DecodedImageCache.shared.setImage(img, forKey: key)
-                    finalImage = img
-                } else if let decoded = await ImageDecoderActor.shared.decode(from: extracted.jpegData) {
-                    DecodedImageCache.shared.setImage(decoded, forKey: key)
-                    finalImage = decoded
-                } else {
-                    finalImage = nil
-                }
-
-                if !extracted.jpegData.isEmpty {
-                    await MainActor.run { [weak self] in
-                        self?.persistExtractedDataAsync(data: extracted.jpegData, forKey: key)
+                    if let extracted, !Task.isCancelled {
+                        if let img = extracted.image {
+                            DecodedImageCache.shared.setImage(img, forKey: key)
+                            finalImage = img
+                        } else if let decoded = await ImageDecoderActor.shared.decode(from: extracted.jpegData) {
+                            DecodedImageCache.shared.setImage(decoded, forKey: key)
+                            finalImage = decoded
+                        }
+                        if !extracted.jpegData.isEmpty {
+                            await MainActor.run { [weak self] in
+                                self?.persistExtractedDataAsync(data: extracted.jpegData, forKey: key)
+                            }
+                        }
                     }
                 }
-                return finalImage
+                let delivered = Task.isCancelled ? nil : finalImage
+                await MainActor.run { [weak self] in
+                    self?.completeInFlightPreview(forKey: key, token: token, image: delivered)
+                }
             }
-            inFlightPreviewTasks[key] = InFlightPreviewEntry(token: token, task: task, waiterIDs: [waiterID])
-            sharedTask = task
+            inFlightPreviewTasks[key] = InFlightPreviewEntry(token: token, task: task, waiters: [:])
             entryToken = token
         }
 
-        let result: CGImage? = await withTaskCancellationHandler {
-            await sharedTask.value
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<CGImage?, Never>) in
+                if Task.isCancelled {
+                    continuation.resume(returning: nil)
+                    if let entry = self.inFlightPreviewTasks[key], entry.token == entryToken, entry.waiters.isEmpty {
+                        self.inFlightPreviewTasks.removeValue(forKey: key)
+                        entry.task.cancel()
+                    }
+                    return
+                }
+                guard var entry = self.inFlightPreviewTasks[key], entry.token == entryToken else {
+                    continuation.resume(returning: DecodedImageCache.shared.image(forKey: key))
+                    return
+                }
+                entry.waiters[waiterID] = continuation
+                self.inFlightPreviewTasks[key] = entry
+            }
         } onCancel: {
             Task { @MainActor [weak self] in
-                self?.releasePreviewWaiter(forKey: key, token: entryToken, waiterID: waiterID, cancelled: true)
+                self?.cancelPreviewWaiter(forKey: key, token: entryToken, waiterID: waiterID)
             }
         }
-        releasePreviewWaiter(forKey: key, token: entryToken, waiterID: waiterID, cancelled: Task.isCancelled)
-        return Task.isCancelled ? nil : result
     }
 
     func loadPreviewImageData(for item: MediaItem, previewSource: PreviewSource, maxPixelSize: Int = 2048) async -> Data? {

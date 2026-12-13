@@ -199,21 +199,8 @@ public nonisolated struct StorageVolumeDetector {
             || lower.contains("fuse")
     }
 
-    private static func isFileProviderOrRemoteBackedPath(_ pathLower: String) -> Bool {
-        if pathLower.hasPrefix("/net/") {
-            return true
-        }
-        if pathLower.contains("/library/cloudstorage/")
-            || pathLower.contains("/file provider storage/")
-            || pathLower.contains("/library/livefiles/")
-            || pathLower.contains("/library/mobile documents/") {
-            return true
-        }
-        return false
-    }
-
     public static func profile(for attributes: VolumeAttributes) -> StorageVolumeProfile {
-        // Tier 1: Foundation URLResourceKey & FileProvider checks
+        // Tier 1: Foundation URLResourceKey & FileProvider OS-contract checks (ADR-0013)
         if let isLocal = attributes.volumeIsLocal, !isLocal {
             return .networkShare
         }
@@ -240,9 +227,9 @@ public nonisolated struct StorageVolumeDetector {
             return .networkShare
         }
 
-        // Fallback: Standard network mount, FileProvider, CloudStorage, and iOS LiveFiles paths
+        // Fallback: Standard network mount paths (/net/)
         let pathLower = attributes.path.lowercased()
-        if isFileProviderOrRemoteBackedPath(pathLower) {
+        if pathLower.hasPrefix("/net/") {
             return .networkShare
         }
 
@@ -375,6 +362,22 @@ public nonisolated final class DirectoryListingCache: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return listings[directoryURL.standardizedFileURL]
+    }
+
+    /// Atomically inserts `url` into an already-cached directory listing and its
+    /// O(1) lowercased filename index under a single lock acquisition (no-op if uncached).
+    public func insertURL(_ url: URL, for directoryURL: URL) {
+        let key = directoryURL.standardizedFileURL
+        let standardizedURL = url.standardizedFileURL
+        let lowerName = standardizedURL.lastPathComponent.lowercased()
+        lock.lock()
+        defer { lock.unlock() }
+        guard var existing = listings[key] else { return }
+        if lowercasedIndex[key]?[lowerName] == nil {
+            existing.append(standardizedURL)
+            listings[key] = existing
+            lowercasedIndex[key, default: [:]][lowerName] = standardizedURL
+        }
     }
 
     /// Returns a snapshot of the O(1) lowercased-filename index for `directoryURL`

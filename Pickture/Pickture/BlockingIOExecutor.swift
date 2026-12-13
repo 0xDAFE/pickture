@@ -1,53 +1,54 @@
 import Dispatch
 import Foundation
+import os
 
 /// Executes synchronous blocking POSIX, Foundation, ImageIO, NSFileCoordinator, and statfs I/O
-/// on dedicated concurrent DispatchQueues outside Swift Concurrency's cooperative thread pool.
+/// on dedicated bounded OperationQueues outside Swift Concurrency's cooperative thread pool.
 ///
 /// Under high-latency or stalled SMB network mounts, kernel VFS syscalls can block threads in
-/// uninterruptible sleep for seconds. Isolating blocking syscalls onto dedicated GCD queues
-/// prevents starvation of Swift's CPU-core-bounded cooperative thread pool.
+/// uninterruptible sleep for seconds. Isolating blocking syscalls onto dedicated bounded queues
+/// prevents both starvation of Swift's CPU-core-bounded cooperative thread pool and unbounded
+/// GCD thread explosion.
 public nonisolated enum BlockingIOExecutor {
-    private nonisolated final class CancellationFlag: @unchecked Sendable {
-        private let lock = NSLock()
-        private var cancelled = false
-
-        var isCancelled: Bool {
-            lock.withLock { cancelled }
-        }
-
-        func cancel() {
-            lock.withLock { cancelled = true }
-        }
+    private static func makeQueue(
+        name: String,
+        qos: QualityOfService,
+        maxConcurrent: Int
+    ) -> OperationQueue {
+        let queue = OperationQueue()
+        queue.name = name
+        queue.qualityOfService = qos
+        queue.maxConcurrentOperationCount = maxConcurrent
+        return queue
     }
 
-    private static let userInteractiveQueue = DispatchQueue(
-        label: "com.pickture.blocking-io.user-interactive",
+    private static let userInteractiveQueue = makeQueue(
+        name: "com.pickture.blocking-io.user-interactive",
         qos: .userInteractive,
-        attributes: .concurrent
+        maxConcurrent: 8
     )
-    private static let userInitiatedQueue = DispatchQueue(
-        label: "com.pickture.blocking-io.user-initiated",
+    private static let userInitiatedQueue = makeQueue(
+        name: "com.pickture.blocking-io.user-initiated",
         qos: .userInitiated,
-        attributes: .concurrent
+        maxConcurrent: 8
     )
-    private static let defaultQueue = DispatchQueue(
-        label: "com.pickture.blocking-io.default",
+    private static let defaultQueue = makeQueue(
+        name: "com.pickture.blocking-io.default",
         qos: .default,
-        attributes: .concurrent
+        maxConcurrent: 4
     )
-    private static let utilityQueue = DispatchQueue(
-        label: "com.pickture.blocking-io.utility",
+    private static let utilityQueue = makeQueue(
+        name: "com.pickture.blocking-io.utility",
         qos: .utility,
-        attributes: .concurrent
+        maxConcurrent: 4
     )
-    private static let backgroundQueue = DispatchQueue(
-        label: "com.pickture.blocking-io.background",
+    private static let backgroundQueue = makeQueue(
+        name: "com.pickture.blocking-io.background",
         qos: .background,
-        attributes: .concurrent
+        maxConcurrent: 4
     )
 
-    private static func queue(for qos: DispatchQoS.QoSClass) -> DispatchQueue {
+    private static func queue(for qos: DispatchQoS.QoSClass) -> OperationQueue {
         switch qos {
         case .userInteractive: return userInteractiveQueue
         case .userInitiated: return userInitiatedQueue
@@ -65,12 +66,12 @@ public nonisolated enum BlockingIOExecutor {
         _ work: @escaping @Sendable () throws -> T
     ) async throws -> T {
         try Task.checkCancellation()
-        let cancelFlag = CancellationFlag()
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
         let targetQueue = queue(for: qos)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                targetQueue.async {
-                    if cancelFlag.isCancelled {
+                targetQueue.addOperation {
+                    if cancelled.withLock({ $0 }) {
                         continuation.resume(throwing: CancellationError())
                         return
                     }
@@ -83,7 +84,7 @@ public nonisolated enum BlockingIOExecutor {
                 }
             }
         } onCancel: {
-            cancelFlag.cancel()
+            cancelled.withLock { $0 = true }
         }
     }
 
@@ -95,7 +96,7 @@ public nonisolated enum BlockingIOExecutor {
     ) async -> T {
         let targetQueue = queue(for: qos)
         return await withCheckedContinuation { continuation in
-            targetQueue.async {
+            targetQueue.addOperation {
                 let result = work()
                 continuation.resume(returning: result)
             }
@@ -104,28 +105,28 @@ public nonisolated enum BlockingIOExecutor {
 
     /// Runs cancellable synchronous blocking work off Swift's cooperative thread pool,
     /// passing a thread-safe cancellation check closure to `work` and skipping execution
-    /// if the parent Task was cancelled before the GCD worker started.
+    /// if the parent Task was cancelled before the worker started.
     @concurrent
     public static func runCancellable<T: Sendable>(
         qos: DispatchQoS.QoSClass = .userInitiated,
         _ work: @escaping @Sendable (_ isCancelled: @Sendable () -> Bool) -> T?
     ) async -> T? {
         guard !Task.isCancelled else { return nil }
-        let cancelFlag = CancellationFlag()
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
         let targetQueue = queue(for: qos)
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
-                targetQueue.async {
-                    if cancelFlag.isCancelled {
+                targetQueue.addOperation {
+                    if cancelled.withLock({ $0 }) {
                         continuation.resume(returning: nil)
                         return
                     }
-                    let result = work { cancelFlag.isCancelled }
-                    continuation.resume(returning: cancelFlag.isCancelled ? nil : result)
+                    let result = work { cancelled.withLock { $0 } }
+                    continuation.resume(returning: cancelled.withLock({ $0 }) ? nil : result)
                 }
             }
         } onCancel: {
-            cancelFlag.cancel()
+            cancelled.withLock { $0 = true }
         }
     }
 }

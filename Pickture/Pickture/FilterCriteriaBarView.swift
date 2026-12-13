@@ -1,20 +1,17 @@
 import SwiftUI
 
 struct FilterCriteriaBarView: View {
-    @Bindable var session: CullingSession
+    let session: CullingSession
 
     var body: some View {
-        let availableCameras = session.availableCameraModels
-        let availableLenses = session.availableLensModels
-
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 ViewThatFits(in: .horizontal) {
-                    fullBarContent(availableCameras: availableCameras, availableLenses: availableLenses)
-                    mediumBarContent(availableCameras: availableCameras, availableLenses: availableLenses)
-                    compactBarContent(availableCameras: availableCameras, availableLenses: availableLenses)
+                    fullBarContent
+                    mediumBarContent
+                    compactBarContent
                     ScrollView(.horizontal, showsIndicators: false) {
-                        compactBarContent(availableCameras: availableCameras, availableLenses: availableLenses)
+                        compactBarContent
                     }
                 }
 
@@ -34,7 +31,7 @@ struct FilterCriteriaBarView: View {
 
     // MARK: - Layout Tiers
 
-    private func fullBarContent(availableCameras: [String], availableLenses: [String]) -> some View {
+    private var fullBarContent: some View {
         HStack(spacing: 8) {
             FilterSearchFieldView(session: session, idealWidth: 160)
 
@@ -43,8 +40,8 @@ struct FilterCriteriaBarView: View {
 
             ratingAndPickMenu
             colorLabelMenu
-            cameraModelMenu(available: availableCameras)
-            lensModelMenu(available: availableLenses)
+            CameraModelFilterMenu(session: session)
+            LensModelFilterMenu(session: session)
             mediaTypeMenu
             syncStateMenu
 
@@ -56,7 +53,7 @@ struct FilterCriteriaBarView: View {
         }
     }
 
-    private func mediumBarContent(availableCameras: [String], availableLenses: [String]) -> some View {
+    private var mediumBarContent: some View {
         HStack(spacing: 8) {
             FilterSearchFieldView(session: session, idealWidth: 130)
 
@@ -65,7 +62,7 @@ struct FilterCriteriaBarView: View {
 
             ratingAndPickMenu
             colorLabelMenu
-            overflowMetadataMenu(availableCameras: availableCameras, availableLenses: availableLenses)
+            overflowMetadataMenu
 
             if session.filterCriteria.isActive {
                 Divider()
@@ -75,14 +72,14 @@ struct FilterCriteriaBarView: View {
         }
     }
 
-    private func compactBarContent(availableCameras: [String], availableLenses: [String]) -> some View {
+    private var compactBarContent: some View {
         HStack(spacing: 8) {
             FilterSearchFieldView(session: session, idealWidth: 110)
 
             Divider()
                 .frame(height: 18)
 
-            allFiltersMenu(availableCameras: availableCameras, availableLenses: availableLenses)
+            allFiltersMenu
 
             if session.filterCriteria.isActive {
                 Divider()
@@ -299,136 +296,6 @@ struct FilterCriteriaBarView: View {
         }
     }
 
-    // MARK: - Camera Model Menu
-
-    private func cameraModelMenu(available: [String]) -> some View {
-        let isActive = session.filterCriteria.isCameraModelActive
-
-        return Menu {
-            cameraModelMenuContent(available: available)
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "camera")
-                    .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
-                Text(isActive ? "\(session.filterCriteria.cameraModels.count) Camera\(session.filterCriteria.cameraModels.count == 1 ? "" : "s")" : "Camera")
-                    .font(.caption.weight(isActive ? .semibold : .regular))
-                Image(systemName: "chevron.down")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(isActive ? Color.accentColor.opacity(0.15) : Color.secondary.opacity(0.1))
-            )
-        }
-        .buttonStyle(.plain)
-    }
-
-    @ViewBuilder
-    private func cameraModelMenuContent(available: [String]) -> some View {
-        let isActive = session.filterCriteria.isCameraModelActive
-
-        if available.isEmpty {
-            Text("No Camera Models Detected")
-        } else {
-            Section("Camera Models (OR)") {
-                ForEach(available, id: \.self) { model in
-                    let isSelected = session.filterCriteria.cameraModels.contains(model)
-                    Toggle(
-                        model,
-                        isOn: Binding(
-                            get: { isSelected },
-                            set: { selected in
-                                if selected {
-                                    session.filterCriteria.cameraModels.insert(model)
-                                } else {
-                                    session.filterCriteria.cameraModels.remove(model)
-                                }
-                            }
-                        )
-                    )
-                }
-            }
-        }
-
-        if isActive {
-            Section {
-                Button(role: .destructive) {
-                    session.filterCriteria.cameraModels.removeAll()
-                } label: {
-                    Label("Clear Camera Filters", systemImage: "xmark")
-                }
-            }
-        }
-    }
-
-    // MARK: - Lens Model Menu
-
-    private func lensModelMenu(available: [String]) -> some View {
-        let isActive = session.filterCriteria.isLensModelActive
-
-        return Menu {
-            lensModelMenuContent(available: available)
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "circle.circle")
-                    .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
-                Text(isActive ? "\(session.filterCriteria.lensModels.count) Lens\(session.filterCriteria.lensModels.count == 1 ? "" : "es")" : "Lens")
-                    .font(.caption.weight(isActive ? .semibold : .regular))
-                Image(systemName: "chevron.down")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(isActive ? Color.accentColor.opacity(0.15) : Color.secondary.opacity(0.1))
-            )
-        }
-        .buttonStyle(.plain)
-    }
-
-    @ViewBuilder
-    private func lensModelMenuContent(available: [String]) -> some View {
-        let isActive = session.filterCriteria.isLensModelActive
-
-        if available.isEmpty {
-            Text("No Lens Models Detected")
-        } else {
-            Section("Lens Models (OR)") {
-                ForEach(available, id: \.self) { lens in
-                    let isSelected = session.filterCriteria.lensModels.contains(lens)
-                    Toggle(
-                        lens,
-                        isOn: Binding(
-                            get: { isSelected },
-                            set: { selected in
-                                if selected {
-                                    session.filterCriteria.lensModels.insert(lens)
-                                } else {
-                                    session.filterCriteria.lensModels.remove(lens)
-                                }
-                            }
-                        )
-                    )
-                }
-            }
-        }
-
-        if isActive {
-            Section {
-                Button(role: .destructive) {
-                    session.filterCriteria.lensModels.removeAll()
-                } label: {
-                    Label("Clear Lens Filters", systemImage: "xmark")
-                }
-            }
-        }
-    }
-
     // MARK: - Media Type Menu
 
     private var mediaTypeMenu: some View {
@@ -553,7 +420,7 @@ struct FilterCriteriaBarView: View {
 
     // MARK: - Overflow Metadata Menu (Tier 2)
 
-    private func overflowMetadataMenu(availableCameras: [String], availableLenses: [String]) -> some View {
+    private var overflowMetadataMenu: some View {
         let isCameraActive = session.filterCriteria.isCameraModelActive
         let isLensActive = session.filterCriteria.isLensModelActive
         let isTypeActive = session.filterCriteria.isMediaTypeActive
@@ -563,13 +430,13 @@ struct FilterCriteriaBarView: View {
 
         return Menu {
             Menu {
-                cameraModelMenuContent(available: availableCameras)
+                CameraModelFilterMenuContent(session: session)
             } label: {
                 Label(isCameraActive ? "Camera (\(session.filterCriteria.cameraModels.count))" : "Camera", systemImage: "camera")
             }
 
             Menu {
-                lensModelMenuContent(available: availableLenses)
+                LensModelFilterMenuContent(session: session)
             } label: {
                 Label(isLensActive ? "Lens (\(session.filterCriteria.lensModels.count))" : "Lens", systemImage: "circle.circle")
             }
@@ -619,7 +486,7 @@ struct FilterCriteriaBarView: View {
 
     // MARK: - All Filters Menu (Tier 3 Compact)
 
-    private func allFiltersMenu(availableCameras: [String], availableLenses: [String]) -> some View {
+    private var allFiltersMenu: some View {
         let isActive = session.filterCriteria.isActive
 
         return Menu {
@@ -636,13 +503,13 @@ struct FilterCriteriaBarView: View {
             }
 
             Menu {
-                cameraModelMenuContent(available: availableCameras)
+                CameraModelFilterMenuContent(session: session)
             } label: {
                 Label(session.filterCriteria.isCameraModelActive ? "Camera (\(session.filterCriteria.cameraModels.count))" : "Camera", systemImage: "camera")
             }
 
             Menu {
-                lensModelMenuContent(available: availableLenses)
+                LensModelFilterMenuContent(session: session)
             } label: {
                 Label(session.filterCriteria.isLensModelActive ? "Lens (\(session.filterCriteria.lensModels.count))" : "Lens", systemImage: "circle.circle")
             }
@@ -772,13 +639,163 @@ struct FilterCriteriaBarView: View {
     }
 }
 
+private struct CameraModelFilterMenu: View {
+    let session: CullingSession
+
+    var body: some View {
+        let isActive = session.filterCriteria.isCameraModelActive
+
+        Menu {
+            CameraModelFilterMenuContent(session: session)
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "camera")
+                    .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
+                Text(isActive ? "\(session.filterCriteria.cameraModels.count) Camera\(session.filterCriteria.cameraModels.count == 1 ? "" : "s")" : "Camera")
+                    .font(.caption.weight(isActive ? .semibold : .regular))
+                Image(systemName: "chevron.down")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(isActive ? Color.accentColor.opacity(0.15) : Color.secondary.opacity(0.1))
+            )
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct CameraModelFilterMenuContent: View {
+    let session: CullingSession
+
+    var body: some View {
+        let isActive = session.filterCriteria.isCameraModelActive
+        let available = session.availableCameraModels
+
+        if available.isEmpty {
+            Text("No Camera Models Detected")
+        } else {
+            Section("Camera Models (OR)") {
+                ForEach(available, id: \.self) { model in
+                    let isSelected = session.filterCriteria.cameraModels.contains(model)
+                    Toggle(
+                        model,
+                        isOn: Binding(
+                            get: { isSelected },
+                            set: { selected in
+                                if selected {
+                                    session.filterCriteria.cameraModels.insert(model)
+                                } else {
+                                    session.filterCriteria.cameraModels.remove(model)
+                                }
+                            }
+                        )
+                    )
+                }
+            }
+        }
+
+        if isActive {
+            Section {
+                Button(role: .destructive) {
+                    session.filterCriteria.cameraModels.removeAll()
+                } label: {
+                    Label("Clear Camera Filters", systemImage: "xmark")
+                }
+            }
+        }
+    }
+}
+
+private struct LensModelFilterMenu: View {
+    let session: CullingSession
+
+    var body: some View {
+        let isActive = session.filterCriteria.isLensModelActive
+
+        Menu {
+            LensModelFilterMenuContent(session: session)
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "circle.circle")
+                    .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
+                Text(isActive ? "\(session.filterCriteria.lensModels.count) Lens\(session.filterCriteria.lensModels.count == 1 ? "" : "es")" : "Lens")
+                    .font(.caption.weight(isActive ? .semibold : .regular))
+                Image(systemName: "chevron.down")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(isActive ? Color.accentColor.opacity(0.15) : Color.secondary.opacity(0.1))
+            )
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct LensModelFilterMenuContent: View {
+    let session: CullingSession
+
+    var body: some View {
+        let isActive = session.filterCriteria.isLensModelActive
+        let available = session.availableLensModels
+
+        if available.isEmpty {
+            Text("No Lens Models Detected")
+        } else {
+            Section("Lens Models (OR)") {
+                ForEach(available, id: \.self) { lens in
+                    let isSelected = session.filterCriteria.lensModels.contains(lens)
+                    Toggle(
+                        lens,
+                        isOn: Binding(
+                            get: { isSelected },
+                            set: { selected in
+                                if selected {
+                                    session.filterCriteria.lensModels.insert(lens)
+                                } else {
+                                    session.filterCriteria.lensModels.remove(lens)
+                                }
+                            }
+                        )
+                    )
+                }
+            }
+        }
+
+        if isActive {
+            Section {
+                Button(role: .destructive) {
+                    session.filterCriteria.lensModels.removeAll()
+                } label: {
+                    Label("Clear Lens Filters", systemImage: "xmark")
+                }
+            }
+        }
+    }
+}
+
 private struct FilterSearchFieldView: View {
-    @Bindable var session: CullingSession
+    let session: CullingSession
     let idealWidth: CGFloat
 
     @FocusState private var isSearchFocused: Bool
     @State private var draftQuery: String = ""
     @State private var debounceTask: Task<Void, Never>?
+
+    private func commitSearchQuery(_ query: String) {
+        debounceTask?.cancel()
+        debounceTask = nil
+        if session.filterCriteria.searchQuery != query {
+            session.filterCriteria.searchQuery = query
+        }
+    }
 
     var body: some View {
         HStack(spacing: 6) {
@@ -794,21 +811,23 @@ private struct FilterSearchFieldView: View {
                     draftQuery = session.filterCriteria.searchQuery
                 }
                 .onDisappear {
-                    debounceTask?.cancel()
-                    debounceTask = nil
+                    if session.currentFolderURL != nil, draftQuery != session.filterCriteria.searchQuery {
+                        commitSearchQuery(draftQuery)
+                    } else {
+                        debounceTask?.cancel()
+                        debounceTask = nil
+                    }
                 }
                 .onChange(of: draftQuery) { _, newValue in
                     guard newValue != session.filterCriteria.searchQuery else { return }
                     debounceTask?.cancel()
                     if newValue.isEmpty {
-                        session.filterCriteria.searchQuery = ""
+                        commitSearchQuery("")
                     } else {
                         debounceTask = Task { @MainActor in
                             try? await Task.sleep(nanoseconds: 150_000_000)
                             guard !Task.isCancelled else { return }
-                            if session.filterCriteria.searchQuery != newValue {
-                                session.filterCriteria.searchQuery = newValue
-                            }
+                            commitSearchQuery(newValue)
                         }
                     }
                 }
@@ -828,31 +847,23 @@ private struct FilterSearchFieldView: View {
                     }
                 }
                 .onKeyPress(.escape) {
-                    debounceTask?.cancel()
-                    debounceTask = nil
                     if !draftQuery.isEmpty || !session.filterCriteria.searchQuery.isEmpty {
                         draftQuery = ""
-                        session.filterCriteria.searchQuery = ""
+                        commitSearchQuery("")
                     } else {
                         isSearchFocused = false
                     }
                     return .handled
                 }
                 .onSubmit {
-                    debounceTask?.cancel()
-                    debounceTask = nil
-                    if session.filterCriteria.searchQuery != draftQuery {
-                        session.filterCriteria.searchQuery = draftQuery
-                    }
+                    commitSearchQuery(draftQuery)
                     isSearchFocused = false
                 }
 
             if !draftQuery.isEmpty {
                 Button {
-                    debounceTask?.cancel()
-                    debounceTask = nil
                     draftQuery = ""
-                    session.filterCriteria.searchQuery = ""
+                    commitSearchQuery("")
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(.tertiary)
