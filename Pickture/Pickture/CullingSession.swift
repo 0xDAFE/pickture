@@ -1321,8 +1321,8 @@ final class CullingSession: CullingInteractionTarget {
         isCullingNavigating = false
         navigationIdleTask?.cancel()
         navigationIdleTask = nil
-        if clearDirectoryCache {
-            DirectoryListingCache.shared.clear()
+        if clearDirectoryCache, let outgoingFolderURL = currentFolderURL {
+            DirectoryListingCache.shared.clear(under: outgoingFolderURL)
         }
         if clearSelection {
             selectedItemID = nil
@@ -1427,7 +1427,7 @@ final class CullingSession: CullingInteractionTarget {
             backgroundExifTask?.cancel()
             backgroundExifTask = nil
             isExifPreloading = false
-            DirectoryListingCache.shared.clear()
+            DirectoryListingCache.shared.clear(under: rootURL)
 
             let discoveredItems = try await MediaDiscovery.discoverItemsAsync(
                 in: rootURL,
@@ -1628,6 +1628,7 @@ final class CullingSession: CullingInteractionTarget {
             await flushPendingWrites()
         }
         let generation = resetStateForFolderTransition(clearDirectoryCache: true, clearSelection: true, clearItems: true)
+        DirectoryListingCache.shared.clear(under: resolvedURL)
         self.isLazySidecarHydrationEnabled = lazySidecars
         self.isDiscovering = true
         self.openFolderProgress = 0.0
@@ -1734,7 +1735,10 @@ final class CullingSession: CullingInteractionTarget {
         do {
             self.storageVolumeProfile = StorageVolumeDetector.detectProfile(for: resolvedURL)
             applyActiveVolumeProfile()
-            DirectoryListingCache.shared.clear()
+            if let outgoingFolderURL = self.currentFolderURL {
+                DirectoryListingCache.shared.clear(under: outgoingFolderURL)
+            }
+            DirectoryListingCache.shared.clear(under: resolvedURL)
             let discoveredItems = try discoverItems(in: resolvedURL.standardizedFileURL, mode: subfolderMode)
             resetStateForFolderTransition(clearDirectoryCache: false, clearSelection: true, clearItems: false)
             self.recentFolders = updatedRecents
@@ -1773,6 +1777,7 @@ final class CullingSession: CullingInteractionTarget {
             backgroundExifTask?.cancel()
             backgroundExifTask = nil
             isExifPreloading = false
+            DirectoryListingCache.shared.clear(under: rootURL)
 
             self.isDiscovering = true
             defer {

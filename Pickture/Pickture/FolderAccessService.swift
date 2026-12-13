@@ -6,6 +6,7 @@ final class FolderAccessService {
     private let maxRecentFoldersCount = 15
     private var activeSecurityScopedURL: URL?
     private var activeFolderURL: URL?
+    private var accessGeneration: Int = 0
 
     init(storageRootURL: URL) {
         self.recentFoldersFileURL = storageRootURL
@@ -20,6 +21,7 @@ final class FolderAccessService {
     @discardableResult
     func beginAccessingAndRecordFolder(at url: URL) throws -> (resolvedURL: URL, recentFolders: [RecentFolder]) {
         stopAccessingCurrentFolder()
+        accessGeneration &+= 1
 
         // Preserve the original security-scoped URL instance so its sandbox token is never stripped
         let didStartScope = url.startAccessingSecurityScopedResource()
@@ -40,7 +42,10 @@ final class FolderAccessService {
     /// off `@MainActor` and off Swift's cooperative thread pool via `BlockingIOExecutor`.
     @discardableResult
     func beginAccessingAndRecordFolderAsync(at url: URL) async throws -> (resolvedURL: URL, recentFolders: [RecentFolder]) {
+        try Task.checkCancellation()
         stopAccessingCurrentFolder()
+        accessGeneration &+= 1
+        let myGeneration = accessGeneration
 
         let didStartScope = url.startAccessingSecurityScopedResource()
         if didStartScope {
@@ -58,9 +63,17 @@ final class FolderAccessService {
                     maxRecentFoldersCount: maxCount
                 )
             }
+            if Task.isCancelled || accessGeneration != myGeneration {
+                if accessGeneration == myGeneration {
+                    stopAccessingCurrentFolder()
+                }
+                throw CancellationError()
+            }
             return (url, list)
         } catch {
-            stopAccessingCurrentFolder()
+            if accessGeneration == myGeneration {
+                stopAccessingCurrentFolder()
+            }
             throw error
         }
     }
@@ -73,9 +86,11 @@ final class FolderAccessService {
     /// Asynchronously resolves a security-scoped recent-folder bookmark (which may contact/mount
     /// a remote SMB volume) off `@MainActor` via `BlockingIOExecutor`, then records access.
     func resolveAndAccessAsync(recentFolder: RecentFolder) async throws -> (resolvedURL: URL, recentFolders: [RecentFolder]) {
-        let resolvedURL = await BlockingIOExecutor.run(qos: .userInitiated) {
+        try Task.checkCancellation()
+        let resolvedURL = try await BlockingIOExecutor.run(qos: .userInitiated) { () throws -> URL in
             Self.resolveURL(from: recentFolder)
         }
+        try Task.checkCancellation()
         return try await beginAccessingAndRecordFolderAsync(at: resolvedURL)
     }
 
@@ -90,6 +105,7 @@ final class FolderAccessService {
     }
 
     func stopAccessingCurrentFolder() {
+        accessGeneration &+= 1
         if let activeSecurityScopedURL {
             activeSecurityScopedURL.stopAccessingSecurityScopedResource()
             self.activeSecurityScopedURL = nil

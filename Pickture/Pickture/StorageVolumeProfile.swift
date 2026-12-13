@@ -414,6 +414,25 @@ public nonisolated final class DirectoryListingCache: @unchecked Sendable {
         removeContents(for: directoryURL)
     }
 
+    /// Removes all cached directory listings at or beneath `rootURL`, leaving unrelated
+    /// directories and sibling paths sharing a string prefix (e.g. `/tmp/foo` vs `/tmp/foobar`) untouched.
+    public func clear(under rootURL: URL) {
+        let rawPath = rootURL.standardizedFileURL.path
+        let rootPath = (rawPath.count > 1 && rawPath.hasSuffix("/")) ? String(rawPath.dropLast()) : rawPath
+        let rootPrefix = rootPath == "/" ? "/" : (rootPath + "/")
+
+        lock.lock()
+        defer { lock.unlock() }
+        let keysToRemove = listings.keys.filter { key in
+            let path = key.path
+            return path == rootPath || path.hasPrefix(rootPrefix)
+        }
+        for key in keysToRemove {
+            listings.removeValue(forKey: key)
+            lowercasedIndex.removeValue(forKey: key)
+        }
+    }
+
     public func clear() {
         lock.lock()
         defer { lock.unlock() }
