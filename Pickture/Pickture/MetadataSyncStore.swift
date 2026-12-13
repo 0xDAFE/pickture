@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 import SQLite3
 
 nonisolated private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
@@ -81,6 +82,7 @@ nonisolated private final class RecordCache: @unchecked Sendable {
 }
 
 actor MetadataSyncStore {
+    private static let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "com.pickture", category: "sync")
     let storeDirectoryURL: URL
     let databaseURL: URL
     /// **Concurrency Safety Invariant**:
@@ -114,7 +116,7 @@ actor MetadataSyncStore {
         var rawDB: OpaquePointer?
         if sqlite3_open_v2(databaseURL.path, &rawDB, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil) != SQLITE_OK {
             let errorMsg = rawDB.flatMap { String(cString: sqlite3_errmsg($0)) } ?? "Unknown error"
-            print("Failed to open SQLite sync store at \(databaseURL.path): \(errorMsg)")
+            Self.logger.error("Failed to open SQLite sync store at \(self.databaseURL.path, privacy: .public): \(errorMsg, privacy: .public)")
         }
 
         // Requirement 1: WAL mode, PRAGMA synchronous = NORMAL, single-row ACID transactions
@@ -138,7 +140,8 @@ actor MetadataSyncStore {
         var errorMessage: UnsafeMutablePointer<CChar>?
         if sqlite3_exec(db, sql, nil, nil, &errorMessage) != SQLITE_OK {
             if let errorMessage {
-                print("SQLite exec error (\(sql)): \(String(cString: errorMessage))")
+                let message = String(cString: errorMessage)
+                Self.logger.error("SQLite exec error (\(sql, privacy: .public)): \(message, privacy: .public)")
                 sqlite3_free(errorMessage)
             }
         }
@@ -178,7 +181,7 @@ actor MetadataSyncStore {
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
             let errorMsg = String(cString: sqlite3_errmsg(db))
-            print("SQLite prepare error: \(errorMsg) for sql: \(sql)")
+            Self.logger.error("SQLite prepare error: \(errorMsg, privacy: .public) for sql: \(sql, privacy: .public)")
             return
         }
         defer { sqlite3_finalize(stmt) }
@@ -197,7 +200,7 @@ actor MetadataSyncStore {
 
         if sqlite3_step(stmt) != SQLITE_DONE {
             let errorMsg = String(cString: sqlite3_errmsg(db))
-            print("SQLite step error: \(errorMsg) for sql: \(sql)")
+            Self.logger.error("SQLite step error: \(errorMsg, privacy: .public) for sql: \(sql, privacy: .public)")
         }
     }
 
@@ -257,12 +260,12 @@ actor MetadataSyncStore {
         guard let db else { return [:] }
         let sql = "SELECT item_id, metadata, base_snapshot, exif, sync_state, conflict, updated_at FROM sync_records;"
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [:] }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [:] }
         defer { sqlite3_finalize(stmt) }
 
         var loaded: [String: MetadataSyncRecord] = [:]
         while sqlite3_step(stmt) == SQLITE_ROW {
-            if let record = parseRecord(from: stmt!) {
+            if let record = parseRecord(from: stmt) {
                 loaded[record.itemID] = record
             }
         }
@@ -292,13 +295,13 @@ actor MetadataSyncStore {
         }
         let sql = "SELECT item_id, metadata, base_snapshot, exif, sync_state, conflict, updated_at FROM sync_records WHERE item_id = ? LIMIT 1;"
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
             return cache.get(itemID)
         }
         defer { sqlite3_finalize(stmt) }
         sqlite3_bind_text(stmt, 1, (itemID as NSString).utf8String, -1, SQLITE_TRANSIENT)
         guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
-        return Self.parseRecord(from: stmt!)
+        return Self.parseRecord(from: stmt)
     }
 
     func allRecords() -> [String: MetadataSyncRecord] {
@@ -307,13 +310,13 @@ actor MetadataSyncStore {
         }
         let sql = "SELECT item_id, metadata, base_snapshot, exif, sync_state, conflict, updated_at FROM sync_records;"
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
             return cache.getAll()
         }
         defer { sqlite3_finalize(stmt) }
         var result: [String: MetadataSyncRecord] = [:]
         while sqlite3_step(stmt) == SQLITE_ROW {
-            if let record = Self.parseRecord(from: stmt!) {
+            if let record = Self.parseRecord(from: stmt) {
                 result[record.itemID] = record
             }
         }

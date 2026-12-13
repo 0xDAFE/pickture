@@ -130,12 +130,8 @@ public nonisolated enum StorageVolumeProfile: String, CaseIterable, Codable, Sen
     }
 }
 
-#if canImport(Darwin)
-import Darwin
-#endif
-
 /// Automatically inspects storage volume attributes (`volumeIsInternalKey`, `volumeIsLocalKey`, etc.)
-/// and Darwin statfs to determine the appropriate StorageVolumeProfile.
+/// to determine the appropriate StorageVolumeProfile.
 public nonisolated struct StorageVolumeDetector {
 
     public nonisolated struct VolumeAttributes: Sendable {
@@ -147,8 +143,6 @@ public nonisolated struct StorageVolumeDetector {
         public var volumeTypeName: String?
         public var volumeURLForRemounting: URL?
         public var volumeMountFromLocation: String?
-        public var statfsIsLocal: Bool?
-        public var statfsFSTypeName: String?
 
         public init(
             path: String,
@@ -158,9 +152,7 @@ public nonisolated struct StorageVolumeDetector {
             volumeIsEjectable: Bool? = nil,
             volumeTypeName: String? = nil,
             volumeURLForRemounting: URL? = nil,
-            volumeMountFromLocation: String? = nil,
-            statfsIsLocal: Bool? = nil,
-            statfsFSTypeName: String? = nil
+            volumeMountFromLocation: String? = nil
         ) {
             self.path = path
             self.volumeIsLocal = volumeIsLocal
@@ -170,8 +162,6 @@ public nonisolated struct StorageVolumeDetector {
             self.volumeTypeName = volumeTypeName
             self.volumeURLForRemounting = volumeURLForRemounting
             self.volumeMountFromLocation = volumeMountFromLocation
-            self.statfsIsLocal = statfsIsLocal
-            self.statfsFSTypeName = statfsFSTypeName
         }
     }
 
@@ -195,14 +185,6 @@ public nonisolated struct StorageVolumeDetector {
             if mountLocation.hasPrefix("//") || mountLocation.contains("smb:") || mountLocation.contains("nfs:") || mountLocation.contains("afp:") {
                 return .networkShare
             }
-        }
-
-        // Tier 2: Darwin POSIX statfs checks
-        if let statfsLocal = attributes.statfsIsLocal, !statfsLocal {
-            return .networkShare
-        }
-        if let fsName = attributes.statfsFSTypeName, isNetworkFilesystemType(fsName) {
-            return .networkShare
         }
 
         // Fallback: Standard network mount paths (/net/)
@@ -265,18 +247,6 @@ public nonisolated struct StorageVolumeDetector {
             attrs.volumeURLForRemounting = values.volumeURLForRemounting
             attrs.volumeMountFromLocation = values.volumeMountFromLocation
         }
-
-        // Query Darwin statfs
-        #if canImport(Darwin)
-        var stat = statfs()
-        if standardized.path.withCString({ statfs($0, &stat) }) == 0 {
-            attrs.statfsIsLocal = (stat.f_flags & UInt32(MNT_LOCAL)) != 0
-            let fsTypeName = withUnsafePointer(to: &stat.f_fstypename) { ptr in
-                String(cString: UnsafeRawPointer(ptr).assumingMemoryBound(to: CChar.self))
-            }
-            attrs.statfsFSTypeName = fsTypeName
-        }
-        #endif
 
         return attrs
     }

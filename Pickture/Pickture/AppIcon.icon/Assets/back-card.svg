@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <!-- Back paired RAW card (deep rich indigo-slate) -->
+    <linearGradient id="backCardGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#33446E"/>
+      <stop offset="100%" stop-color="#141C33"/>
+    </linearGradient>
+  </defs>
+
+  <g transform="translate(442, 456) rotate(-10)">
+    <rect x="-248" y="-264" width="496" height="528" rx="98" fill="url(#backCardGrad)"/>
+    <rect x="-246" y="-262" width="492" height="524" rx="96" fill="none" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="3"/>
+  </g>
+</svg>

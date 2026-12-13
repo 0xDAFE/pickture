@@ -30,6 +30,7 @@ struct SidebarContentView: View {
                 HStack {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
+                        .accessibilityHidden(true)
                     Text(errorMessage)
                         .font(.caption)
                     Spacer()
@@ -37,6 +38,8 @@ struct SidebarContentView: View {
                         session.lastErrorMessage = nil
                     }
                     .font(.caption.weight(.semibold))
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
@@ -55,7 +58,7 @@ struct SidebarContentView: View {
                                     Text(folderURL.lastPathComponent)
                                         .font(.headline)
                                         .lineLimit(1)
-                                    Text("\(session.items.count) MediaItem\(session.items.count == 1 ? "" : "s")")
+                                    Text("\(session.items.count) \(session.items.count == 1 ? "Item" : "Items")")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                 }
@@ -63,11 +66,14 @@ struct SidebarContentView: View {
                             .padding(.vertical, 2)
 
                             Button {
-                                session.viewMode = .grid
                                 preferredCompactColumn = .detail
                             } label: {
-                                Label("Return to Grid", systemImage: "arrow.right.circle.fill")
-                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                HStack(spacing: 6) {
+                                    Image(systemName: "arrow.right.circle")
+                                    Text(session.viewMode == .filmstrip ? "Return to Filmstrip" : "Return to Grid")
+                                }
+                                .foregroundStyle(.white)
+                                .frame(maxWidth: .infinity, alignment: .center)
                             }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.regular)
@@ -75,10 +81,14 @@ struct SidebarContentView: View {
                             Button(role: .destructive) {
                                 onCloseFolder()
                             } label: {
-                                Label("Close Folder", systemImage: "xmark.circle")
-                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                HStack(spacing: 6) {
+                                    Image(systemName: "xmark.circle")
+                                    Text("Close Folder")
+                                }
+                                .frame(maxWidth: .infinity, alignment: .center)
                             }
                             .buttonStyle(.bordered)
+                            .tint(.red)
                             .controlSize(.regular)
                         }
                         .padding(.vertical, 4)
@@ -92,7 +102,7 @@ struct SidebarContentView: View {
                         Label("Open Folder…", systemImage: "folder.badge.plus")
                     }
 
-                    Toggle("Subfolder Mode", isOn: $session.isRecursiveSubfolderMode)
+                    Toggle("Include Subfolders", isOn: $session.isRecursiveSubfolderMode)
                 }
 
                 Section("Recent Folders") {
@@ -110,6 +120,7 @@ struct SidebarContentView: View {
                                         HStack(spacing: 6) {
                                             Image(systemName: "folder.fill")
                                                 .foregroundStyle(Color.accentColor)
+                                                .accessibilityHidden(true)
                                             Text(recent.name)
                                                 .font(.subheadline.weight(.medium))
                                                 .lineLimit(1)
@@ -120,19 +131,31 @@ struct SidebarContentView: View {
                                             .lineLimit(1)
                                             .truncationMode(.middle)
                                     }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
-
-                                Spacer()
+                                .accessibilityHint("Opens this folder")
 
                                 Button {
                                     session.removeRecentFolder(recent)
                                 } label: {
                                     Image(systemName: "xmark.circle.fill")
                                         .foregroundStyle(.tertiary)
+                                        #if os(iOS)
+                                        .frame(minWidth: 44, minHeight: 44)
+                                        #else
+                                        .frame(minWidth: 24, minHeight: 24)
+                                        #endif
+                                        .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
                                 .accessibilityLabel("Remove \(recent.name) from Recent Folders")
+                            }
+                            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                Button("Remove", role: .destructive) {
+                                    session.removeRecentFolder(recent)
+                                }
                             }
                         }
                     }
@@ -141,8 +164,13 @@ struct SidebarContentView: View {
         }
         .navigationTitle("Pickture")
         .navigationSplitViewColumnWidth(min: 220, ideal: 245, max: 320)
+        .onChange(of: session.lastErrorMessage) { _, newMessage in
+            if let newMessage, !newMessage.isEmpty {
+                AccessibilityNotification.Announcement(newMessage).post()
+            }
+        }
+        #if os(iOS)
         .toolbar {
-            #if os(iOS)
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
                     isSettingsPresented = true
@@ -151,16 +179,7 @@ struct SidebarContentView: View {
                 }
                 .help("Open Pickture Settings")
             }
-            #else
-            ToolbarItem(placement: .primaryAction) {
-                Button {
-                    isSettingsPresented = true
-                } label: {
-                    Label("Settings", systemImage: "gearshape")
-                }
-                .help("Open Pickture Settings")
-            }
-            #endif
         }
+        #endif
     }
 }

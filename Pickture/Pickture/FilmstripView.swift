@@ -8,6 +8,35 @@ import AppKit
 struct FilmstripView: View {
     let session: CullingSession
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    @ScaledMetric(relativeTo: .caption) private var bottomDockHeight: CGFloat = 138
+    @ScaledMetric(relativeTo: .caption) private var compactBottomDockHeight: CGFloat = 112
+    @ScaledMetric(relativeTo: .caption) private var rightDockWidth: CGFloat = 144
+    @ScaledMetric(relativeTo: .caption) private var compactRightDockWidth: CGFloat = 132
+
+    @State private var curationFeedbackCounter = 0
+
+    private var isCompactWidth: Bool {
+        horizontalSizeClass == .compact
+    }
+
+    private var isCompactHeight: Bool {
+        verticalSizeClass == .compact
+    }
+
+    private var effectiveDockPosition: FilmstripDockPosition {
+        isCompactHeight ? .right : session.filmstripDockPosition
+    }
+
+    private var usesDedicatedCurationFooter: Bool {
+        isCompactWidth || isCompactHeight
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             if session.conflictedItemsCount > 0 {
@@ -15,31 +44,45 @@ struct FilmstripView: View {
                 Divider()
             }
 
-            switch session.filmstripDockPosition {
+            switch effectiveDockPosition {
             case .bottom:
                 VStack(spacing: 0) {
-                    mainCanvasArea
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    canvasWithOptionalFooter
 
                     Divider()
 
                     thumbnailStrip(position: .bottom)
-                        .frame(height: 138)
+                        .frame(height: isCompactWidth ? max(112, compactBottomDockHeight) : max(138, bottomDockHeight))
                         .background(.bar)
                 }
             case .right:
                 HStack(spacing: 0) {
-                    mainCanvasArea
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    canvasWithOptionalFooter
 
                     Divider()
 
                     thumbnailStrip(position: .right)
-                        .frame(width: 144)
+                        .frame(width: isCompactHeight ? max(132, compactRightDockWidth) : max(144, rightDockWidth))
                         .background(.bar)
                 }
             }
         }
+        .sensoryFeedback(.selection, trigger: curationFeedbackCounter)
+    }
+
+    @ViewBuilder
+    private var canvasWithOptionalFooter: some View {
+        VStack(spacing: 0) {
+            mainCanvasArea
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
+
+            if usesDedicatedCurationFooter, let currentItem = session.selectedItem {
+                Divider()
+                compactCurationFooterBar(for: currentItem)
+            }
+        }
+        .background(Color.black.opacity(0.92), ignoresSafeAreaEdges: [.leading, .bottom])
     }
 
     // MARK: - Main Canvas Area
@@ -52,56 +95,21 @@ struct FilmstripView: View {
 
                 ZStack {
                     Color.black.opacity(0.92)
-                        .ignoresSafeArea()
 
                     if currentItem.kind == .video {
                         FilmstripVideoCanvasView(url: currentItem.primaryFile.url, item: currentItem, session: session)
                             .id(currentItem.id)
                     } else {
                         FilmstripImageCanvasView(item: currentItem, session: session)
-                            .id("\(currentItem.id)-\(session.previewSource.rawValue)")
+                            .id(currentItem.id)
                     }
 
                     // BorderTapNavigation Edge Tap Zones (applies across both image and video)
                     if session.isBorderTapNavigationEnabled {
-                        HStack {
-                            Button {
-                                session.selectPreviousItem()
-                            } label: {
-                                Color.white.opacity(0.001)
-                                    .frame(width: zoneWidth)
-                                    .overlay(
-                                        Image(systemName: "chevron.left")
-                                            .font(.title2.weight(.bold))
-                                            .foregroundStyle(.white.opacity(0.25))
-                                            .padding(.leading, 8),
-                                        alignment: .leading
-                                    )
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Previous MediaItem")
-
-                            Spacer()
-
-                            Button {
-                                session.selectNextItem()
-                            } label: {
-                                Color.white.opacity(0.001)
-                                    .frame(width: zoneWidth)
-                                    .overlay(
-                                        Image(systemName: "chevron.right")
-                                            .font(.title2.weight(.bold))
-                                            .foregroundStyle(.white.opacity(0.25))
-                                            .padding(.trailing, 8),
-                                        alignment: .trailing
-                                    )
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Next MediaItem")
-                        }
+                        borderTapOverlay(zoneWidth: zoneWidth)
                     }
 
-                    // Top overlay info badge
+                    // Top overlay info badge & Bottom floating curation controls
                     VStack {
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
@@ -124,23 +132,80 @@ struct FilmstripView: View {
                                 FilmstripRepresentationControls(item: currentItem, session: session)
                             }
                         }
-                        .padding(12)
+                        .padding(isCompactHeight ? 8 : 12)
 
                         Spacer()
 
-                        // Bottom floating curation controls
-                        floatingCurationBar(for: currentItem)
-                            .padding(.bottom, 12)
+                        if !usesDedicatedCurationFooter {
+                            floatingCurationBar(for: currentItem)
+                                .padding(.horizontal, 12)
+                                .padding(.bottom, 12)
+                        }
                     }
                 }
             }
         } else {
             ContentUnavailableView(
-                "No MediaItem Selected",
+                "No Item Selected",
                 systemImage: "photo.on.rectangle",
                 description: Text("Select an item in the filmstrip or grid to preview.")
             )
         }
+    }
+
+    private func borderTapOverlay(zoneWidth: CGFloat) -> some View {
+        HStack {
+            Button {
+                session.selectPreviousItem()
+            } label: {
+                Color.white.opacity(0.001)
+                    .frame(width: max(zoneWidth, 44))
+                    .overlay(alignment: .leading) {
+                        if session.canSelectPreviousItem {
+                            Image(systemName: "chevron.left")
+                                .font(.title3.weight(.bold))
+                                .foregroundStyle(.white.opacity(0.85))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 10)
+                                .background(.black.opacity(0.4), in: Capsule())
+                                .shadow(color: .black.opacity(0.35), radius: 3, x: 0, y: 1)
+                                .padding(.leading, 8)
+                                .accessibilityHidden(true)
+                        }
+                    }
+            }
+            .buttonStyle(.plain)
+            .disabled(!session.canSelectPreviousItem)
+            .accessibilityLabel("Previous Item")
+            .accessibilityHint("Navigates to the previous item")
+
+            Spacer()
+
+            Button {
+                session.selectNextItem()
+            } label: {
+                Color.white.opacity(0.001)
+                    .frame(width: max(zoneWidth, 44))
+                    .overlay(alignment: .trailing) {
+                        if session.canSelectNextItem {
+                            Image(systemName: "chevron.right")
+                                .font(.title3.weight(.bold))
+                                .foregroundStyle(.white.opacity(0.85))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 10)
+                                .background(.black.opacity(0.4), in: Capsule())
+                                .shadow(color: .black.opacity(0.35), radius: 3, x: 0, y: 1)
+                                .padding(.trailing, 8)
+                                .accessibilityHidden(true)
+                        }
+                    }
+            }
+            .buttonStyle(.plain)
+            .disabled(!session.canSelectNextItem)
+            .accessibilityLabel("Next Item")
+            .accessibilityHint("Navigates to the next item")
+        }
+        .padding(.vertical, isCompactHeight ? 44 : 72)
     }
 
     // MARK: - Floating Curation Bar
@@ -148,105 +213,312 @@ struct FilmstripView: View {
     private func floatingCurationBar(for item: MediaItem) -> some View {
         let curation = session.curationMetadata(for: item)
 
-        return HStack(spacing: 12) {
-            // Star Ratings 0..5
-            HStack(spacing: 4) {
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+                starRatingCapsule(for: item, curation: curation)
+                pickFlagCapsule(for: item, curation: curation)
+                colorLabelCapsule(for: item, curation: curation)
+            }
+
+            VStack(spacing: 8) {
+                starRatingCapsule(for: item, curation: curation)
+                HStack(spacing: 10) {
+                    pickFlagCapsule(for: item, curation: curation)
+                    colorLabelCapsule(for: item, curation: curation)
+                }
+            }
+
+            VStack(spacing: 8) {
+                starRatingCapsule(for: item, curation: curation)
+                pickFlagCapsule(for: item, curation: curation)
+                colorLabelCapsule(for: item, curation: curation)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Curation Controls")
+    }
+
+    @ViewBuilder
+    private func compactCurationFooterBar(for item: MediaItem) -> some View {
+        let curation = session.curationMetadata(for: item)
+        let buttonWidth: CGFloat = isCompactHeight ? 34 : 36
+        let buttonHeight: CGFloat = isCompactHeight ? 38 : 44
+
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                starRatingCapsule(for: item, curation: curation, minButtonWidth: buttonWidth, minButtonHeight: buttonHeight)
+                pickFlagCapsule(for: item, curation: curation, minButtonWidth: buttonWidth, minButtonHeight: buttonHeight)
+                colorLabelCapsule(for: item, curation: curation, minButtonWidth: buttonWidth, minButtonHeight: buttonHeight)
+            }
+
+            VStack(spacing: 6) {
+                starRatingCapsule(for: item, curation: curation, minButtonWidth: buttonWidth, minButtonHeight: buttonHeight)
+                HStack(spacing: 8) {
+                    pickFlagCapsule(for: item, curation: curation, minButtonWidth: buttonWidth, minButtonHeight: buttonHeight)
+                    colorLabelCapsule(for: item, curation: curation, minButtonWidth: buttonWidth, minButtonHeight: buttonHeight)
+                }
+            }
+
+            VStack(spacing: 6) {
+                starRatingCapsule(for: item, curation: curation, minButtonWidth: buttonWidth, minButtonHeight: buttonHeight)
+                pickFlagCapsule(for: item, curation: curation, minButtonWidth: buttonWidth, minButtonHeight: buttonHeight)
+                colorLabelCapsule(for: item, curation: curation, minButtonWidth: buttonWidth, minButtonHeight: buttonHeight)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 8)
+        .padding(.vertical, isCompactHeight ? 4 : 6)
+        .background(Color.black.opacity(0.92))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Curation Controls")
+    }
+
+    private func starRatingCapsule(
+        for item: MediaItem,
+        curation: CurationMetadata,
+        minButtonWidth: CGFloat = 44,
+        minButtonHeight: CGFloat = 44
+    ) -> some View {
+        HStack(spacing: touchAdjustedSpacing(4)) {
+            Button {
+                session.setStarRating(0, for: item)
+                curationFeedbackCounter &+= 1
+            } label: {
+                Image(systemName: "star.slash")
+                    .font(.caption)
+                    .foregroundStyle(curation.starRating == 0 ? .white : .white.opacity(0.55))
+                    #if !os(macOS)
+                    .frame(minWidth: minButtonWidth, minHeight: minButtonHeight)
+                    .contentShape(Rectangle())
+                    #endif
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Clear Rating")
+            .accessibilityValue(curation.starRating == 0 ? "Selected" : "")
+            .accessibilityAddTraits(curation.starRating == 0 ? .isSelected : [])
+            .help("Clear Rating (0)")
+
+            ForEach(1...5, id: \.self) { star in
+                let isActiveStar = star <= curation.starRating.value
+                let isExactStar = curation.starRating.value == star
                 Button {
-                    session.setStarRating(0, for: item)
+                    session.setStarRating(StarRating(star), for: item)
+                    curationFeedbackCounter &+= 1
                 } label: {
-                    Image(systemName: "star.slash")
-                        .font(.caption)
-                        .foregroundStyle(curation.starRating == 0 ? .white : .white.opacity(0.5))
+                    Image(systemName: isActiveStar ? "star.fill" : "star")
+                        .font(.subheadline)
+                        .foregroundStyle(isActiveStar ? .yellow : .white.opacity(0.55))
+                        #if !os(macOS)
+                        .frame(minWidth: minButtonWidth, minHeight: minButtonHeight)
+                        .contentShape(Rectangle())
+                        #endif
                 }
                 .buttonStyle(.plain)
-                .help("Clear Rating (0)")
+                .accessibilityLabel("\(star) Star\(star == 1 ? "" : "s")")
+                .accessibilityValue(isExactStar ? "Selected" : "")
+                .accessibilityAddTraits(isExactStar ? .isSelected : [])
+                .help("Set Rating \(star) (\(star))")
+            }
+        }
+        .padding(.horizontal, minButtonWidth < 40 ? 6 : 8)
+        #if os(macOS)
+        .padding(.vertical, 6)
+        #endif
+        .background(.black.opacity(0.65), in: Capsule())
+    }
 
-                ForEach(1...5, id: \.self) { star in
-                    Button {
-                        session.setStarRating(StarRating(star), for: item)
-                    } label: {
-                        Image(systemName: star <= curation.starRating.value ? "star.fill" : "star")
-                            .font(.subheadline)
-                            .foregroundStyle(star <= curation.starRating.value ? .yellow : .white.opacity(0.5))
+    private func pickFlagCapsule(
+        for item: MediaItem,
+        curation: CurationMetadata,
+        minButtonWidth: CGFloat = 44,
+        minButtonHeight: CGFloat = 44
+    ) -> some View {
+        HStack(spacing: touchAdjustedSpacing(6)) {
+            Button {
+                session.setPickFlag(.picked, for: item)
+                curationFeedbackCounter &+= 1
+            } label: {
+                Image(systemName: "flag.fill")
+                    .foregroundStyle(curation.pickFlag == .picked ? .white : .white.opacity(0.55))
+                    .padding(6)
+                    .background(curation.pickFlag == .picked ? Color.green : Color.clear, in: Circle())
+                    #if !os(macOS)
+                    .frame(minWidth: minButtonWidth, minHeight: minButtonHeight)
+                    .contentShape(Rectangle())
+                    #endif
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Picked")
+            .accessibilityValue(curation.pickFlag == .picked ? "Selected" : "")
+            .accessibilityAddTraits(curation.pickFlag == .picked ? .isSelected : [])
+            .help("Pick (P or +)")
+
+            Button {
+                session.setPickFlag(.unflagged, for: item)
+                curationFeedbackCounter &+= 1
+            } label: {
+                Image(systemName: "flag.slash")
+                    .foregroundStyle(curation.pickFlag == .unflagged ? .white : .white.opacity(0.55))
+                    .padding(6)
+                    .background(curation.pickFlag == .unflagged ? Color.secondary : Color.clear, in: Circle())
+                    #if !os(macOS)
+                    .frame(minWidth: minButtonWidth, minHeight: minButtonHeight)
+                    .contentShape(Rectangle())
+                    #endif
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Unflagged")
+            .accessibilityValue(curation.pickFlag == .unflagged ? "Selected" : "")
+            .accessibilityAddTraits(curation.pickFlag == .unflagged ? .isSelected : [])
+            .help("Unflag (U)")
+
+            Button {
+                session.setPickFlag(.rejected, for: item)
+                curationFeedbackCounter &+= 1
+            } label: {
+                Image(systemName: "xmark")
+                    .foregroundStyle(curation.pickFlag == .rejected ? .white : .white.opacity(0.55))
+                    .padding(6)
+                    .background(curation.pickFlag == .rejected ? Color.red : Color.clear, in: Circle())
+                    #if !os(macOS)
+                    .frame(minWidth: minButtonWidth, minHeight: minButtonHeight)
+                    .contentShape(Rectangle())
+                    #endif
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Rejected")
+            .accessibilityValue(curation.pickFlag == .rejected ? "Selected" : "")
+            .accessibilityAddTraits(curation.pickFlag == .rejected ? .isSelected : [])
+            .help("Reject (X or -)")
+        }
+        .padding(.horizontal, minButtonWidth < 40 ? 6 : 8)
+        #if os(macOS)
+        .padding(.vertical, 4)
+        #endif
+        .background(.black.opacity(0.65), in: Capsule())
+    }
+
+    private func colorLabelCapsule(
+        for item: MediaItem,
+        curation: CurationMetadata,
+        minButtonWidth: CGFloat = 44,
+        minButtonHeight: CGFloat = 44
+    ) -> some View {
+        let primaryColors: [ColorLabel] = [.red, .yellow, .green, .blue]
+        let extraColors: [ColorLabel] = [.orange, .purple, .grey]
+        let isExtraSelected = extraColors.contains(curation.colorLabel)
+
+        return HStack(spacing: touchAdjustedSpacing(5)) {
+            Button {
+                session.setColorLabel(.none, for: item)
+                curationFeedbackCounter &+= 1
+            } label: {
+                Group {
+                    if differentiateWithoutColor {
+                        Image(systemName: "circle.slash")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(curation.colorLabel == .none ? .white : .white.opacity(0.6))
+                    } else {
+                        Circle()
+                            .strokeBorder(curation.colorLabel == .none ? Color.white : Color.white.opacity(0.5), lineWidth: curation.colorLabel == .none ? 2 : 1)
+                            .frame(width: 14, height: 14)
                     }
-                    .buttonStyle(.plain)
-                    .help("Set Rating \(star) (\(star))")
                 }
+                #if !os(macOS)
+                .frame(minWidth: minButtonWidth, minHeight: minButtonHeight)
+                .contentShape(Rectangle())
+                #endif
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .background(.black.opacity(0.65), in: Capsule())
+            .buttonStyle(.plain)
+            .accessibilityLabel("No Color Label")
+            .accessibilityValue(curation.colorLabel == .none ? "Selected" : "")
+            .accessibilityAddTraits(curation.colorLabel == .none ? .isSelected : [])
+            .help("No Color Label")
 
-            // Pick Flags: Pick (P), Unflag (U), Reject (X)
-            HStack(spacing: 6) {
+            ForEach(primaryColors, id: \.self) { color in
+                let isSelected = curation.colorLabel == color
                 Button {
-                    session.setPickFlag(.picked, for: item)
+                    session.setColorLabel(color, for: item)
+                    curationFeedbackCounter &+= 1
                 } label: {
-                    Image(systemName: "flag.fill")
-                        .foregroundStyle(curation.pickFlag == .picked ? .white : .white.opacity(0.5))
-                        .padding(5)
-                        .background(curation.pickFlag == .picked ? Color.green : Color.clear, in: Circle())
+                    colorLabelIndicatorView(color: color, isSelected: isSelected)
+                        #if !os(macOS)
+                        .frame(minWidth: minButtonWidth, minHeight: minButtonHeight)
+                        .contentShape(Rectangle())
+                        #endif
                 }
                 .buttonStyle(.plain)
-                .help("Pick (P or +)")
-
-                Button {
-                    session.setPickFlag(.unflagged, for: item)
-                } label: {
-                    Image(systemName: "flag.slash")
-                        .foregroundStyle(curation.pickFlag == .unflagged ? .white : .white.opacity(0.5))
-                        .padding(5)
-                        .background(curation.pickFlag == .unflagged ? Color.secondary : Color.clear, in: Circle())
-                }
-                .buttonStyle(.plain)
-                .help("Unflag (U)")
-
-                Button {
-                    session.setPickFlag(.rejected, for: item)
-                } label: {
-                    Image(systemName: "xmark")
-                        .foregroundStyle(curation.pickFlag == .rejected ? .white : .white.opacity(0.5))
-                        .padding(5)
-                        .background(curation.pickFlag == .rejected ? Color.red : Color.clear, in: Circle())
-                }
-                .buttonStyle(.plain)
-                .help("Reject (X or -)")
+                .accessibilityLabel("\(color.displayName) Label")
+                .accessibilityValue(isSelected ? "Selected" : "")
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+                .help("\(color.displayName) Label")
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(.black.opacity(0.65), in: Capsule())
 
-            // Color Labels
-            HStack(spacing: 5) {
-                Button {
-                    session.setColorLabel(.none, for: item)
-                } label: {
-                    Circle()
-                        .strokeBorder(Color.white.opacity(0.5), lineWidth: 1)
-                        .frame(width: 14, height: 14)
-                }
-                .buttonStyle(.plain)
-                .help("No Color Label")
-
-                ForEach([ColorLabel.red, .yellow, .green, .blue], id: \.self) { color in
+            Menu {
+                ForEach(extraColors, id: \.self) { color in
                     Button {
                         session.setColorLabel(color, for: item)
+                        curationFeedbackCounter &+= 1
                     } label: {
-                        Circle()
-                            .fill(color.displayColor)
-                            .frame(width: 14, height: 14)
-                            .overlay(
-                                Circle()
-                                    .strokeBorder(Color.white, lineWidth: curation.colorLabel == color ? 2 : 0)
-                            )
+                        HStack {
+                            Circle()
+                                .fill(color.displayColor)
+                                .frame(width: 8, height: 8)
+                            Text(color.displayName)
+                            if curation.colorLabel == color {
+                                Image(systemName: "checkmark")
+                            }
+                        }
                     }
-                    .buttonStyle(.plain)
                 }
+            } label: {
+                Group {
+                    if isExtraSelected {
+                        colorLabelIndicatorView(color: curation.colorLabel, isSelected: true)
+                    } else {
+                        Image(systemName: "ellipsis.circle")
+                            .font(.subheadline)
+                            .foregroundStyle(.white.opacity(0.75))
+                    }
+                }
+                #if !os(macOS)
+                .frame(minWidth: minButtonWidth, minHeight: minButtonHeight)
+                .contentShape(Rectangle())
+                #endif
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .background(.black.opacity(0.65), in: Capsule())
+            #if os(macOS)
+            .buttonStyle(.plain)
+            #endif
+            .accessibilityLabel("More Colors")
+            .accessibilityValue(isExtraSelected ? curation.colorLabel.displayName : "None")
+            .accessibilityAddTraits(isExtraSelected ? .isSelected : [])
+            .accessibilityHint("Choose Orange, Purple, or Grey label")
+            .help("More Colors (Orange, Purple, Grey)")
         }
+        .padding(.horizontal, minButtonWidth < 40 ? 6 : 8)
+        #if os(macOS)
+        .padding(.vertical, 6)
+        #endif
+        .background(.black.opacity(0.65), in: Capsule())
+    }
+
+    @ViewBuilder
+    private func colorLabelIndicatorView(color: ColorLabel, isSelected: Bool) -> some View {
+        ColorLabelIndicatorView(
+            label: color,
+            diameter: differentiateWithoutColor ? 20 : 14,
+            showEmptyAsTagIcon: false,
+            strokeColor: .white,
+            strokeLineWidth: isSelected ? 2 : 0.5
+        )
+    }
+
+    private func touchAdjustedSpacing(_ defaultSpacing: CGFloat) -> CGFloat {
+        #if os(macOS)
+        return defaultSpacing
+        #else
+        return 0
+        #endif
     }
 
     // MARK: - Unified Thumbnail Strip
@@ -256,7 +528,7 @@ struct FilmstripView: View {
         ScrollViewReader { proxy in
             let isHorizontal = position == .bottom
             let axis: Axis.Set = isHorizontal ? .horizontal : .vertical
-            ScrollView(axis, showsIndicators: true) {
+            ScrollView(axis) {
                 if isHorizontal {
                     LazyHStack(spacing: 8) {
                         ForEach(session.visibleItems) { item in
@@ -276,10 +548,15 @@ struct FilmstripView: View {
                     .padding(.horizontal, 8)
                 }
             }
+            .scrollIndicators(.visible, axes: axis)
             .onChange(of: session.selectedItemID) { _, newID in
                 if let newID {
-                    withAnimation(.easeInOut(duration: 0.2)) {
+                    if reduceMotion {
                         proxy.scrollTo(newID, anchor: .center)
+                    } else {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            proxy.scrollTo(newID, anchor: .center)
+                        }
                     }
                 }
             }
@@ -317,27 +594,44 @@ struct FilmstripView: View {
     // MARK: - Conflict Alert Banner
 
     private var conflictAlertBanner: some View {
-        HStack(spacing: 12) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.orange)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("\(session.conflictedItemsCount) Conflict\(session.conflictedItemsCount == 1 ? "" : "s") Detected")
-                    .font(.caption.weight(.semibold))
-                Text("External changes diverged from local edits.")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+        let shouldStack = horizontalSizeClass == .compact || dynamicTypeSize.isAccessibilitySize
+        let layout = shouldStack
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+            : AnyLayout(HStackLayout(alignment: .center, spacing: 12))
+
+        return layout {
+            HStack(spacing: 12) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(session.conflictedItemsCount) Conflict\(session.conflictedItemsCount == 1 ? "" : "s") Detected")
+                        .font(.caption.weight(.semibold))
+                    Text("External changes diverged from local edits.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
             }
-            Spacer()
+
+            if !shouldStack {
+                Spacer()
+            }
+
             Button("Resolve…") {
                 session.activeConflictItemID = session.selectedItemID
                 session.isConflictSheetPresented = true
             }
             .buttonStyle(.borderedProminent)
             .tint(.orange)
+            #if os(macOS)
             .controlSize(.mini)
+            #else
+            .controlSize(.small)
+            #endif
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.orange.opacity(0.15))
     }
 }
@@ -347,6 +641,8 @@ struct FilmstripView: View {
 struct FilmstripRepresentationControls: View {
     let item: MediaItem
     let session: CullingSession
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var state: PreviewRepresentation {
         session.previewRepresentation(for: item)
@@ -361,23 +657,26 @@ struct FilmstripRepresentationControls: View {
                     .id(item.id)
             }
         }
-        .animation(.snappy, value: state)
+        .animation(reduceMotion ? nil : .snappy, value: state)
     }
 
     @ViewBuilder
     private var representationPill: some View {
-        let labelContent = pillContent
-
         if item.isMediaPair {
             Button {
                 session.togglePreviewSource()
             } label: {
-                labelContent
+                pillContent
+                    #if !os(macOS)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                    #endif
             }
             .buttonStyle(.plain)
+            .accessibilityHint("Toggles between Raster and RAW preview")
             .help(state.helpText(isMediaPair: true))
         } else {
-            labelContent
+            pillContent
                 .help(state.helpText(isMediaPair: false))
         }
     }
@@ -403,8 +702,10 @@ struct FilmstripRepresentationControls: View {
 extension PreviewRepresentation {
     var iconName: String {
         switch self {
-        case .raster, .rawPreview:
+        case .raster:
             return "photo.stack"
+        case .rawPreview:
+            return "viewfinder"
         case .fullRAW:
             return "camera.aperture"
         }
@@ -413,7 +714,7 @@ extension PreviewRepresentation {
     var titleText: String {
         switch self {
         case .raster:
-            return "Raster (JPG)"
+            return "Raster"
         case .rawPreview:
             return "RAW Preview"
         case .fullRAW:
@@ -476,6 +777,7 @@ struct FullRAWActionButton: View {
                             .font(.caption.weight(.medium))
                     } else {
                         Image(systemName: "camera.aperture")
+                            .accessibilityHidden(true)
                         Text("Load Full RAW")
                             .font(.caption.weight(.medium))
                     }
@@ -484,10 +786,14 @@ struct FullRAWActionButton: View {
                 .padding(.vertical, 6)
                 .background(.ultraThinMaterial, in: Capsule())
                 .foregroundStyle(.white)
+                #if !os(macOS)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+                #endif
             }
             .buttonStyle(.plain)
             .disabled(isLoading)
-            .help(isLoading ? "Demosaicing RAW…" : "Demosaic full RAW for critical focus inspection (ADR-0005)")
+            .help(isLoading ? "Demosaicing RAW…" : "Load full-resolution RAW image for critical focus inspection")
             .onDisappear {
                 loadTask?.cancel()
                 loadTask = nil
@@ -559,11 +865,271 @@ struct SwipeActionBadgeView: View {
     }
 }
 
+// MARK: - Shared Swipe / Pinch / Navigation Gesture & Accessibility Helpers
+
+private struct FilmstripSwipePinchModifier: ViewModifier {
+    let item: MediaItem
+    let session: CullingSession
+    let containerSize: CGSize
+    let currentZoom: CGFloat
+    let effectiveScale: CGFloat
+    let allowBottomTransportClearance: Bool
+    @Binding var swipeTranslation: CGFloat
+    @Binding var pinchScale: CGFloat
+    var onZoomPanChanged: ((CGSize) -> Void)? = nil
+    var onZoomPanEnded: ((CGSize) -> Void)? = nil
+    var onPinchZoomEnded: ((CGFloat) -> Void)? = nil
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hasCrossedSwipeThreshold = false
+    @State private var hasCrossedPinchToGridThreshold = false
+    @State private var isExecutingSwipeTransition = false
+
+    private var threshold: CGFloat {
+        CullingLayoutCalculator.swipeNavigationThreshold(for: containerSize.width)
+    }
+
+    private var isSwipeCullingActive: Bool {
+        session.isSwipeModeEnabled && effectiveScale <= 1.0
+    }
+
+    private var isSwipeNavActive: Bool {
+        !session.isSwipeModeEnabled && effectiveScale <= 1.0
+    }
+
+    private var isAtLeading: Bool {
+        !session.canSelectPreviousItem
+    }
+
+    private var isAtTrailing: Bool {
+        !session.canSelectNextItem
+    }
+
+    func body(content: Content) -> some View {
+        ZStack {
+            content
+
+            if isSwipeCullingActive {
+                if swipeTranslation > 20 {
+                    let progress = min(1.0, (swipeTranslation - 20) / max(1.0, threshold - 20))
+                    SwipeActionBadgeView(action: session.swipeRightAction, direction: .right)
+                        .opacity(Double(progress))
+                        .scaleEffect(reduceMotion ? 1.0 : (0.85 + 0.15 * progress))
+                        .padding(.top, 40)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                        .accessibilityHidden(true)
+                } else if swipeTranslation < -20 {
+                    let progress = min(1.0, (-swipeTranslation - 20) / max(1.0, threshold - 20))
+                    SwipeActionBadgeView(action: session.swipeLeftAction, direction: .left)
+                        .opacity(Double(progress))
+                        .scaleEffect(reduceMotion ? 1.0 : (0.85 + 0.15 * progress))
+                        .padding(.top, 40)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                        .accessibilityHidden(true)
+                }
+            }
+        }
+        .contentShape(Rectangle())
+        .simultaneousGesture(
+            MagnifyGesture()
+                .onChanged { value in
+                    pinchScale = value.magnification
+                    if swipeTranslation != 0 {
+                        swipeTranslation = 0
+                    }
+                    hasCrossedPinchToGridThreshold = CullingLayoutCalculator.shouldCommitPinchToGrid(
+                        currentZoom: currentZoom,
+                        magnification: value.magnification
+                    )
+                }
+                .onEnded { value in
+                    hasCrossedPinchToGridThreshold = false
+                    if CullingLayoutCalculator.shouldCommitPinchToGrid(currentZoom: currentZoom, magnification: value.magnification) {
+                        if reduceMotion {
+                            session.setViewMode(.grid)
+                        } else {
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                session.setViewMode(.grid)
+                            }
+                        }
+                        pinchScale = 1.0
+                    } else if let onPinchZoomEnded {
+                        onPinchZoomEnded(value.magnification)
+                    } else if reduceMotion {
+                        pinchScale = 1.0
+                    } else {
+                        withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                            pinchScale = 1.0
+                        }
+                    }
+                }
+        )
+        .simultaneousGesture(
+            DragGesture()
+                .onChanged { value in
+                    guard !isExecutingSwipeTransition else { return }
+                    if allowBottomTransportClearance && value.startLocation.y > containerSize.height - 72 {
+                        return
+                    }
+                    if effectiveScale > 1.0 {
+                        onZoomPanChanged?(value.translation)
+                    } else if isSwipeCullingActive && pinchScale == 1.0 {
+                        swipeTranslation = value.translation.width
+                        hasCrossedSwipeThreshold = abs(value.translation.width) >= threshold
+                    } else if isSwipeNavActive && pinchScale == 1.0 {
+                        swipeTranslation = CullingLayoutCalculator.swipeNavigationTranslation(
+                            offset: value.translation.width,
+                            isAtLeadingBoundary: isAtLeading,
+                            isAtTrailingBoundary: isAtTrailing
+                        )
+                        let canCommit = (value.translation.width < 0 && session.canSelectNextItem)
+                            || (value.translation.width > 0 && session.canSelectPreviousItem)
+                        hasCrossedSwipeThreshold = canCommit && abs(value.translation.width) >= threshold
+                    }
+                }
+                .onEnded { value in
+                    hasCrossedSwipeThreshold = false
+                    guard !isExecutingSwipeTransition else { return }
+                    if allowBottomTransportClearance && value.startLocation.y > containerSize.height - 72 {
+                        return
+                    }
+                    if effectiveScale > 1.0 {
+                        onZoomPanEnded?(value.translation)
+                    } else if isSwipeCullingActive && pinchScale == 1.0 {
+                        if value.translation.width >= threshold {
+                            commitSwipe(.right)
+                        } else if value.translation.width <= -threshold {
+                            commitSwipe(.left)
+                        } else {
+                            resetSwipeTranslation()
+                        }
+                    } else if isSwipeNavActive && pinchScale == 1.0 {
+                        if value.translation.width <= -threshold && session.canSelectNextItem {
+                            commitNavigation(direction: .next)
+                        } else if value.translation.width >= threshold && session.canSelectPreviousItem {
+                            commitNavigation(direction: .previous)
+                        } else {
+                            resetSwipeTranslation()
+                        }
+                    }
+                }
+        )
+        .sensoryFeedback(.impact(flexibility: .rigid, intensity: 0.7), trigger: hasCrossedSwipeThreshold) { _, crossed in
+            crossed
+        }
+        .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.65), trigger: hasCrossedPinchToGridThreshold) { _, crossed in
+            crossed
+        }
+    }
+
+    private func commitSwipe(_ direction: SwipeDirection) {
+        if reduceMotion {
+            swipeTranslation = 0
+            session.executeSwipe(direction, for: item)
+            return
+        }
+        isExecutingSwipeTransition = true
+        let targetX = (direction == .right) ? (containerSize.width + 100) : (-containerSize.width - 100)
+        withAnimation(.easeOut(duration: 0.2)) {
+            swipeTranslation = targetX
+        } completion: {
+            swipeTranslation = 0
+            isExecutingSwipeTransition = false
+            session.executeSwipe(direction, for: item)
+        }
+    }
+
+    private func commitNavigation(direction: BorderTapDirection) {
+        let navigate: () -> Void = {
+            switch direction {
+            case .next:
+                session.selectNextItem()
+            case .previous:
+                session.selectPreviousItem()
+            }
+        }
+
+        if reduceMotion {
+            swipeTranslation = 0
+            navigate()
+            return
+        }
+
+        isExecutingSwipeTransition = true
+        let targetX = (direction == .next) ? -containerSize.width : containerSize.width
+        withAnimation(.easeOut(duration: 0.2)) {
+            swipeTranslation = targetX
+        } completion: {
+            swipeTranslation = 0
+            isExecutingSwipeTransition = false
+            navigate()
+        }
+    }
+
+    private func resetSwipeTranslation() {
+        if reduceMotion {
+            swipeTranslation = 0
+        } else {
+            withAnimation(.spring(response: 0.35, dampingFraction: 0.7)) {
+                swipeTranslation = 0
+            }
+        }
+    }
+}
+
+private struct FilmstripPreviewAccessibilityActionsModifier: ViewModifier {
+    let item: MediaItem
+    let session: CullingSession
+
+    func body(content: Content) -> some View {
+        content
+            .accessibilityAction(named: "Return to Grid") {
+                session.setViewMode(.grid)
+            }
+            .modifier(OptionalAccessibilityActionModifier(
+                isEnabled: session.canSelectNextItem,
+                name: "Next Item",
+                action: { session.selectNextItem() }
+            ))
+            .modifier(OptionalAccessibilityActionModifier(
+                isEnabled: session.canSelectPreviousItem,
+                name: "Previous Item",
+                action: { session.selectPreviousItem() }
+            ))
+            .modifier(OptionalAccessibilityActionModifier(
+                isEnabled: session.isSwipeModeEnabled,
+                name: "Swipe Right: \(session.swipeRightAction.displayName)",
+                action: { session.executeSwipe(.right, for: item) }
+            ))
+            .modifier(OptionalAccessibilityActionModifier(
+                isEnabled: session.isSwipeModeEnabled,
+                name: "Swipe Left: \(session.swipeLeftAction.displayName)",
+                action: { session.executeSwipe(.left, for: item) }
+            ))
+    }
+}
+
+private struct OptionalAccessibilityActionModifier: ViewModifier {
+    let isEnabled: Bool
+    let name: String
+    let action: () -> Void
+
+    func body(content: Content) -> some View {
+        if isEnabled {
+            content.accessibilityAction(named: name, action)
+        } else {
+            content
+        }
+    }
+}
+
 // MARK: - Filmstrip Image Canvas View
 
 struct FilmstripImageCanvasView: View {
     let item: MediaItem
     let session: CullingSession
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var previewImage: CGImage?
     @State private var zoomScale: CGFloat
@@ -630,10 +1196,17 @@ struct FilmstripImageCanvasView: View {
 
     private func handleDoubleTap(at location: CGPoint, in containerSize: CGSize) {
         if zoomScale > 1.0 {
-            withAnimation(.easeInOut(duration: 0.25)) {
+            let resetZoom = {
                 zoomScale = 1.0
                 panOffset = .zero
                 dragOffset = .zero
+            }
+            if reduceMotion {
+                resetZoom()
+            } else {
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    resetZoom()
+                }
             }
             session.clearZoomLock()
         } else {
@@ -650,10 +1223,17 @@ struct FilmstripImageCanvasView: View {
                 imageSize: imgSize,
                 scale: newScale
             )
-            withAnimation(.easeInOut(duration: 0.25)) {
+            let applyZoom = {
                 zoomScale = newScale
                 panOffset = newOffset
                 dragOffset = .zero
+            }
+            if reduceMotion {
+                applyZoom()
+            } else {
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    applyZoom()
+                }
             }
             session.setZoomLock(scale: newScale, normalizedAnchor: anchor)
         }
@@ -671,238 +1251,228 @@ struct FilmstripImageCanvasView: View {
         }
     }
 
+    private var accessibilityCurationSummary: String {
+        let curation = session.curationMetadata(for: item)
+        let syncState = session.syncState(for: item)
+        return item.accessibilitySummary(curation: curation, syncState: syncState)
+    }
+
     var body: some View {
         GeometryReader { geo in
-            let threshold = CullingLayoutCalculator.swipeNavigationThreshold(for: geo.size.width)
             let isSwipeCullingActive = session.isSwipeModeEnabled && effectiveScale <= 1.0
             let isSwipeNavActive = !session.isSwipeModeEnabled && effectiveScale <= 1.0
-            let isAtLeading = !session.canSelectPreviousItem
-            let isAtTrailing = !session.canSelectNextItem
             let currentPan = activePanOffset(in: geo.size)
+            let repState = session.previewRepresentation(for: item)
+            let tiltAngle: Angle = (isSwipeCullingActive && !reduceMotion)
+                ? Angle.degrees(Double(min(12.0, max(-12.0, swipeTranslation / 25.0))))
+                : .zero
 
-            ZStack {
-                Color.clear
-
-                if let cgImage = displayedImage {
-                    Image(decorative: cgImage, scale: 1.0, orientation: .up)
-                        .resizable()
-                        .scaledToFit()
-                        .scaleEffect(effectiveScale)
-                        .offset(
-                            x: currentPan.width + (isSwipeCullingActive || isSwipeNavActive ? swipeTranslation : 0),
-                            y: currentPan.height
-                        )
-                        .rotationEffect(
-                            Angle.degrees(
-                                isSwipeCullingActive
-                                    ? Double(min(12.0, max(-12.0, swipeTranslation / 25.0)))
-                                    : 0
-                            )
-                        )
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if isLoading {
-                    ProgressView()
-                        .tint(.white)
-                }
-
-                // Overlay action badge when swiping horizontally at 1.0x zoom in dedicated SwipeMode
-                if isSwipeCullingActive {
-                    if swipeTranslation > 20 {
-                        let progress = min(1.0, (swipeTranslation - 20) / max(1.0, threshold - 20))
-                        SwipeActionBadgeView(action: session.swipeRightAction, direction: .right)
-                            .opacity(Double(progress))
-                            .scaleEffect(0.85 + 0.15 * progress)
-                            .padding(.top, 40)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                    } else if swipeTranslation < -20 {
-                        let progress = min(1.0, (-swipeTranslation - 20) / max(1.0, threshold - 20))
-                        SwipeActionBadgeView(action: session.swipeLeftAction, direction: .left)
-                            .opacity(Double(progress))
-                            .scaleEffect(0.85 + 0.15 * progress)
-                            .padding(.top, 40)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                    }
-                }
-            }
-
-            .contentShape(Rectangle())
-            // Double-tap zoom gesture (centers on tapped point)
-            .gesture(
-                SpatialTapGesture(count: 2)
-                    .onEnded { event in
-                        handleDoubleTap(at: event.location, in: geo.size)
-                    }
-            )
-            // Pinch-to-zoom (1.0x - 4.0x) & PinchToGrid
-            .simultaneousGesture(
-                MagnifyGesture()
-                    .onChanged { value in
-                        pinchScale = value.magnification
-                        if swipeTranslation != 0 {
-                            swipeTranslation = 0
+            previewContent(containerSize: geo.size, currentPan: currentPan, tiltAngle: tiltAngle, isSwipeOffsetActive: isSwipeCullingActive || isSwipeNavActive)
+                .gesture(
+                    SpatialTapGesture(count: 2)
+                        .onEnded { event in
+                            handleDoubleTap(at: event.location, in: geo.size)
                         }
-                    }
-                    .onEnded { value in
-                        if CullingLayoutCalculator.shouldCommitPinchToGrid(currentZoom: zoomScale, magnification: value.magnification) {
-                            withAnimation(.easeOut(duration: 0.2)) {
-                                session.setViewMode(.grid)
-                            }
-                            pinchScale = 1.0
-                        } else {
-                            let targetScale = min(4.0, max(1.0, zoomScale * value.magnification))
-                            withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
-                                zoomScale = targetScale
-                                pinchScale = 1.0
-                            }
-                            if targetScale <= 1.0 {
-                                panOffset = .zero
-                                dragOffset = .zero
-                                session.clearZoomLock()
-                            } else {
-                                let imgSize = currentImageSize(in: geo.size)
-                                panOffset = CullingLayoutCalculator.clampPanOffset(
-                                    currentPan,
-                                    containerSize: geo.size,
-                                    imageSize: imgSize,
-                                    scale: targetScale
-                                )
-                                let anchor = CullingLayoutCalculator.calculateNormalizedAnchor(
-                                    forPanOffset: panOffset,
-                                    containerSize: geo.size,
-                                    imageSize: imgSize,
-                                    scale: targetScale
-                                )
-                                session.setZoomLock(scale: targetScale, normalizedAnchor: anchor)
-                            }
-                        }
-                    }
-            )
-            // Pan gesture when zoomed (> 1.0x) OR Swipe curation / navigation when at 1.0x
-            .simultaneousGesture(
-                DragGesture()
-                    .onChanged { value in
-                        if effectiveScale > 1.0 {
-                            // Zoomed: inspect focus sharpness by panning
-                            dragOffset = value.translation
-                        } else if session.isSwipeModeEnabled && pinchScale == 1.0 {
-                            // 1.0x zoom: swipe curation
-                            swipeTranslation = value.translation.width
-                        } else if !session.isSwipeModeEnabled && pinchScale == 1.0 {
-                            // 1.0x zoom: swipe navigation with boundary damping
-                            swipeTranslation = CullingLayoutCalculator.swipeNavigationTranslation(
-                                offset: value.translation.width,
-                                isAtLeadingBoundary: isAtLeading,
-                                isAtTrailingBoundary: isAtTrailing
-                            )
-                        }
-                    }
-                    .onEnded { value in
-                        if effectiveScale > 1.0 {
-                            let imgSize = currentImageSize(in: geo.size)
-                            let basePan: CGSize
-                            if panOffset != .zero {
-                                basePan = panOffset
-                            } else if let lock = session.zoomLockState, lock.scale > 1.0 {
-                                basePan = CullingLayoutCalculator.calculatePanOffset(
-                                    forNormalizedAnchor: lock.normalizedAnchor,
-                                    containerSize: geo.size,
-                                    imageSize: imgSize,
-                                    scale: lock.scale
-                                )
-                            } else {
-                                basePan = .zero
-                            }
-                            let newOffset = CGSize(
-                                width: basePan.width + value.translation.width,
-                                height: basePan.height + value.translation.height
-                            )
-                            panOffset = CullingLayoutCalculator.clampPanOffset(
-                                newOffset,
-                                containerSize: geo.size,
-                                imageSize: imgSize,
-                                scale: effectiveScale
-                            )
-                            dragOffset = .zero
-
-                            let anchor = CullingLayoutCalculator.calculateNormalizedAnchor(
-                                forPanOffset: panOffset,
-                                containerSize: geo.size,
-                                imageSize: imgSize,
-                                scale: effectiveScale
-                            )
-                            session.setZoomLock(scale: effectiveScale, normalizedAnchor: anchor)
-                        } else if session.isSwipeModeEnabled && pinchScale == 1.0 {
-                            if value.translation.width >= threshold {
-                                withAnimation(.easeOut(duration: 0.2)) {
-                                    swipeTranslation = geo.size.width + 100
-                                } completion: {
-                                    swipeTranslation = 0
-                                }
-                                session.executeSwipe(.right, for: item)
-                            } else if value.translation.width <= -threshold {
-                                withAnimation(.easeOut(duration: 0.2)) {
-                                    swipeTranslation = -geo.size.width - 100
-                                } completion: {
-                                    swipeTranslation = 0
-                                }
-                                session.executeSwipe(.left, for: item)
-                            } else {
-                                withAnimation(.spring(response: 0.35, dampingFraction: 0.7)) {
-                                    swipeTranslation = 0
-                                }
-                            }
-                        } else if !session.isSwipeModeEnabled && pinchScale == 1.0 {
-                            // SwipeNavigation: Dragging left (width <= -threshold) -> Next, Dragging right (width >= threshold) -> Previous
-                            if value.translation.width <= -threshold && session.canSelectNextItem {
-                                withAnimation(.easeOut(duration: 0.2)) {
-                                    swipeTranslation = -geo.size.width
-                                } completion: {
-                                    swipeTranslation = 0
-                                    session.selectNextItem()
-                                }
-                            } else if value.translation.width >= threshold && session.canSelectPreviousItem {
-                                withAnimation(.easeOut(duration: 0.2)) {
-                                    swipeTranslation = geo.size.width
-                                } completion: {
-                                    swipeTranslation = 0
-                                    session.selectPreviousItem()
-                                }
-                            } else {
-                                withAnimation(.spring(response: 0.35, dampingFraction: 0.7)) {
-                                    swipeTranslation = 0
-                                }
-                            }
-                        }
-                    }
-            )
-            .onAppear {
-                if let lock = session.zoomLockState, lock.scale > 1.0, panOffset == .zero {
-                    let computed = CullingLayoutCalculator.calculatePanOffset(
-                        forNormalizedAnchor: lock.normalizedAnchor,
+                )
+                .modifier(
+                    FilmstripSwipePinchModifier(
+                        item: item,
+                        session: session,
                         containerSize: geo.size,
-                        imageSize: currentImageSize(in: geo.size),
-                        scale: lock.scale
+                        currentZoom: zoomScale,
+                        effectiveScale: effectiveScale,
+                        allowBottomTransportClearance: false,
+                        swipeTranslation: $swipeTranslation,
+                        pinchScale: $pinchScale,
+                        onZoomPanChanged: { dragOffset = $0 },
+                        onZoomPanEnded: { handleZoomPanEnded($0, in: geo.size) },
+                        onPinchZoomEnded: { handlePinchZoomEnded($0, currentPan: currentPan, in: geo.size) }
                     )
-                    panOffset = computed
-                }
-            }
-            .task(id: "\(item.id)-\(session.previewSource.rawValue)-\(session.cacheGeneration)") {
-                if let inMemory = session.inMemoryPreviewImage(for: item, maxPixelSize: 2048) {
-                    previewImage = inMemory
-                    updatePanOffsetForDecodedImage(inMemory, in: geo.size)
-                    return
-                }
-                isLoading = true
-                defer { isLoading = false }
-                let decoded = await session.loadPreviewImage(for: item, maxPixelSize: 2048)
-                if !Task.isCancelled {
-                    previewImage = decoded
-                    if let decoded {
-                        updatePanOffsetForDecodedImage(decoded, in: geo.size)
+                )
+                .modifier(
+                    FilmstripImageAccessibilityModifier(
+                        item: item,
+                        session: session,
+                        repTitle: repState.titleText,
+                        effectiveScale: effectiveScale,
+                        curationSummary: accessibilityCurationSummary,
+                        onToggleZoom: {
+                            handleDoubleTap(at: CGPoint(x: geo.size.width / 2, y: geo.size.height / 2), in: geo.size)
+                        }
+                    )
+                )
+                .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.6), trigger: zoomScale > 1.0)
+                .onChange(of: session.zoomLockState) { _, newValue in
+                    if newValue == nil && (zoomScale > 1.0 || panOffset != .zero || dragOffset != .zero) {
+                        let resetZoom = {
+                            zoomScale = 1.0
+                            panOffset = .zero
+                            dragOffset = .zero
+                        }
+                        if reduceMotion {
+                            resetZoom()
+                        } else {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                resetZoom()
+                            }
+                        }
                     }
                 }
+                .onAppear {
+                    restoreInitialZoomLockPan(in: geo.size)
+                }
+                .task(id: "\(item.id)-\(session.previewSource.rawValue)-\(session.cacheGeneration)") {
+                    await loadPreviewTask(in: geo.size)
+                }
+        }
+    }
+
+    @ViewBuilder
+    private func previewContent(
+        containerSize: CGSize,
+        currentPan: CGSize,
+        tiltAngle: Angle,
+        isSwipeOffsetActive: Bool
+    ) -> some View {
+        ZStack {
+            Color.clear
+
+            if let cgImage = displayedImage {
+                Image(cgImage, scale: 1.0, orientation: .up, label: Text(item.displayFileName))
+                    .resizable()
+                    .scaledToFit()
+                    .scaleEffect(effectiveScale)
+                    .offset(
+                        x: currentPan.width + (isSwipeOffsetActive ? swipeTranslation : 0),
+                        y: currentPan.height
+                    )
+                    .rotationEffect(tiltAngle)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if isLoading {
+                ProgressView()
+                    .tint(.white)
             }
         }
+    }
+
+    private func handleZoomPanEnded(_ translation: CGSize, in containerSize: CGSize) {
+        let imgSize = currentImageSize(in: containerSize)
+        let basePan: CGSize
+        if panOffset != .zero {
+            basePan = panOffset
+        } else if let lock = session.zoomLockState, lock.scale > 1.0 {
+            basePan = CullingLayoutCalculator.calculatePanOffset(
+                forNormalizedAnchor: lock.normalizedAnchor,
+                containerSize: containerSize,
+                imageSize: imgSize,
+                scale: lock.scale
+            )
+        } else {
+            basePan = .zero
+        }
+        let newOffset = CGSize(
+            width: basePan.width + translation.width,
+            height: basePan.height + translation.height
+        )
+        panOffset = CullingLayoutCalculator.clampPanOffset(
+            newOffset,
+            containerSize: containerSize,
+            imageSize: imgSize,
+            scale: effectiveScale
+        )
+        dragOffset = .zero
+
+        let anchor = CullingLayoutCalculator.calculateNormalizedAnchor(
+            forPanOffset: panOffset,
+            containerSize: containerSize,
+            imageSize: imgSize,
+            scale: effectiveScale
+        )
+        session.setZoomLock(scale: effectiveScale, normalizedAnchor: anchor)
+    }
+
+    private func handlePinchZoomEnded(_ magnification: CGFloat, currentPan: CGSize, in containerSize: CGSize) {
+        let targetScale = min(4.0, max(1.0, zoomScale * magnification))
+        if reduceMotion {
+            zoomScale = targetScale
+            pinchScale = 1.0
+        } else {
+            withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                zoomScale = targetScale
+                pinchScale = 1.0
+            }
+        }
+        if targetScale <= 1.0 {
+            panOffset = .zero
+            dragOffset = .zero
+            session.clearZoomLock()
+        } else {
+            let imgSize = currentImageSize(in: containerSize)
+            panOffset = CullingLayoutCalculator.clampPanOffset(
+                currentPan,
+                containerSize: containerSize,
+                imageSize: imgSize,
+                scale: targetScale
+            )
+            let anchor = CullingLayoutCalculator.calculateNormalizedAnchor(
+                forPanOffset: panOffset,
+                containerSize: containerSize,
+                imageSize: imgSize,
+                scale: targetScale
+            )
+            session.setZoomLock(scale: targetScale, normalizedAnchor: anchor)
+        }
+    }
+
+    private func restoreInitialZoomLockPan(in containerSize: CGSize) {
+        if let lock = session.zoomLockState, lock.scale > 1.0, panOffset == .zero {
+            panOffset = CullingLayoutCalculator.calculatePanOffset(
+                forNormalizedAnchor: lock.normalizedAnchor,
+                containerSize: containerSize,
+                imageSize: currentImageSize(in: containerSize),
+                scale: lock.scale
+            )
+        }
+    }
+
+    private func loadPreviewTask(in containerSize: CGSize) async {
+        if let inMemory = session.inMemoryPreviewImage(for: item, maxPixelSize: 2048) {
+            previewImage = inMemory
+            updatePanOffsetForDecodedImage(inMemory, in: containerSize)
+            return
+        }
+        isLoading = true
+        defer { isLoading = false }
+        let decoded = await session.loadPreviewImage(for: item, maxPixelSize: 2048)
+        if !Task.isCancelled {
+            previewImage = decoded
+            if let decoded {
+                updatePanOffsetForDecodedImage(decoded, in: containerSize)
+            }
+        }
+    }
+}
+
+private struct FilmstripImageAccessibilityModifier: ViewModifier {
+    let item: MediaItem
+    let session: CullingSession
+    let repTitle: String
+    let effectiveScale: CGFloat
+    let curationSummary: String
+    let onToggleZoom: () -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(item.displayFileName), \(repTitle)")
+            .accessibilityValue("Zoom \(Int((effectiveScale * 100).rounded())) percent, \(curationSummary)")
+            .accessibilityHint(
+                session.isSwipeModeEnabled
+                    ? "Swipe left or right to curate, double-tap to zoom, or pinch to return to grid"
+                    : "Double-tap to zoom, or pinch to return to grid"
+            )
+            .accessibilityAction(named: effectiveScale > 1.0 ? "Reset Zoom" : "Zoom In", onToggleZoom)
+            .modifier(FilmstripPreviewAccessibilityActionsModifier(item: item, session: session))
     }
 }
 
@@ -913,137 +1483,61 @@ struct FilmstripVideoCanvasView: View {
     let item: MediaItem
     let session: CullingSession
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+
     @State private var player: AVPlayer?
     @State private var swipeTranslation: CGFloat = 0.0
     @State private var pinchScale: CGFloat = 1.0
 
+    private var accessibilityCurationSummary: String {
+        let curation = session.curationMetadata(for: item)
+        let syncState = session.syncState(for: item)
+        return item.accessibilitySummary(curation: curation, syncState: syncState)
+    }
+
     var body: some View {
         GeometryReader { geo in
-            let threshold = CullingLayoutCalculator.swipeNavigationThreshold(for: geo.size.width)
             let isSwipeCullingActive = session.isSwipeModeEnabled
             let isSwipeNavActive = !session.isSwipeModeEnabled
-            let isAtLeading = !session.canSelectPreviousItem
-            let isAtTrailing = !session.canSelectNextItem
+            let tiltAngle: Angle = (isSwipeCullingActive && !reduceMotion)
+                ? Angle.degrees(Double(min(12.0, max(-12.0, swipeTranslation / 25.0))))
+                : .zero
 
-            ZStack {
-                Group {
-                    if let player {
-                        VideoPlayer(player: player)
-                    } else {
-                        ProgressView()
-                            .tint(.white)
-                    }
-                }
-                .scaleEffect(min(1.0, max(0.75, pinchScale)))
-                .offset(x: (isSwipeCullingActive || isSwipeNavActive) ? swipeTranslation : 0)
-                .rotationEffect(
-                    Angle.degrees(
-                        isSwipeCullingActive
-                            ? Double(min(12.0, max(-12.0, swipeTranslation / 25.0)))
-                            : 0
-                    )
-                )
-
-                if isSwipeCullingActive {
-                    if swipeTranslation > 20 {
-                        let progress = min(1.0, (swipeTranslation - 20) / max(1.0, threshold - 20))
-                        SwipeActionBadgeView(action: session.swipeRightAction, direction: .right)
-                            .opacity(Double(progress))
-                            .scaleEffect(0.85 + 0.15 * progress)
-                            .padding(.top, 40)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                    } else if swipeTranslation < -20 {
-                        let progress = min(1.0, (-swipeTranslation - 20) / max(1.0, threshold - 20))
-                        SwipeActionBadgeView(action: session.swipeLeftAction, direction: .left)
-                            .opacity(Double(progress))
-                            .scaleEffect(0.85 + 0.15 * progress)
-                            .padding(.top, 40)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                    }
+            Group {
+                if let player {
+                    VideoPlayer(player: player)
+                } else {
+                    ProgressView()
+                        .tint(.white)
                 }
             }
-            .contentShape(Rectangle())
-            .gesture(
-                MagnifyGesture()
-                    .onChanged { value in
-                        pinchScale = value.magnification
-                        if swipeTranslation != 0 {
-                            swipeTranslation = 0
-                        }
-                    }
-                    .onEnded { value in
-                        if CullingLayoutCalculator.shouldCommitPinchToGrid(currentZoom: 1.0, magnification: value.magnification) {
-                            withAnimation(.easeOut(duration: 0.2)) {
-                                session.setViewMode(.grid)
-                            }
-                            pinchScale = 1.0
-                        } else {
-                            withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
-                                pinchScale = 1.0
-                            }
-                        }
-                    }
+            .scaleEffect(min(1.0, max(0.75, pinchScale)))
+            .offset(x: (isSwipeCullingActive || isSwipeNavActive) ? swipeTranslation : 0)
+            .rotationEffect(tiltAngle)
+            .modifier(
+                FilmstripSwipePinchModifier(
+                    item: item,
+                    session: session,
+                    containerSize: geo.size,
+                    currentZoom: 1.0,
+                    effectiveScale: 1.0,
+                    allowBottomTransportClearance: true,
+                    swipeTranslation: $swipeTranslation,
+                    pinchScale: $pinchScale
+                )
             )
-            .simultaneousGesture(
-                DragGesture()
-                    .onChanged { value in
-                        if isSwipeCullingActive {
-                            swipeTranslation = value.translation.width
-                        } else if isSwipeNavActive && pinchScale == 1.0 {
-                            swipeTranslation = CullingLayoutCalculator.swipeNavigationTranslation(
-                                offset: value.translation.width,
-                                isAtLeadingBoundary: isAtLeading,
-                                isAtTrailingBoundary: isAtTrailing
-                            )
-                        }
-                    }
-                    .onEnded { value in
-                        if isSwipeCullingActive {
-                            if value.translation.width >= threshold {
-                                withAnimation(.easeOut(duration: 0.2)) {
-                                    swipeTranslation = geo.size.width + 100
-                                } completion: {
-                                    swipeTranslation = 0
-                                }
-                                session.executeSwipe(.right, for: item)
-                            } else if value.translation.width <= -threshold {
-                                withAnimation(.easeOut(duration: 0.2)) {
-                                    swipeTranslation = -geo.size.width - 100
-                                } completion: {
-                                    swipeTranslation = 0
-                                }
-                                session.executeSwipe(.left, for: item)
-                            } else {
-                                withAnimation(.spring(response: 0.35, dampingFraction: 0.7)) {
-                                    swipeTranslation = 0
-                                }
-                            }
-                        } else if isSwipeNavActive && pinchScale == 1.0 {
-                            // SwipeNavigation: Dragging left -> Next, Dragging right -> Previous
-                            if value.translation.width <= -threshold && session.canSelectNextItem {
-                                withAnimation(.easeOut(duration: 0.2)) {
-                                    swipeTranslation = -geo.size.width
-                                } completion: {
-                                    swipeTranslation = 0
-                                    session.selectNextItem()
-                                }
-                            } else if value.translation.width >= threshold && session.canSelectPreviousItem {
-                                withAnimation(.easeOut(duration: 0.2)) {
-                                    swipeTranslation = geo.size.width
-                                } completion: {
-                                    swipeTranslation = 0
-                                    session.selectPreviousItem()
-                                }
-                            } else {
-                                withAnimation(.spring(response: 0.35, dampingFraction: 0.7)) {
-                                    swipeTranslation = 0
-                                }
-                            }
-                        }
-                    }
-            )
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("\(item.displayFileName), Video")
+            .accessibilityValue(accessibilityCurationSummary)
+            .modifier(FilmstripPreviewAccessibilityActionsModifier(item: item, session: session))
             .onAppear {
                 player = AVPlayer(url: url)
+            }
+            .onChange(of: scenePhase) { _, newPhase in
+                if newPhase == .background {
+                    player?.pause()
+                }
             }
             .onDisappear {
                 player?.pause()
@@ -1071,6 +1565,7 @@ struct FilmstripThumbnailCell: View, Equatable {
     var hydrateMetadata: (() async -> Void)? = nil
 
     @State private var thumbnail: CGImage?
+    @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
 
     var thumbnailTaskKey: String {
         "\(item.id)-\(previewSource.rawValue)-\(cacheGeneration)"
@@ -1124,14 +1619,28 @@ struct FilmstripThumbnailCell: View, Equatable {
                             .foregroundStyle(.secondary)
                     }
 
-                    // Color label indicator: A sleek vertical accent stripe on the left edge
+                    // Color label indicator: A sleek vertical accent stripe on the left edge (plus monogram when Differentiate Without Color is enabled)
                     if curation.colorLabel != .none {
-                        HStack {
+                        HStack(spacing: 3) {
                             RoundedRectangle(cornerRadius: 1.5)
                                 .fill(curation.colorLabel.displayColor)
                                 .frame(width: 4)
                                 .padding(.vertical, 6)
                                 .padding(.leading, 3.5)
+
+                            if differentiateWithoutColor {
+                                Text(curation.colorLabel.shortBadgeText)
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(curation.colorLabel == .yellow ? .black : .white)
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 1)
+                                    .background(curation.colorLabel.displayColor, in: Capsule())
+                                    .overlay(
+                                        Capsule()
+                                            .strokeBorder(.black.opacity(0.3), lineWidth: 0.5)
+                                    )
+                            }
+
                             Spacer()
                         }
                     }
@@ -1141,9 +1650,12 @@ struct FilmstripThumbnailCell: View, Equatable {
                         // Top row: format and sync badges with 3pt spacing and corner offsets
                         HStack(spacing: 3) {
                             if item.isMediaPair {
-                                Text("RAW+JPG")
+                                Text(item.badgeText)
                                     .font(.caption2.weight(.bold))
-                                    .padding(.horizontal, 4)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.55)
+                                    .allowsTightening(true)
+                                    .padding(.horizontal, isCompact ? 3 : 4)
                                     .padding(.vertical, 2)
                                     .background(.black.opacity(0.8), in: Capsule())
                                     .foregroundStyle(.yellow)
@@ -1157,28 +1669,11 @@ struct FilmstripThumbnailCell: View, Equatable {
 
                             Spacer()
 
-                            switch syncState {
-                            case .synced:
-                                EmptyView()
-                            case .pendingWrite:
-                                Image(systemName: "arrow.triangle.2.circlepath")
-                                    .font(.caption2)
-                                    .foregroundStyle(.orange)
-                            case .conflicted:
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .font(.caption2)
-                                    .foregroundStyle(.orange)
-                            case .loading:
-                                ProgressView()
-                                    .controlSize(.mini)
-                            case .syncError:
-                                Image(systemName: "exclamationmark.circle.fill")
-                                    .font(.caption2)
-                                    .foregroundStyle(.red)
-                            }
+                            thumbnailSyncBadge
                         }
                         .padding(.top, 3)
-                        .padding(.horizontal, (curation.colorLabel != .none) ? 8 : 3)
+                        .padding(.leading, (curation.colorLabel != .none) ? (isCompact ? 7 : 8) : 3)
+                        .padding(.trailing, 3)
 
                         Spacer()
 
@@ -1240,7 +1735,8 @@ struct FilmstripThumbnailCell: View, Equatable {
         }
         .buttonStyle(.plain)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(item.baseName), \(curation.starRating.value) stars, \(curation.pickFlag.rawValue), sync: \(syncState.rawValue)")
+        .accessibilityLabel(item.accessibilitySummary(curation: curation, syncState: syncState))
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
         .task(id: thumbnailTaskKey) {
             guard let loadThumbnail else { return }
             if let decoded = await loadThumbnail() {
@@ -1258,6 +1754,37 @@ struct FilmstripThumbnailCell: View, Equatable {
             if syncState == .loading {
                 await hydrateMetadata?()
             }
+        }
+    }
+
+    @ViewBuilder
+    private var thumbnailSyncBadge: some View {
+        switch syncState {
+        case .synced:
+            EmptyView()
+        case .pendingWrite:
+            Image(systemName: "arrow.triangle.2.circlepath")
+                .font(.caption2)
+                .foregroundStyle(.orange)
+                .padding(3)
+                .background(.black.opacity(0.8), in: Circle())
+        case .conflicted:
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.caption2)
+                .foregroundStyle(.orange)
+                .padding(3)
+                .background(.black.opacity(0.8), in: Circle())
+        case .loading:
+            ProgressView()
+                .controlSize(.mini)
+                .padding(3)
+                .background(.black.opacity(0.7), in: Circle())
+        case .syncError:
+            Image(systemName: "exclamationmark.circle.fill")
+                .font(.caption2)
+                .foregroundStyle(.red)
+                .padding(3)
+                .background(.black.opacity(0.8), in: Circle())
         }
     }
 }

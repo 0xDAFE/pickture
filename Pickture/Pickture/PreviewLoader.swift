@@ -27,19 +27,15 @@ actor HeavyDecodeLimiter {
 
     private(set) var maxConcurrent: Int
     private var activeCount: Int = 0
-    private var waiters: [(id: UUID, continuation: CheckedContinuation<Void, Never>)] = []
+    private var waiters: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
 
     init(maxConcurrent: Int = 2) {
-        self.maxConcurrent = maxConcurrent
+        self.maxConcurrent = max(1, maxConcurrent)
     }
 
     func setMaxConcurrent(_ newLimit: Int) {
         self.maxConcurrent = max(1, newLimit)
-        while activeCount < maxConcurrent && !waiters.isEmpty {
-            activeCount += 1
-            let next = waiters.removeFirst()
-            next.continuation.resume()
-        }
+        pumpWaiters()
     }
 
     var currentActiveCount: Int {
@@ -50,20 +46,29 @@ actor HeavyDecodeLimiter {
         maxConcurrent
     }
 
-    func withPermit<T: Sendable>(_ operation: @Sendable () async throws -> T) async rethrows -> T {
-        await acquire()
+    var pendingWaitersCount: Int {
+        waiters.count
+    }
+
+    func withPermit<T: Sendable>(_ operation: @Sendable () async throws -> T) async throws -> T {
+        try await acquire()
         defer { release() }
         return try await operation()
     }
 
-    func acquire() async {
+    func acquire() async throws {
+        try Task.checkCancellation()
         if activeCount < maxConcurrent {
             activeCount += 1
             return
         }
         let id = UUID()
-        await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
                 waiters.append((id: id, continuation: continuation))
             }
         } onCancel: {
@@ -76,16 +81,20 @@ actor HeavyDecodeLimiter {
     private func cancelWaiter(id: UUID) {
         if let idx = waiters.firstIndex(where: { $0.id == id }) {
             let waiter = waiters.remove(at: idx)
-            waiter.continuation.resume()
+            waiter.continuation.resume(throwing: CancellationError())
         }
     }
 
     func release() {
-        if !waiters.isEmpty {
+        activeCount = max(0, activeCount - 1)
+        pumpWaiters()
+    }
+
+    private func pumpWaiters() {
+        while activeCount < maxConcurrent && !waiters.isEmpty {
+            activeCount += 1
             let next = waiters.removeFirst()
             next.continuation.resume()
-        } else {
-            activeCount = max(0, activeCount - 1)
         }
     }
 }
@@ -195,10 +204,10 @@ nonisolated enum PreviewLoader {
 
         guard !Task.isCancelled else { return nil }
 
-        return await HeavyDecodeLimiter.shared.withPermit {
+        return (try? await HeavyDecodeLimiter.shared.withPermit {
             guard !Task.isCancelled else { return nil }
             return extractFullDecodeFallback(from: url, isRaw: isRaw, maxPixelSize: maxPixelSize)
-        }
+        }) ?? nil
     }
 
     private static func extractFullDecodeFallback(
@@ -434,7 +443,7 @@ nonisolated enum PreviewLoader {
 
     static func extractVideoThumbnail(from url: URL, maxPixelSize: Int = 360) async -> PreviewExtractionResult? {
         guard !Task.isCancelled else { return nil }
-        return await HeavyDecodeLimiter.shared.withPermit {
+        return (try? await HeavyDecodeLimiter.shared.withPermit {
             guard !Task.isCancelled else { return nil }
             let asset = AVURLAsset(url: url)
             let generator = AVAssetImageGenerator(asset: asset)
@@ -451,7 +460,7 @@ nonisolated enum PreviewLoader {
             } catch {
                 return nil
             }
-        }
+        }) ?? nil
     }
 
     static func decodeCGImage(from data: Data) -> CGImage? {

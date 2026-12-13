@@ -1,12 +1,12 @@
 import CoreGraphics
 import Foundation
 
-enum BorderTapDirection: Sendable, Equatable {
+nonisolated enum BorderTapDirection: Sendable, Equatable {
     case previous
     case next
 }
 
-enum CullingLayoutCalculator {
+nonisolated enum CullingLayoutCalculator {
     static let defaultGridMetadataDeckHeight: CGFloat = 48.0
 
     static func borderTapZoneWidth(for containerWidth: CGFloat) -> CGFloat {

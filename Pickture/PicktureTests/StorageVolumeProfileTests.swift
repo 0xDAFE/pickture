@@ -113,20 +113,6 @@ struct StorageVolumeProfileTests {
         )
         #expect(StorageVolumeDetector.profile(for: mountLoc) == .networkShare)
 
-        // Tier 2: Darwin statfs (f_flags & MNT_LOCAL) == 0
-        let statfsRemote = StorageVolumeDetector.VolumeAttributes(
-            path: "/some/path",
-            statfsIsLocal: false
-        )
-        #expect(StorageVolumeDetector.profile(for: statfsRemote) == .networkShare)
-
-        // Tier 2: Darwin statfs f_fstypename == "smbfs"
-        let statfsSmb = StorageVolumeDetector.VolumeAttributes(
-            path: "/some/path",
-            statfsFSTypeName: "smbfs"
-        )
-        #expect(StorageVolumeDetector.profile(for: statfsSmb) == .networkShare)
-
         // Path fallback: Standard network mount path (/net/)
         let netPath = StorageVolumeDetector.VolumeAttributes(
             path: "/net/smbhost/share",

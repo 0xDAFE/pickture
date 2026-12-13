@@ -442,6 +442,7 @@ struct MediaPipelineTests {
         let item = makeStandaloneMediaItem(fileURL: imageURL)
 
         let fullImage = try #require(await pipeline.loadFullRAW(for: item))
+        #expect(fullImage.width > 0)
         let fullRawKey = pipeline.fullRAWCacheKey(for: item)
         #expect(DecodedImageCache.shared.image(forKey: fullRawKey) != nil)
         #expect(await pipeline.cachedFullRAWImage(for: item) != nil)

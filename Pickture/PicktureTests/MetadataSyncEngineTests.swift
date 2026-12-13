@@ -470,8 +470,8 @@ struct MetadataSyncEngineTests {
         let xmpData = try SidecarCodec.update(xmlData: nil, with: expected)
         try xmpData.write(to: xmp)
 
-        // Verify SidecarCodec async read
-        let readData = await SidecarCodec.readData(from: xmp)
+        // Verify SidecarCodec synchronous read
+        let readData = SidecarCodec.readData(from: xmp)
         #expect(readData == xmpData)
 
         // Verify readSidecarData returns correct HydrationOutcome
@@ -494,7 +494,7 @@ struct MetadataSyncEngineTests {
         }
 
         let store = MetadataSyncStore(storeDirectoryURL: root)
-        let engine = await MetadataSyncEngine(syncStore: store)
+        let engine = MetadataSyncEngine(syncStore: store)
 
         var items: [MediaItem] = []
         var urls: [URL] = []
@@ -508,12 +508,12 @@ struct MetadataSyncEngineTests {
         DirectoryListingCache.shared.setContents(urls, for: root)
 
         // Initialize metadata
-        await engine.initializeMetadata(for: items, isLazy: false)
+        engine.initializeMetadata(for: items, isLazy: false)
 
         // All items must immediately be .synced with empty metadata, NOT .loading
         for item in items {
-            let state = await engine.syncState(for: item)
-            let curation = await engine.curationMetadata(for: item)
+            let state = engine.syncState(for: item)
+            let curation = engine.curationMetadata(for: item)
             #expect(state == .synced)
             #expect(curation == CurationMetadata())
         }
@@ -635,11 +635,9 @@ struct MetadataSyncEngineTests {
         }
 
         let store = MetadataSyncStore(storeDirectoryURL: root)
-        let engine = await MetadataSyncEngine(syncStore: store)
-        await MainActor.run {
-            // Configure 300ms debounce for test
-            engine.hydrationBatchDebounceNanoseconds = 300_000_000
-        }
+        let engine = MetadataSyncEngine(syncStore: store)
+        // Configure 300ms debounce for test
+        engine.hydrationBatchDebounceNanoseconds = 300_000_000
 
         var items: [MediaItem] = []
         for i in 1...6 {
@@ -651,29 +649,27 @@ struct MetadataSyncEngineTests {
             items.append(item)
         }
 
-        await engine.initializeMetadata(for: items, isLazy: true)
+        engine.initializeMetadata(for: items, isLazy: true)
 
         let stateChangeTracker = StateChangeCounter()
-        await MainActor.run {
-            engine.onStateChange = {
-                stateChangeTracker.increment()
-            }
+        engine.onStateChange = {
+            stateChangeTracker.increment()
         }
 
         // Start background sidecar hydration
-        await engine.startBackgroundSidecarHydration(for: items)
+        engine.startBackgroundSidecarHydration(for: items)
         await engine.waitForBackgroundHydration()
 
         // Verify all items are now synced with proper curation
         for (i, item) in items.enumerated() {
-            let state = await engine.syncState(for: item)
-            let curation = await engine.curationMetadata(for: item)
+            let state = engine.syncState(for: item)
+            let curation = engine.curationMetadata(for: item)
             #expect(state == .synced)
             #expect(curation.starRating == StarRating(i + 1))
         }
 
         // Verify onStateChange was batched (significantly fewer turns than 6 individual turns)
-        let notifications = await stateChangeTracker.count
+        let notifications = stateChangeTracker.count
         #expect(notifications <= 3)
     }
 
@@ -686,7 +682,7 @@ struct MetadataSyncEngineTests {
         }
 
         let store = MetadataSyncStore(storeDirectoryURL: root)
-        let engine = await MetadataSyncEngine(syncStore: store)
+        let engine = MetadataSyncEngine(syncStore: store)
 
         let item = try createTestItem(in: root, fileName: "CELL_FAST.JPG")
         let xmp = root.appendingPathComponent("CELL_FAST.xmp")
@@ -694,8 +690,8 @@ struct MetadataSyncEngineTests {
         let data = try SidecarCodec.update(xmlData: nil, with: expected)
         try data.write(to: xmp)
 
-        await engine.initializeMetadata(for: [item], isLazy: true)
-        #expect(await engine.syncState(for: item) == .loading)
+        engine.initializeMetadata(for: [item], isLazy: true)
+        #expect(engine.syncState(for: item) == .loading)
 
         // Seed pendingHydrationBatch with pre-processed result to simulate background worker finishing
         let pendingResult = MetadataSyncEngine.HydrationResult(
@@ -706,21 +702,19 @@ struct MetadataSyncEngineTests {
             conflict: nil,
             discoveredExif: nil
         )
-        await MainActor.run {
-            engine.recordBatchHydrationResult(pendingResult)
-            #expect(engine.pendingHydrationBatch.count == 1)
-        }
+        engine.recordBatchHydrationResult(pendingResult)
+        #expect(engine.pendingHydrationBatch.count == 1)
 
         // Cell becomes visible: calls hydrateMetadata on-demand
         await engine.hydrateMetadata(for: item)
 
         // Must extract from batch immediately and apply to MainActor
-        let state = await engine.syncState(for: item)
-        let curation = await engine.curationMetadata(for: item)
+        let state = engine.syncState(for: item)
+        let curation = engine.curationMetadata(for: item)
         #expect(state == .synced)
         #expect(curation == expected)
 
-        let remainingInBatch = await MainActor.run { engine.pendingHydrationBatch.count }
+        let remainingInBatch = engine.pendingHydrationBatch.count
         #expect(remainingInBatch == 0)
     }
 
@@ -733,7 +727,7 @@ struct MetadataSyncEngineTests {
         }
 
         let store = MetadataSyncStore(storeDirectoryURL: root)
-        let engine = await MetadataSyncEngine(syncStore: store)
+        let engine = MetadataSyncEngine(syncStore: store)
 
         var items: [MediaItem] = []
         var urls: [URL] = []
@@ -747,12 +741,12 @@ struct MetadataSyncEngineTests {
         DirectoryListingCache.shared.setContents(urls, for: root)
 
         // Initialize metadata with isLazy: false (simulating standard folder open)
-        await engine.initializeMetadata(for: items, isLazy: false)
+        engine.initializeMetadata(for: items, isLazy: false)
 
         // Verify every single item is immediately .synced with empty snapshot (no .loading)
         for item in items {
-            let state = await engine.syncState(for: item)
-            let base = await engine.baseSnapshot(for: item)
+            let state = engine.syncState(for: item)
+            let base = engine.baseSnapshot(for: item)
             #expect(state == .synced)
             #expect(base != nil)
             #expect(base?.fileDigest == "")
@@ -760,10 +754,57 @@ struct MetadataSyncEngineTests {
 
         // Verify zero background tasks were dispatched
         await engine.waitForBackgroundHydration()
-        let batchCount = await MainActor.run { engine.pendingHydrationBatch.count }
-        let inFlight = await MainActor.run { engine.inFlightHydrations.count }
+        let batchCount = engine.pendingHydrationBatch.count
+        let inFlight = engine.inFlightHydrations.count
         #expect(batchCount == 0)
         #expect(inFlight == 0)
+    }
+
+    @Test("HydrationQueueActor token-scoped cancel does not cancel a newer request for the same id")
+    func hydrationQueueActorTokenScopedCancellation() async {
+        let queue = HydrationQueueActor(maxConcurrentWorkers: 1)
+        let blockerStarted = AsyncSignal()
+        let blockerRelease = AsyncSignal()
+
+        let blockerTask = Task {
+            await queue.enqueue(id: "blocker") { () -> String? in
+                await blockerStarted.signal()
+                await blockerRelease.wait()
+                return "blocker"
+            }
+        }
+        await blockerStarted.wait()
+
+        // Enqueue first request, cancel it, and immediately enqueue a replacement with the same id
+        let staleTask = Task {
+            await queue.enqueue(id: "same-id") { () -> String? in
+                "stale"
+            }
+        }
+        while await queue.pendingCount < 1 {
+            await Task.yield()
+        }
+
+        staleTask.cancel()
+        let replacementTask = Task {
+            await queue.enqueue(id: "same-id") { () -> String? in
+                "fresh"
+            }
+        }
+        // Let stale onCancel task and replacement enqueue settle before releasing blocker
+        try? await Task.sleep(nanoseconds: 20_000_000)
+
+        // Also explicitly verify cancel(id:token:) with an unrelated token leaves replacement intact
+        await queue.cancel(id: "same-id", token: UUID())
+
+        await blockerRelease.signal()
+        _ = await blockerTask.value
+
+        let staleResult = await staleTask.value
+        let replacementResult = await replacementTask.value
+
+        #expect(staleResult == nil)
+        #expect(replacementResult == "fresh")
     }
 }
 
