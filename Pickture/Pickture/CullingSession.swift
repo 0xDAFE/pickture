@@ -3,10 +3,50 @@ import Foundation
 import Observation
 import OSLog
 
+private actor ExifProgressBatcher {
+    private var pending: [(itemID: String, exif: ExifMetadata)] = []
+    private var latestCount: Int = 0
+    private var lastFlushInstant: ContinuousClock.Instant = .now
+    private let batchThreshold: Int
+    private let flushInterval: Duration
+
+    init(batchThreshold: Int, flushIntervalNanoseconds: UInt64) {
+        self.batchThreshold = max(1, batchThreshold)
+        self.flushInterval = .nanoseconds(Int64(min(flushIntervalNanoseconds, UInt64(Int64.max))))
+    }
+
+    func append(
+        count: Int,
+        itemID: String,
+        exif: ExifMetadata
+    ) -> (batch: [(itemID: String, exif: ExifMetadata)], count: Int)? {
+        pending.append((itemID, exif))
+        latestCount = count
+        let now = ContinuousClock.now
+        if pending.count >= batchThreshold || (now - lastFlushInstant) >= flushInterval {
+            let drained = pending
+            pending.removeAll(keepingCapacity: true)
+            lastFlushInstant = now
+            return (drained, latestCount)
+        }
+        return nil
+    }
+
+    func drainRemaining() -> (batch: [(itemID: String, exif: ExifMetadata)], count: Int)? {
+        guard !pending.isEmpty else { return nil }
+        let drained = pending
+        pending.removeAll()
+        return (drained, latestCount)
+    }
+}
+
 @MainActor
 @Observable
 final class CullingSession: CullingInteractionTarget {
+    @ObservationIgnored
     private static let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "com.pickture", category: "sync")
+    @ObservationIgnored
+    private static let aspectRatioEpsilon: CGFloat = 0.001
     let storageRootURL: URL
     private let folderAccessService: FolderAccessService
     let mediaPipeline: MediaPipeline
@@ -97,9 +137,27 @@ final class CullingSession: CullingInteractionTarget {
         }
     }
     var isSearchFieldFocused: Bool = false
+    @ObservationIgnored
     private var exifByItemID: [String: ExifMetadata] = [:]
+    @ObservationIgnored
     private var headerSupplementedItemIDs: Set<String> = []
+    @ObservationIgnored
+    private var cameraModelSet: Set<String> = []
+    @ObservationIgnored
+    private var lensModelSet: Set<String> = []
+    private(set) var availableCameraModels: [String] = []
+    private(set) var availableLensModels: [String] = []
     private var thumbnailAspectRatios: [String: CGFloat] = [:]
+    @ObservationIgnored
+    private(set) var cullingSequenceRecomputeCount: Int = 0
+    @ObservationIgnored
+    private(set) var thumbnailAspectRatioMutationCount: Int = 0
+    @ObservationIgnored
+    private(set) var exifProgressFlushCount: Int = 0
+    @ObservationIgnored
+    var exifBatchFlushThreshold: Int = 50
+    @ObservationIgnored
+    var exifBatchFlushIntervalNanoseconds: UInt64 = 200_000_000
     var isFlushingPendingWrites: Bool {
         metadataSyncEngine.isFlushingPendingWrites
     }
@@ -110,6 +168,7 @@ final class CullingSession: CullingInteractionTarget {
     private(set) var indexedExifCount: Int = 0
     private(set) var totalExifTargetCount: Int = 0
     private(set) var isCullingNavigating: Bool = false
+    @ObservationIgnored
     private var navigationIdleTask: Task<Void, Never>? = nil
     private(set) var storageVolumeProfile: StorageVolumeProfile = .internalSSD
     var isHighSpeedLANOverrideEnabled: Bool = false {
@@ -117,7 +176,12 @@ final class CullingSession: CullingInteractionTarget {
             applyActiveVolumeProfile()
         }
     }
+    @ObservationIgnored
     private var backgroundExifTask: Task<Void, Never>? = nil
+    @ObservationIgnored
+    private var prefetchDispatchTask: Task<Void, Never>? = nil
+    @ObservationIgnored
+    private var folderOpenGeneration: UInt64 = 0
     var flushDebounceNanoseconds: UInt64 {
         get { metadataSyncEngine.flushDebounceNanoseconds }
         set { metadataSyncEngine.flushDebounceNanoseconds = newValue }
@@ -140,7 +204,17 @@ final class CullingSession: CullingInteractionTarget {
     var subfolderMode: SubfolderMode = .immediate
     var previewSource: PreviewSource = .preferRaster
     var isBorderTapNavigationEnabled: Bool = true
-    var viewMode: ViewMode = .grid
+    var viewMode: ViewMode = .grid {
+        didSet {
+            guard viewMode != oldValue else { return }
+            if viewMode == .grid {
+                clearZoomLock()
+                cancelPendingPrefetch()
+            } else {
+                triggerPrefetch()
+            }
+        }
+    }
     var filmstripDockPosition: FilmstripDockPosition = .bottom
     var isAutoAdvanceEnabled: Bool = false
     var isSwipeModeEnabled: Bool = false
@@ -200,11 +274,13 @@ final class CullingSession: CullingInteractionTarget {
     }
 
     var selectedItem: MediaItem? {
-        let currentVisible = visibleItems
-        if let id = selectedItemID, let found = currentVisible.first(where: { $0.id == id }) {
-            return found
+        let sequence = cullingSequence
+        if let id = selectedItemID,
+           let index = sequence.index(for: id),
+           index < sequence.items.count {
+            return sequence.items[index]
         }
-        return currentVisible.first
+        return sequence.items.first
     }
 
     func setViewMode(_ mode: ViewMode) {
@@ -313,6 +389,16 @@ final class CullingSession: CullingInteractionTarget {
         return fallbackAspectRatio(for: item)
     }
 
+    @discardableResult
+    private func storeAspectRatioIfChanged(_ ratio: CGFloat, forKey key: String) -> Bool {
+        if let existing = thumbnailAspectRatios[key], abs(existing - ratio) <= Self.aspectRatioEpsilon {
+            return false
+        }
+        thumbnailAspectRatios[key] = ratio
+        thumbnailAspectRatioMutationCount += 1
+        return true
+    }
+
     func recordThumbnailAspectRatio(
         _ ratio: CGFloat,
         for item: MediaItem,
@@ -323,9 +409,9 @@ final class CullingSession: CullingInteractionTarget {
         guard !ratio.isNaN && !ratio.isInfinite && ratio > 0 else { return }
         let source = previewSource ?? self.previewSource
         let key = aspectRatioKey(for: item, previewSource: source)
-        thumbnailAspectRatios[key] = ratio
+        storeAspectRatioIfChanged(ratio, forKey: key)
         if source == self.previewSource {
-            thumbnailAspectRatios[item.id] = ratio
+            storeAspectRatioIfChanged(ratio, forKey: item.id)
         }
 
         if let width = pixelWidth, let height = pixelHeight, width > 0, height > 0 {
@@ -338,15 +424,16 @@ final class CullingSession: CullingInteractionTarget {
 
     func recordThumbnailAspectRatio(_ ratio: CGFloat, for itemID: String) {
         guard !ratio.isNaN && !ratio.isInfinite && ratio > 0 else { return }
-        thumbnailAspectRatios[itemID] = ratio
+        storeAspectRatioIfChanged(ratio, forKey: itemID)
         let key = aspectRatioKey(for: itemID, previewSource: self.previewSource)
-        thumbnailAspectRatios[key] = ratio
+        storeAspectRatioIfChanged(ratio, forKey: key)
     }
 
     @discardableResult
     func warmThumbnailAspectRatios(for targetItems: [MediaItem]) -> Task<Void, Never>? {
         guard !targetItems.isEmpty else { return nil }
         let pipeline = self.mediaPipeline
+        let generation = self.folderOpenGeneration
         var keysToQuery: [String] = []
         var itemSourceToKey: [(itemID: String, source: PreviewSource, cacheKey: String)] = []
         for item in targetItems {
@@ -365,17 +452,17 @@ final class CullingSession: CullingInteractionTarget {
             }
         }
 
-        return Task.detached(priority: .userInitiated) { [weak self, pipeline, keysToQuery, itemSourceToKey] in
+        return Task.detached(priority: .userInitiated) { [weak self, pipeline, keysToQuery, itemSourceToKey, generation] in
             let cachedRatios = await pipeline.cache.batchAspectRatios(keys: keysToQuery)
             guard !cachedRatios.isEmpty, !Task.isCancelled else { return }
             await MainActor.run { [weak self] in
-                guard let self, !Task.isCancelled else { return }
+                guard let self, !Task.isCancelled, self.folderOpenGeneration == generation else { return }
                 for mapping in itemSourceToKey {
                     if let ratio = cachedRatios[mapping.cacheKey] {
                         let memoryKey = self.aspectRatioKey(for: mapping.itemID, previewSource: mapping.source)
-                        self.thumbnailAspectRatios[memoryKey] = ratio
+                        self.storeAspectRatioIfChanged(ratio, forKey: memoryKey)
                         if mapping.source == self.previewSource {
-                            self.thumbnailAspectRatios[mapping.itemID] = ratio
+                            self.storeAspectRatioIfChanged(ratio, forKey: mapping.itemID)
                         }
                     }
                 }
@@ -550,7 +637,13 @@ final class CullingSession: CullingInteractionTarget {
     }
 
     func restoreSwipeState(for itemID: String, metadata: CurationMetadata) -> Bool {
-        guard let item = items.first(where: { $0.id == itemID }) else { return false }
+        let item: MediaItem?
+        if let index = cullingSequence.index(for: itemID), index < cullingSequence.items.count {
+            item = cullingSequence.items[index]
+        } else {
+            item = items.first(where: { $0.id == itemID })
+        }
+        guard let item else { return false }
         updateCurationMetadata(metadata, for: item)
         selectedItemID = itemID
         return true
@@ -605,26 +698,55 @@ final class CullingSession: CullingInteractionTarget {
         self.interactionController.target = self
     }
 
-    private func triggerPrefetch() {
-        guard let id = selectedItemID else { return }
-        let currentVisible = visibleItems
-        let currentSource = previewSource
-        let coordinator = prefetchCoordinator
+    func notifyGridScrollingActivity() {
+        markNavigationActivity()
+    }
 
-        // Flag active culling navigation to pause background EXIF extraction
-        isCullingNavigating = true
+    private func markNavigationActivity() {
+        if !isCullingNavigating {
+            isCullingNavigating = true
+        }
         navigationIdleTask?.cancel()
         navigationIdleTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 1_500_000_000)
             guard !Task.isCancelled else { return }
             self?.isCullingNavigating = false
         }
+    }
 
+    private func cancelPendingPrefetch() {
+        prefetchDispatchTask?.cancel()
+        prefetchDispatchTask = nil
+        let coordinator = prefetchCoordinator
         Task {
+            await coordinator.cancelAll()
+        }
+    }
+
+    private func triggerPrefetch() {
+        guard viewMode == .filmstrip else {
+            if prefetchDispatchTask != nil {
+                cancelPendingPrefetch()
+            }
+            return
+        }
+        guard let id = selectedItemID else { return }
+        let currentVisible = visibleItems
+        let currentIndex = cullingSequence.index(for: id)
+        let currentSource = previewSource
+        let coordinator = prefetchCoordinator
+
+        // Flag active culling navigation to pause background EXIF extraction
+        markNavigationActivity()
+
+        prefetchDispatchTask?.cancel()
+        prefetchDispatchTask = Task {
+            guard !Task.isCancelled else { return }
             await coordinator.navigate(
                 selectedID: id,
                 visibleItems: currentVisible,
-                previewSource: currentSource
+                previewSource: currentSource,
+                selectedIndex: currentIndex
             )
         }
     }
@@ -667,10 +789,21 @@ final class CullingSession: CullingInteractionTarget {
             self?.exifByItemID[itemID]
         }
         metadataSyncEngine.onExifDiscovered = { [weak self] itemID, exif in
-            if let existing = self?.exifByItemID[itemID] {
-                self?.exifByItemID[itemID] = exif.supplementing(with: existing)
+            guard let self else { return }
+            let previous = self.exifByItemID[itemID]
+            let merged: ExifMetadata
+            if let previous {
+                merged = exif.supplementing(with: previous)
             } else {
-                self?.exifByItemID[itemID] = exif
+                merged = exif
+            }
+            self.exifByItemID[itemID] = merged
+            let replacedCamera = previous?.cameraModel != nil && previous?.cameraModel != merged.cameraModel
+            let replacedLens = previous?.lensModel != nil && previous?.lensModel != merged.lensModel
+            if replacedCamera || replacedLens {
+                self.rebuildExifFacets()
+            } else {
+                self.registerExifFacets(from: merged)
             }
         }
     }
@@ -720,6 +853,11 @@ final class CullingSession: CullingInteractionTarget {
         _ = await backgroundExifTask?.value
         backgroundExifTask = nil
         isExifPreloading = false
+        indexedExifCount = 0
+        totalExifTargetCount = 0
+        exifByItemID.removeAll()
+        headerSupplementedItemIDs.removeAll()
+        clearExifFacets()
         await metadataSyncEngine.resetMetadataSyncStore()
         refreshDerivedCounts()
         recomputeCullingSequence(force: true)
@@ -766,6 +904,10 @@ final class CullingSession: CullingInteractionTarget {
         metadataSyncEngine.syncState(for: item)
     }
 
+    func needsHydration(for item: MediaItem) -> Bool {
+        metadataSyncEngine.needsHydration(forItemID: item.id)
+    }
+
     func baseSnapshot(for item: MediaItem) -> BaseSnapshot? {
         metadataSyncEngine.baseSnapshot(for: item)
     }
@@ -790,8 +932,10 @@ final class CullingSession: CullingInteractionTarget {
     /// Preloads EXIF metadata in the background off the MainActor.
     /// Runs via Task.detached at .utility priority so network-bound header reads over NAS/SMB
     /// do not inherit @MainActor isolation or block UI event processing.
+    /// Updates are batched (~200ms / 50 items) per ADR-0011 to avoid MainActor hop storms.
     func startBackgroundExifPreloading(for targetItems: [MediaItem]) {
         backgroundExifTask?.cancel()
+        var alreadyPopulatedExifs: [ExifMetadata] = []
         let itemsToLoad = targetItems.filter { item in
             guard item.kind != .video else { return false }
             if headerSupplementedItemIDs.contains(item.id) { return false }
@@ -799,9 +943,13 @@ final class CullingSession: CullingInteractionTarget {
             if existing.cameraModel != nil && existing.lensModel != nil && existing.dateTimeOriginal != nil && !existing.isoSpeedRatings.isEmpty && existing.focalLength != nil {
                 headerSupplementedItemIDs.insert(item.id)
                 exifByItemID[item.id] = existing
+                alreadyPopulatedExifs.append(existing)
                 return false
             }
             return true
+        }
+        if !alreadyPopulatedExifs.isEmpty {
+            registerExifFacets(from: alreadyPopulatedExifs)
         }
         guard !itemsToLoad.isEmpty else {
             isExifPreloading = false
@@ -814,58 +962,88 @@ final class CullingSession: CullingInteractionTarget {
         totalExifTargetCount = itemsToLoad.count
         indexedExifCount = 0
 
-        var lastThrottledTime = Date.distantPast
         let volumeProfile = self.storageVolumeProfile
+        let isHighSpeedLAN = self.isHighSpeedLANOverrideEnabled
+        let generation = self.folderOpenGeneration
+        let batcher = ExifProgressBatcher(
+            batchThreshold: exifBatchFlushThreshold,
+            flushIntervalNanoseconds: exifBatchFlushIntervalNanoseconds
+        )
 
         backgroundExifTask = Task.detached(priority: .utility) { [weak self] in
-            let extracted = await ExifHeaderExtractor.extractBatch(
+            _ = await ExifHeaderExtractor.extractBatch(
                 for: itemsToLoad,
                 volumeProfile: volumeProfile,
+                isHighSpeedLAN: isHighSpeedLAN,
                 isPaused: { [weak self] in
                     await MainActor.run { [weak self] in
                         self?.isCullingNavigating ?? false
                     }
                 },
                 onProgress: { [weak self] count, itemID, exif in
-                    await MainActor.run { [weak self] in
-                        guard let self, !Task.isCancelled else { return }
-                        self.indexedExifCount = count
-                        let existing = self.exifMetadata(forItemID: itemID)
-                        let merged = existing.supplementing(with: exif)
-                        self.headerSupplementedItemIDs.insert(itemID)
-                        self.exifByItemID[itemID] = merged
-                        self.metadataSyncEngine.enqueueStoreOperation { [metadataSyncStore] in
-                            await metadataSyncStore.recordExif(merged, for: itemID)
-                        }
-
-                        let now = Date()
-                        if now.timeIntervalSince(lastThrottledTime) >= 0.25 {
-                            lastThrottledTime = now
-                            if self.sortOption.field == .captureDate || self.filterCriteria.isCameraModelActive || self.filterCriteria.isLensModelActive {
-                                self.recomputeCullingSequence(force: true)
-                                self.refreshDerivedCounts()
-                            }
+                    if let flushed = await batcher.append(count: count, itemID: itemID, exif: exif) {
+                        await MainActor.run { [weak self] in
+                            self?.applyExifPreloadBatch(
+                                flushed.batch,
+                                processedCount: flushed.count,
+                                generation: generation
+                            )
                         }
                     }
                 }
             )
             guard !Task.isCancelled else { return }
+            let remaining = await batcher.drainRemaining()
             await MainActor.run { [weak self] in
-                guard let self, !Task.isCancelled else { return }
+                guard let self, !Task.isCancelled, self.folderOpenGeneration == generation else { return }
+                if let remaining {
+                    self.applyExifPreloadBatch(
+                        remaining.batch,
+                        processedCount: remaining.count,
+                        generation: generation
+                    )
+                }
                 self.isExifPreloading = false
                 self.backgroundExifTask = nil
-                for (itemID, headerExif) in extracted {
-                    let existing = self.exifMetadata(forItemID: itemID)
-                    let merged = existing.supplementing(with: headerExif)
-                    self.headerSupplementedItemIDs.insert(itemID)
-                    self.exifByItemID[itemID] = merged
-                    self.metadataSyncEngine.enqueueStoreOperation { [metadataSyncStore] in
-                        await metadataSyncStore.recordExif(merged, for: itemID)
-                    }
-                }
-                self.recomputeCullingSequence(force: true)
-                self.refreshDerivedCounts()
             }
+        }
+    }
+
+    private func applyExifPreloadBatch(
+        _ batch: [(itemID: String, exif: ExifMetadata)],
+        processedCount: Int,
+        generation: UInt64
+    ) {
+        guard folderOpenGeneration == generation, !Task.isCancelled else { return }
+        exifProgressFlushCount += 1
+        indexedExifCount = processedCount
+
+        var mergedExifs: [ExifMetadata] = []
+        mergedExifs.reserveCapacity(batch.count)
+        var storeBatch: [(itemID: String, exif: ExifMetadata)] = []
+        storeBatch.reserveCapacity(batch.count)
+
+        for (itemID, headerExif) in batch {
+            let existing = exifMetadata(forItemID: itemID)
+            let merged = existing.supplementing(with: headerExif)
+            headerSupplementedItemIDs.insert(itemID)
+            exifByItemID[itemID] = merged
+            mergedExifs.append(merged)
+            storeBatch.append((itemID: itemID, exif: merged))
+        }
+
+        registerExifFacets(from: mergedExifs)
+
+        if !storeBatch.isEmpty {
+            let entries = storeBatch
+            metadataSyncEngine.enqueueStoreOperation { [metadataSyncStore] in
+                await metadataSyncStore.recordExifBatch(entries)
+            }
+        }
+
+        if sortOption.field == .captureDate || filterCriteria.isCameraModelActive || filterCriteria.isLensModelActive {
+            recomputeCullingSequence(force: true)
+            refreshDerivedCounts()
         }
     }
 
@@ -882,11 +1060,25 @@ final class CullingSession: CullingInteractionTarget {
             return
         }
 
-        let filtered = items.filter { item in
-            let curation = curationMetadata(for: item)
-            let exif = exifMetadata(for: item)
-            let sync = syncState(for: item)
-            return filterCriteria.matches(item: item, curation: curation, exif: exif, syncState: sync)
+        cullingSequenceRecomputeCount += 1
+
+        let preparedFilter = filterCriteria.prepared()
+        let filtered: [MediaItem]
+        if preparedFilter.isActive {
+            let needsCuration = preparedFilter.isStarRatingActive
+                || preparedFilter.isPickFlagActive
+                || preparedFilter.isColorLabelActive
+            let needsExif = preparedFilter.isCameraModelActive || preparedFilter.isLensModelActive
+            let needsSync = preparedFilter.isSyncStateActive
+
+            filtered = items.filter { item in
+                let curation = needsCuration ? curationMetadata(for: item) : CurationMetadata()
+                let exif: ExifMetadata? = needsExif ? exifMetadata(for: item) : nil
+                let sync = needsSync ? syncState(for: item) : .synced
+                return preparedFilter.matches(item: item, metadata: curation, exif: exif, syncState: sync)
+            }
+        } else {
+            filtered = items
         }
 
         let sorted = filtered.sorted { itemA, itemB in
@@ -933,30 +1125,74 @@ final class CullingSession: CullingInteractionTarget {
     }
 
     func refreshDerivedCounts() {
-        pendingWritesCount = metadataSyncEngine.pendingWritesCount
-        conflictedItemsCount = metadataSyncEngine.conflictedItemsCount
+        let pending = metadataSyncEngine.pendingWritesCount
+        if pendingWritesCount != pending {
+            pendingWritesCount = pending
+        }
+        let conflicts = metadataSyncEngine.conflictedItemsCount
+        if conflictedItemsCount != conflicts {
+            conflictedItemsCount = conflicts
+        }
     }
 
-    var availableCameraModels: [String] {
-        var set = Set<String>()
-        for item in items {
-            let exif = exifMetadata(for: item)
+    private func registerExifFacets(from exif: ExifMetadata) {
+        if let model = exif.cameraModel, !model.isEmpty, cameraModelSet.insert(model).inserted {
+            availableCameraModels = cameraModelSet.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        }
+        if let lens = exif.lensModel, !lens.isEmpty, lensModelSet.insert(lens).inserted {
+            availableLensModels = lensModelSet.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        }
+    }
+
+    private func registerExifFacets(from exifs: [ExifMetadata]) {
+        var camerasChanged = false
+        var lensesChanged = false
+        for exif in exifs {
+            if let model = exif.cameraModel, !model.isEmpty, cameraModelSet.insert(model).inserted {
+                camerasChanged = true
+            }
+            if let lens = exif.lensModel, !lens.isEmpty, lensModelSet.insert(lens).inserted {
+                lensesChanged = true
+            }
+        }
+        if camerasChanged {
+            availableCameraModels = cameraModelSet.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        }
+        if lensesChanged {
+            availableLensModels = lensModelSet.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        }
+    }
+
+    private func rebuildExifFacets() {
+        cameraModelSet.removeAll(keepingCapacity: true)
+        lensModelSet.removeAll(keepingCapacity: true)
+        for exif in exifByItemID.values {
             if let model = exif.cameraModel, !model.isEmpty {
-                set.insert(model)
+                cameraModelSet.insert(model)
+            }
+            if let lens = exif.lensModel, !lens.isEmpty {
+                lensModelSet.insert(lens)
             }
         }
-        return set.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        let sortedCameras = cameraModelSet.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        if availableCameraModels != sortedCameras {
+            availableCameraModels = sortedCameras
+        }
+        let sortedLenses = lensModelSet.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        if availableLensModels != sortedLenses {
+            availableLensModels = sortedLenses
+        }
     }
 
-    var availableLensModels: [String] {
-        var set = Set<String>()
-        for item in items {
-            let exif = exifMetadata(for: item)
-            if let lens = exif.lensModel, !lens.isEmpty {
-                set.insert(lens)
-            }
+    private func clearExifFacets() {
+        cameraModelSet.removeAll()
+        lensModelSet.removeAll()
+        if !availableCameraModels.isEmpty {
+            availableCameraModels = []
         }
-        return set.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        if !availableLensModels.isEmpty {
+            availableLensModels = []
+        }
     }
 
     func setFilterCriteria(_ criteria: FilterCriteria) {
@@ -1042,21 +1278,52 @@ final class CullingSession: CullingInteractionTarget {
         return result
     }
 
-    private func cleanCloseSession() {
-        let coordinator = prefetchCoordinator
-        Task {
-            await coordinator.cancelAll()
-        }
-        metadataSyncEngine.reset()
+    @discardableResult
+    private func resetStateForFolderTransition(
+        clearDirectoryCache: Bool = true,
+        clearSelection: Bool = true,
+        clearItems: Bool = false
+    ) -> UInt64 {
+        folderOpenGeneration &+= 1
+        let generation = folderOpenGeneration
+
+        cancelPendingPrefetch()
+        metadataSyncEngine.resetSessionState()
         interactionController.clearSwipeHistory()
         backgroundExifTask?.cancel()
+        backgroundExifTask = nil
         isExifPreloading = false
         indexedExifCount = 0
         totalExifTargetCount = 0
         isCullingNavigating = false
         navigationIdleTask?.cancel()
         navigationIdleTask = nil
-        DirectoryListingCache.shared.clear()
+        if clearDirectoryCache {
+            DirectoryListingCache.shared.clear()
+        }
+        if clearSelection {
+            selectedItemID = nil
+            clearZoomLock()
+        }
+        if !thumbnailAspectRatios.isEmpty {
+            thumbnailAspectRatios.removeAll()
+        }
+        activeConflictItemID = nil
+        isConflictSheetPresented = false
+        loadedFullRAWItemIDs.removeAll()
+        loadingFullRAWItemIDs.removeAll()
+        exifByItemID.removeAll()
+        headerSupplementedItemIDs.removeAll()
+        clearExifFacets()
+        if clearItems && !items.isEmpty {
+            items.removeAll()
+        }
+        refreshDerivedCounts()
+        return generation
+    }
+
+    private func cleanCloseSession() {
+        resetStateForFolderTransition(clearDirectoryCache: true, clearSelection: true, clearItems: false)
         Task { @concurrent [mediaPipeline] in
             await mediaPipeline.flushIndexImmediately()
         }
@@ -1064,17 +1331,10 @@ final class CullingSession: CullingInteractionTarget {
         openFolderProgress = nil
         folderAccessService.stopAccessingCurrentFolder()
         currentFolderURL = nil
-        items.removeAll()
-        selectedItemID = nil
-        clearZoomLock()
-        thumbnailAspectRatios.removeAll()
-        activeConflictItemID = nil
-        isConflictSheetPresented = false
+        if !items.isEmpty {
+            items.removeAll()
+        }
         lastErrorMessage = nil
-        loadedFullRAWItemIDs.removeAll()
-        loadingFullRAWItemIDs.removeAll()
-        exifByItemID.removeAll()
-        headerSupplementedItemIDs.removeAll()
         filterCriteria.reset()
         sortOption = SortOption(field: .fileName, order: .ascending)
         isSearchFieldFocused = false
@@ -1117,14 +1377,32 @@ final class CullingSession: CullingInteractionTarget {
         let rootURL = currentFolderURL.standardizedFileURL
         let mode = self.subfolderMode
         let storeURL = self.storageRootURL
+        let preservedSelectedID = self.selectedItemID
+
+        cancelPendingPrefetch()
+        backgroundExifTask?.cancel()
+        backgroundExifTask = nil
+        isExifPreloading = false
+        DirectoryListingCache.shared.clear()
+
         let discoveredItems = try await Task.detached(priority: .userInitiated) {
             try MediaDiscovery.discoverItems(in: rootURL, mode: mode, storageRootURL: storeURL)
         }.value
+        guard self.currentFolderURL == currentFolderURL, self.subfolderMode == mode else { return }
+
+        resetStateForFolderTransition(clearDirectoryCache: false, clearSelection: false, clearItems: false)
+        initializeMetadata(for: discoveredItems)
         self.items = discoveredItems
-        initializeMetadata(for: self.items)
+        if let preservedSelectedID, cullingSequence.index(for: preservedSelectedID) != nil {
+            self.selectedItemID = preservedSelectedID
+        } else {
+            self.selectedItemID = nil
+            clearZoomLock()
+        }
         if !isSyncSuspended {
             await flushPendingWrites()
         }
+        warmThumbnailAspectRatios(for: self.items)
         startBackgroundExifPreloading(for: self.items)
     }
 
@@ -1245,12 +1523,12 @@ final class CullingSession: CullingInteractionTarget {
     }
 
     func reopenRecentFolderAsync(_ recentFolder: RecentFolder, lazySidecars: Bool = true) async throws {
-        let (resolvedURL, updatedRecents) = try folderAccessService.resolveAndAccess(recentFolder: recentFolder)
+        let (resolvedURL, updatedRecents) = try await folderAccessService.resolveAndAccessAsync(recentFolder: recentFolder)
         try await openResolvedFolderAsync(resolvedURL: resolvedURL, updatedRecents: updatedRecents, lazySidecars: lazySidecars)
     }
 
     func openFolderAsync(at url: URL, lazySidecars: Bool = true) async throws {
-        let (resolvedURL, updatedRecents) = try folderAccessService.beginAccessingAndRecordFolder(at: url)
+        let (resolvedURL, updatedRecents) = try await folderAccessService.beginAccessingAndRecordFolderAsync(at: url)
         try await openResolvedFolderAsync(resolvedURL: resolvedURL, updatedRecents: updatedRecents, lazySidecars: lazySidecars)
     }
 
@@ -1287,21 +1565,26 @@ final class CullingSession: CullingInteractionTarget {
         if pendingWritesCount > 0 {
             await flushPendingWrites()
         }
-        clearZoomLock()
+        let generation = resetStateForFolderTransition(clearDirectoryCache: true, clearSelection: true, clearItems: true)
         self.isLazySidecarHydrationEnabled = lazySidecars
         self.isDiscovering = true
         self.openFolderProgress = 0.0
         defer {
-            self.isDiscovering = false
-            self.openFolderProgress = nil
+            if self.folderOpenGeneration == generation {
+                self.isDiscovering = false
+                self.openFolderProgress = nil
+            }
         }
 
         var accumulatedItems: [MediaItem] = []
         var pendingMetadataBatch: [MediaItem] = []
         var lastPublishedTime = Date.distantPast
         var hasSetCurrentFolder = false
+        var hasUnpublishedItems = false
 
-        self.storageVolumeProfile = StorageVolumeDetector.detectProfile(for: resolvedURL)
+        let detectedProfile = await StorageVolumeDetector.detectProfileAsync(for: resolvedURL)
+        guard self.folderOpenGeneration == generation, !Task.isCancelled else { return }
+        self.storageVolumeProfile = detectedProfile
         applyActiveVolumeProfile()
 
         let stream = MediaDiscovery.streamDiscoveredItems(
@@ -1312,46 +1595,54 @@ final class CullingSession: CullingInteractionTarget {
 
         do {
             for try await batch in stream {
+                guard self.folderOpenGeneration == generation, !Task.isCancelled else { break }
                 if !hasSetCurrentFolder {
                     self.recentFolders = updatedRecents
                     self.currentFolderURL = resolvedURL
                     hasSetCurrentFolder = true
                 }
-                if Task.isCancelled { break }
                 accumulatedItems = Self.mergeSortedMediaItems(accumulatedItems, batch.items)
                 pendingMetadataBatch.append(contentsOf: batch.items)
+                hasUnpublishedItems = true
 
                 let now = Date()
                 if now.timeIntervalSince(lastPublishedTime) >= 0.25 {
                     lastPublishedTime = now
+                    if !pendingMetadataBatch.isEmpty {
+                        self.initializeMetadata(for: pendingMetadataBatch)
+                        pendingMetadataBatch.removeAll()
+                    }
                     self.items = accumulatedItems
-                    self.initializeMetadata(for: pendingMetadataBatch)
-                    pendingMetadataBatch.removeAll()
+                    hasUnpublishedItems = false
                     self.openFolderProgress = batch.progress
-                    self.recomputeCullingSequence(force: true)
                     await Task.yield()
                 }
             }
         } catch {
-            if !hasSetCurrentFolder {
+            if !hasSetCurrentFolder && self.folderOpenGeneration == generation {
                 folderAccessService.stopAccessingCurrentFolder()
             }
-            self.lastErrorMessage = error.localizedDescription
+            if self.folderOpenGeneration == generation {
+                self.lastErrorMessage = error.localizedDescription
+            }
             throw error
         }
+
+        guard self.folderOpenGeneration == generation, !Task.isCancelled else { return }
 
         if !hasSetCurrentFolder {
             self.recentFolders = updatedRecents
             self.currentFolderURL = resolvedURL
         }
 
-        self.items = accumulatedItems
         if !pendingMetadataBatch.isEmpty {
             self.initializeMetadata(for: pendingMetadataBatch)
             pendingMetadataBatch.removeAll()
         }
+        if hasUnpublishedItems || accumulatedItems.count != self.items.count {
+            self.items = accumulatedItems
+        }
         self.openFolderProgress = 1.0
-        self.recomputeCullingSequence(force: true)
         self.refreshDerivedCounts()
 
         self.lastErrorMessage = nil
@@ -1378,17 +1669,18 @@ final class CullingSession: CullingInteractionTarget {
         do {
             self.storageVolumeProfile = StorageVolumeDetector.detectProfile(for: resolvedURL)
             applyActiveVolumeProfile()
+            DirectoryListingCache.shared.clear()
             let discoveredItems = try discoverItems(in: resolvedURL.standardizedFileURL, mode: subfolderMode)
+            resetStateForFolderTransition(clearDirectoryCache: false, clearSelection: true, clearItems: false)
             self.recentFolders = updatedRecents
             self.currentFolderURL = resolvedURL
+            initializeMetadata(for: discoveredItems)
             self.items = discoveredItems
-            initializeMetadata(for: self.items)
             warmThumbnailAspectRatios(for: self.items)
             self.lastErrorMessage = nil
             if !isSyncSuspended {
                 scheduleFlushPendingWrites()
             }
-            recomputeCullingSequence(force: true)
             startBackgroundExifPreloading(for: self.items)
         } catch {
             folderAccessService.stopAccessingCurrentFolder()
@@ -1409,17 +1701,33 @@ final class CullingSession: CullingInteractionTarget {
         let rootURL = currentFolderURL.standardizedFileURL
         let mode = self.subfolderMode
         let storeURL = self.storageRootURL
+        let preservedSelectedID = self.selectedItemID
+
+        cancelPendingPrefetch()
+        backgroundExifTask?.cancel()
+        backgroundExifTask = nil
+        isExifPreloading = false
+
         self.isDiscovering = true
         defer { self.isDiscovering = false }
         let discoveredItems = try await Task.detached(priority: .userInitiated) {
             try MediaDiscovery.discoverItems(in: rootURL, mode: mode, storageRootURL: storeURL)
         }.value
         guard self.subfolderMode == mode, self.currentFolderURL == currentFolderURL else { return }
+
+        resetStateForFolderTransition(clearDirectoryCache: false, clearSelection: false, clearItems: false)
+        initializeMetadata(for: discoveredItems)
         self.items = discoveredItems
-        initializeMetadata(for: self.items)
+        if let preservedSelectedID, cullingSequence.index(for: preservedSelectedID) != nil {
+            self.selectedItemID = preservedSelectedID
+        } else {
+            self.selectedItemID = nil
+            clearZoomLock()
+        }
         if !isSyncSuspended {
             scheduleFlushPendingWrites()
         }
+        warmThumbnailAspectRatios(for: self.items)
         startBackgroundExifPreloading(for: self.items)
     }
 

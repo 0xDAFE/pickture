@@ -12,6 +12,7 @@ struct MediaGridCellView: View, Equatable {
     var cachedThumbnail: CGImage? = nil
     var aspectRatio: CGFloat? = nil
     var metadataDeckHeight: CGFloat = CullingLayoutCalculator.defaultGridMetadataDeckHeight
+    var needsHydration: Bool? = nil
     var onSelect: (() -> Void)? = nil
     var onDoubleClick: (() -> Void)? = nil
     var onResolveConflict: (() -> Void)? = nil
@@ -31,6 +32,10 @@ struct MediaGridCellView: View, Equatable {
 
     private var displayedThumbnail: CGImage? {
         thumbnailImage ?? cachedThumbnail
+    }
+
+    private var shouldHydrate: Bool {
+        needsHydration ?? (syncState == .loading)
     }
 
     private var currentAspectRatio: CGFloat {
@@ -118,10 +123,13 @@ struct MediaGridCellView: View, Equatable {
                 }
             }
         }
-        .task(id: syncState == .loading) {
-            if syncState == .loading {
+        .task(id: shouldHydrate) {
+            if shouldHydrate {
                 await hydrateMetadata?()
             }
+        }
+        .onDisappear {
+            thumbnailImage = nil
         }
     }
 
@@ -428,6 +436,7 @@ extension MediaGridCellView {
         lhs.cacheGeneration == rhs.cacheGeneration &&
         lhs.aspectRatio == rhs.aspectRatio &&
         lhs.metadataDeckHeight == rhs.metadataDeckHeight &&
+        lhs.needsHydration == rhs.needsHydration &&
         lhs.cachedThumbnail === rhs.cachedThumbnail
     }
 }

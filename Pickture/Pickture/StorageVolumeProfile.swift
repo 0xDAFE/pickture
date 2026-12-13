@@ -149,6 +149,8 @@ public nonisolated struct StorageVolumeDetector {
         public var volumeMountFromLocation: String?
         public var statfsIsLocal: Bool?
         public var statfsFSTypeName: String?
+        public var isUbiquitousItem: Bool?
+        public var isFileProviderItem: Bool?
 
         public init(
             path: String,
@@ -160,7 +162,9 @@ public nonisolated struct StorageVolumeDetector {
             volumeURLForRemounting: URL? = nil,
             volumeMountFromLocation: String? = nil,
             statfsIsLocal: Bool? = nil,
-            statfsFSTypeName: String? = nil
+            statfsFSTypeName: String? = nil,
+            isUbiquitousItem: Bool? = nil,
+            isFileProviderItem: Bool? = nil
         ) {
             self.path = path
             self.volumeIsLocal = volumeIsLocal
@@ -172,16 +176,44 @@ public nonisolated struct StorageVolumeDetector {
             self.volumeMountFromLocation = volumeMountFromLocation
             self.statfsIsLocal = statfsIsLocal
             self.statfsFSTypeName = statfsFSTypeName
+            self.isUbiquitousItem = isUbiquitousItem
+            self.isFileProviderItem = isFileProviderItem
         }
     }
 
     private static func isNetworkFilesystemType(_ name: String) -> Bool {
         let lower = name.lowercased()
-        return lower == "smbfs" || lower == "nfs" || lower == "webdav" || lower == "afpfs" || lower.contains("smb")
+        return lower == "smbfs"
+            || lower == "nfs"
+            || lower == "webdav"
+            || lower == "webdavfs"
+            || lower == "afpfs"
+            || lower == "cifs"
+            || lower == "lifs"
+            || lower == "sshfs"
+            || lower == "macfuse"
+            || lower == "osxfuse"
+            || lower == "fuse-t"
+            || lower == "fusefs"
+            || lower.contains("smb")
+            || lower.contains("fuse")
+    }
+
+    private static func isFileProviderOrRemoteBackedPath(_ pathLower: String) -> Bool {
+        if pathLower.hasPrefix("/net/") {
+            return true
+        }
+        if pathLower.contains("/library/cloudstorage/")
+            || pathLower.contains("/file provider storage/")
+            || pathLower.contains("/library/livefiles/")
+            || pathLower.contains("/library/mobile documents/") {
+            return true
+        }
+        return false
     }
 
     public static func profile(for attributes: VolumeAttributes) -> StorageVolumeProfile {
-        // Tier 1: Foundation URLResourceKey checks
+        // Tier 1: Foundation URLResourceKey & FileProvider checks
         if let isLocal = attributes.volumeIsLocal, !isLocal {
             return .networkShare
         }
@@ -192,9 +224,12 @@ public nonisolated struct StorageVolumeDetector {
             return .networkShare
         }
         if let mountLocation = attributes.volumeMountFromLocation?.lowercased() {
-            if mountLocation.hasPrefix("//") || mountLocation.contains("smb:") || mountLocation.contains("nfs:") || mountLocation.contains("afp:") {
+            if mountLocation.hasPrefix("//") || mountLocation.contains("smb:") || mountLocation.contains("nfs:") || mountLocation.contains("afp:") || mountLocation.contains("cifs:") {
                 return .networkShare
             }
+        }
+        if attributes.isUbiquitousItem == true || attributes.isFileProviderItem == true {
+            return .networkShare
         }
 
         // Tier 2: Darwin POSIX statfs checks
@@ -205,9 +240,9 @@ public nonisolated struct StorageVolumeDetector {
             return .networkShare
         }
 
-        // Fallback: Standard network mount paths (/net/)
+        // Fallback: Standard network mount, FileProvider, CloudStorage, and iOS LiveFiles paths
         let pathLower = attributes.path.lowercased()
-        if pathLower.hasPrefix("/net/") {
+        if isFileProviderOrRemoteBackedPath(pathLower) {
             return .networkShare
         }
 
@@ -243,6 +278,15 @@ public nonisolated struct StorageVolumeDetector {
         return profile(for: attrs)
     }
 
+    /// Asynchronously detects the storage volume profile off `@MainActor` and off
+    /// Swift Concurrency's cooperative thread pool via `BlockingIOExecutor`.
+    @concurrent
+    public static func detectProfileAsync(for url: URL) async -> StorageVolumeProfile {
+        await BlockingIOExecutor.run(qos: .userInitiated) {
+            detectProfile(for: url)
+        }
+    }
+
     public static func queryAttributes(for url: URL) -> VolumeAttributes {
         let standardized = url.standardizedFileURL
         var attrs = VolumeAttributes(path: standardized.path)
@@ -255,7 +299,9 @@ public nonisolated struct StorageVolumeDetector {
             .volumeIsEjectableKey,
             .volumeTypeNameKey,
             .volumeURLForRemountingKey,
-            .volumeMountFromLocationKey
+            .volumeMountFromLocationKey,
+            .isUbiquitousItemKey,
+            .ubiquitousItemDownloadingStatusKey
         ]) {
             attrs.volumeIsLocal = values.volumeIsLocal
             attrs.volumeIsInternal = values.volumeIsInternal
@@ -264,6 +310,10 @@ public nonisolated struct StorageVolumeDetector {
             attrs.volumeTypeName = values.volumeTypeName
             attrs.volumeURLForRemounting = values.volumeURLForRemounting
             attrs.volumeMountFromLocation = values.volumeMountFromLocation
+            attrs.isUbiquitousItem = values.isUbiquitousItem
+            if values.ubiquitousItemDownloadingStatus != nil {
+                attrs.isFileProviderItem = true
+            }
         }
 
         // Query Darwin statfs
@@ -293,13 +343,28 @@ public nonisolated final class DirectoryListingCache: @unchecked Sendable {
 
     private let lock = NSLock()
     private var listings: [URL: [URL]] = [:]
+    private var lowercasedIndex: [URL: [String: URL]] = [:]
 
     public init() {}
 
     public func setContents(_ contents: [URL], for directoryURL: URL) {
+        let key = directoryURL.standardizedFileURL
+        var index: [String: URL] = [:]
+        index.reserveCapacity(contents.count)
+        for url in contents {
+            let lowerName = url.lastPathComponent.lowercased()
+            if index[lowerName] == nil {
+                index[lowerName] = url
+            }
+        }
         lock.lock()
         defer { lock.unlock() }
-        listings[directoryURL.standardizedFileURL] = contents
+        listings[key] = contents
+        lowercasedIndex[key] = index
+    }
+
+    public func record(directoryURL: URL, contents: [URL]) {
+        setContents(contents, for: directoryURL)
     }
 
     public func store(urls: [URL], for directoryURL: URL) {
@@ -312,16 +377,34 @@ public nonisolated final class DirectoryListingCache: @unchecked Sendable {
         return listings[directoryURL.standardizedFileURL]
     }
 
+    /// Returns a snapshot of the O(1) lowercased-filename index for `directoryURL`
+    /// so batch callers (e.g. `MetadataSyncEngine.initializeMetadata`) perform 1
+    /// `standardizedFileURL` + 1 lock per directory instead of per item.
+    public func lowercasedIndexSnapshot(for directoryURL: URL) -> [String: URL]? {
+        let key = directoryURL.standardizedFileURL
+        lock.lock()
+        defer { lock.unlock() }
+        return lowercasedIndex[key]
+    }
+
+    /// O(1) lookup by pre-lowercased filename within a cached directory listing.
+    public nonisolated func fileURL(namedLowercased lowercasedName: String, in directoryURL: URL) -> URL? {
+        let key = directoryURL.standardizedFileURL
+        lock.lock()
+        defer { lock.unlock() }
+        return lowercasedIndex[key]?[lowercasedName]
+    }
+
     public func findFile(named name: String, in directoryURL: URL) -> URL? {
-        guard let list = contents(for: directoryURL) else { return nil }
-        let target = name.lowercased()
-        return list.first { $0.lastPathComponent.lowercased() == target }
+        fileURL(namedLowercased: name.lowercased(), in: directoryURL)
     }
 
     public func removeContents(for directoryURL: URL) {
+        let key = directoryURL.standardizedFileURL
         lock.lock()
         defer { lock.unlock() }
-        listings.removeValue(forKey: directoryURL.standardizedFileURL)
+        listings.removeValue(forKey: key)
+        lowercasedIndex.removeValue(forKey: key)
     }
 
     public func clear(for directoryURL: URL) {
@@ -332,5 +415,6 @@ public nonisolated final class DirectoryListingCache: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         listings.removeAll()
+        lowercasedIndex.removeAll()
     }
 }

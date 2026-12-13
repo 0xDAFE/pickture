@@ -14,46 +14,52 @@ struct GridContentView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if session.conflictedItemsCount > 0 {
-                conflictBanner
-                Divider()
-            }
+            GridConflictBannerView(session: session)
+            GridStatusSummaryBarView(session: session)
+            Divider()
+            GridItemsScrollView(session: session, gridColumns: gridColumns)
+        }
+    }
+}
 
-            statusSummaryBar
+private struct GridConflictBannerView: View {
+    let session: CullingSession
+
+    var body: some View {
+        if session.conflictedItemsCount > 0 {
+            HStack(spacing: 12) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                    .font(.headline)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(session.conflictedItemsCount) Metadata Conflict\(session.conflictedItemsCount == 1 ? "" : "s") Detected")
+                        .font(.subheadline.weight(.semibold))
+                    Text("External edits on disk diverged from local changes. Review and resolve before syncing.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Resolve Conflicts…") {
+                    session.activeConflictItemID = nil
+                    session.isConflictSheetPresented = true
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.orange)
+                .controlSize(.small)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(.orange.opacity(0.15))
 
             Divider()
-
-            gridLayout
         }
     }
+}
 
-    private var conflictBanner: some View {
-        HStack(spacing: 12) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.orange)
-                .font(.headline)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("\(session.conflictedItemsCount) Metadata Conflict\(session.conflictedItemsCount == 1 ? "" : "s") Detected")
-                    .font(.subheadline.weight(.semibold))
-                Text("External edits on disk diverged from local changes. Review and resolve before syncing.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            Spacer()
-            Button("Resolve Conflicts…") {
-                session.activeConflictItemID = nil
-                session.isConflictSheetPresented = true
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(.orange)
-            .controlSize(.small)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(.orange.opacity(0.15))
-    }
+private struct GridStatusSummaryBarView: View {
+    let session: CullingSession
 
-    private var statusSummaryBar: some View {
+    var body: some View {
         HStack(spacing: 12) {
             if session.filterCriteria.isActive {
                 Label("\(session.visibleItems.count) of \(session.items.count) MediaItems", systemImage: "square.grid.3x3")
@@ -99,8 +105,13 @@ struct GridContentView: View {
         .padding(.vertical, 8)
         .background(.bar)
     }
+}
 
-    private var gridLayout: some View {
+private struct GridItemsScrollView: View {
+    let session: CullingSession
+    let gridColumns: [GridItem]
+
+    var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVGrid(columns: gridColumns, spacing: 12) {
@@ -116,6 +127,7 @@ struct GridContentView: View {
                             cachedThumbnail: session.inMemoryThumbnailImage(for: item, maxPixelSize: 360),
                             aspectRatio: session.thumbnailAspectRatio(for: item),
                             metadataDeckHeight: CullingLayoutCalculator.defaultGridMetadataDeckHeight,
+                            needsHydration: session.needsHydration(for: item),
                             onSelect: {
                                 session.selectedItemID = item.id
                             },
@@ -146,6 +158,9 @@ struct GridContentView: View {
                 }
                 .padding(16)
             }
+            .modifier(GridScrollActivityModifier(onScrollActivity: {
+                session.notifyGridScrollingActivity()
+            }))
             .onChange(of: session.selectedItemID) { _, newID in
                 if let newID, session.viewMode == .grid {
                     withAnimation(.easeInOut(duration: 0.15)) {
@@ -165,6 +180,22 @@ struct GridContentView: View {
                     proxy.scrollTo(currentID, anchor: .center)
                 }
             }
+        }
+    }
+}
+
+private struct GridScrollActivityModifier: ViewModifier {
+    let onScrollActivity: () -> Void
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, macOS 15.0, *) {
+            content.onScrollPhaseChange { _, newPhase in
+                if newPhase != .idle {
+                    onScrollActivity()
+                }
+            }
+        } else {
+            content
         }
     }
 }

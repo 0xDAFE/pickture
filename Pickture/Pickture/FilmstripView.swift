@@ -10,42 +10,73 @@ struct FilmstripView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if session.conflictedItemsCount > 0 {
-                conflictAlertBanner
-                Divider()
-            }
+            FilmstripConflictBannerView(session: session)
 
             switch session.filmstripDockPosition {
             case .bottom:
                 VStack(spacing: 0) {
-                    mainCanvasArea
+                    FilmstripMainCanvasSection(session: session)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                     Divider()
 
-                    thumbnailStrip(position: .bottom)
+                    FilmstripThumbnailStripSection(session: session, position: .bottom)
                         .frame(height: 138)
                         .background(.bar)
                 }
             case .right:
                 HStack(spacing: 0) {
-                    mainCanvasArea
+                    FilmstripMainCanvasSection(session: session)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                     Divider()
 
-                    thumbnailStrip(position: .right)
+                    FilmstripThumbnailStripSection(session: session, position: .right)
                         .frame(width: 144)
                         .background(.bar)
                 }
             }
         }
     }
+}
 
-    // MARK: - Main Canvas Area
+private struct FilmstripConflictBannerView: View {
+    let session: CullingSession
 
-    @ViewBuilder
-    private var mainCanvasArea: some View {
+    var body: some View {
+        if session.conflictedItemsCount > 0 {
+            HStack(spacing: 12) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(session.conflictedItemsCount) Conflict\(session.conflictedItemsCount == 1 ? "" : "s") Detected")
+                        .font(.caption.weight(.semibold))
+                    Text("External changes diverged from local edits.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Resolve…") {
+                    session.activeConflictItemID = session.selectedItemID
+                    session.isConflictSheetPresented = true
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.orange)
+                .controlSize(.mini)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(Color.orange.opacity(0.15))
+
+            Divider()
+        }
+    }
+}
+
+private struct FilmstripMainCanvasSection: View {
+    let session: CullingSession
+
+    var body: some View {
         if let currentItem = session.selectedItem {
             GeometryReader { geo in
                 let zoneWidth = CullingLayoutCalculator.borderTapZoneWidth(for: geo.size.width)
@@ -129,7 +160,7 @@ struct FilmstripView: View {
                         Spacer()
 
                         // Bottom floating curation controls
-                        floatingCurationBar(for: currentItem)
+                        FilmstripFloatingCurationBar(item: currentItem, session: session)
                             .padding(.bottom, 12)
                     }
                 }
@@ -142,13 +173,16 @@ struct FilmstripView: View {
             )
         }
     }
+}
 
-    // MARK: - Floating Curation Bar
+private struct FilmstripFloatingCurationBar: View {
+    let item: MediaItem
+    let session: CullingSession
 
-    private func floatingCurationBar(for item: MediaItem) -> some View {
+    var body: some View {
         let curation = session.curationMetadata(for: item)
 
-        return HStack(spacing: 12) {
+        HStack(spacing: 12) {
             // Star Ratings 0..5
             HStack(spacing: 4) {
                 Button {
@@ -248,11 +282,13 @@ struct FilmstripView: View {
             .background(.black.opacity(0.65), in: Capsule())
         }
     }
+}
 
-    // MARK: - Unified Thumbnail Strip
+private struct FilmstripThumbnailStripSection: View {
+    let session: CullingSession
+    let position: FilmstripDockPosition
 
-    @ViewBuilder
-    private func thumbnailStrip(position: FilmstripDockPosition) -> some View {
+    var body: some View {
         ScrollViewReader { proxy in
             let isHorizontal = position == .bottom
             let axis: Axis.Set = isHorizontal ? .horizontal : .vertical
@@ -297,6 +333,7 @@ struct FilmstripView: View {
             cacheGeneration: session.cacheGeneration,
             cachedThumbnail: session.inMemoryThumbnailImage(for: item, maxPixelSize: 360),
             aspectRatio: session.thumbnailAspectRatio(for: item),
+            needsHydration: session.needsHydration(for: item),
             onSelect: {
                 session.selectItemDirectly(id: item.id)
             },
@@ -312,33 +349,6 @@ struct FilmstripView: View {
         )
         .equatable()
         .id(item.id)
-    }
-
-    // MARK: - Conflict Alert Banner
-
-    private var conflictAlertBanner: some View {
-        HStack(spacing: 12) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.orange)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("\(session.conflictedItemsCount) Conflict\(session.conflictedItemsCount == 1 ? "" : "s") Detected")
-                    .font(.caption.weight(.semibold))
-                Text("External changes diverged from local edits.")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-            Spacer()
-            Button("Resolve…") {
-                session.activeConflictItemID = session.selectedItemID
-                session.isConflictSheetPresented = true
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(.orange)
-            .controlSize(.mini)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(Color.orange.opacity(0.15))
     }
 }
 
@@ -605,15 +615,15 @@ struct FilmstripImageCanvasView: View {
             ?? session.inMemoryThumbnailImage(for: item, maxPixelSize: 360)
     }
 
-    private func currentImageSize(in containerSize: CGSize) -> CGSize {
-        if let cgImage = displayedImage {
+    private func currentImageSize(in containerSize: CGSize, image: CGImage? = nil) -> CGSize {
+        if let cgImage = image ?? displayedImage {
             return CGSize(width: cgImage.width, height: cgImage.height)
         }
         let ratio = session.thumbnailAspectRatio(for: item)
         return CGSize(width: max(1.0, ratio * 1000), height: 1000)
     }
 
-    private func activePanOffset(in containerSize: CGSize) -> CGSize {
+    private func activePanOffset(in containerSize: CGSize, image: CGImage? = nil) -> CGSize {
         if panOffset != .zero || dragOffset != .zero {
             return CGSize(width: panOffset.width + dragOffset.width, height: panOffset.height + dragOffset.height)
         }
@@ -621,7 +631,7 @@ struct FilmstripImageCanvasView: View {
             return CullingLayoutCalculator.calculatePanOffset(
                 forNormalizedAnchor: lock.normalizedAnchor,
                 containerSize: containerSize,
-                imageSize: currentImageSize(in: containerSize),
+                imageSize: currentImageSize(in: containerSize, image: image),
                 scale: lock.scale
             )
         }
@@ -678,12 +688,13 @@ struct FilmstripImageCanvasView: View {
             let isSwipeNavActive = !session.isSwipeModeEnabled && effectiveScale <= 1.0
             let isAtLeading = !session.canSelectPreviousItem
             let isAtTrailing = !session.canSelectNextItem
-            let currentPan = activePanOffset(in: geo.size)
+            let resolvedImage = displayedImage
+            let currentPan = activePanOffset(in: geo.size, image: resolvedImage)
 
             ZStack {
                 Color.clear
 
-                if let cgImage = displayedImage {
+                if let cgImage = resolvedImage {
                     Image(decorative: cgImage, scale: 1.0, orientation: .up)
                         .resizable()
                         .scaledToFit()
@@ -1065,6 +1076,7 @@ struct FilmstripThumbnailCell: View, Equatable {
     var cacheGeneration: Int = 0
     var cachedThumbnail: CGImage? = nil
     var aspectRatio: CGFloat? = nil
+    var needsHydration: Bool? = nil
     var onSelect: (() -> Void)? = nil
     var loadThumbnail: (() async -> CGImage?)? = nil
     var onThumbnailLoaded: ((CGImage) -> Void)? = nil
@@ -1078,6 +1090,10 @@ struct FilmstripThumbnailCell: View, Equatable {
 
     private var displayedImage: CGImage? {
         thumbnail ?? cachedThumbnail
+    }
+
+    private var shouldHydrate: Bool {
+        needsHydration ?? (syncState == .loading)
     }
 
     private var thumbnailSize: CGSize {
@@ -1254,10 +1270,13 @@ struct FilmstripThumbnailCell: View, Equatable {
                 }
             }
         }
-        .task(id: syncState == .loading) {
-            if syncState == .loading {
+        .task(id: shouldHydrate) {
+            if shouldHydrate {
                 await hydrateMetadata?()
             }
+        }
+        .onDisappear {
+            thumbnail = nil
         }
     }
 }
@@ -1272,6 +1291,7 @@ extension FilmstripThumbnailCell {
         lhs.previewSource == rhs.previewSource &&
         lhs.cacheGeneration == rhs.cacheGeneration &&
         lhs.aspectRatio == rhs.aspectRatio &&
+        lhs.needsHydration == rhs.needsHydration &&
         lhs.cachedThumbnail === rhs.cachedThumbnail
     }
 }

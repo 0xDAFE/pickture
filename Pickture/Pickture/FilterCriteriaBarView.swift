@@ -2,25 +2,25 @@ import SwiftUI
 
 struct FilterCriteriaBarView: View {
     @Bindable var session: CullingSession
-    @FocusState private var isSearchFocused: Bool
 
     var body: some View {
+        let availableCameras = session.availableCameraModels
+        let availableLenses = session.availableLensModels
+
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 ViewThatFits(in: .horizontal) {
-                    fullBarContent
-                    mediumBarContent
-                    compactBarContent
+                    fullBarContent(availableCameras: availableCameras, availableLenses: availableLenses)
+                    mediumBarContent(availableCameras: availableCameras, availableLenses: availableLenses)
+                    compactBarContent(availableCameras: availableCameras, availableLenses: availableLenses)
                     ScrollView(.horizontal, showsIndicators: false) {
-                        compactBarContent
+                        compactBarContent(availableCameras: availableCameras, availableLenses: availableLenses)
                     }
                 }
 
                 Spacer(minLength: 4)
 
-                if session.isExifPreloading && session.totalExifTargetCount > 0 {
-                    metadataIndexingIndicator
-                }
+                MetadataIndexingIndicatorView(session: session)
 
                 sortMenu
             }
@@ -34,17 +34,17 @@ struct FilterCriteriaBarView: View {
 
     // MARK: - Layout Tiers
 
-    private var fullBarContent: some View {
+    private func fullBarContent(availableCameras: [String], availableLenses: [String]) -> some View {
         HStack(spacing: 8) {
-            searchField(idealWidth: 160)
+            FilterSearchFieldView(session: session, idealWidth: 160)
 
             Divider()
                 .frame(height: 18)
 
             ratingAndPickMenu
             colorLabelMenu
-            cameraModelMenu
-            lensModelMenu
+            cameraModelMenu(available: availableCameras)
+            lensModelMenu(available: availableLenses)
             mediaTypeMenu
             syncStateMenu
 
@@ -56,16 +56,16 @@ struct FilterCriteriaBarView: View {
         }
     }
 
-    private var mediumBarContent: some View {
+    private func mediumBarContent(availableCameras: [String], availableLenses: [String]) -> some View {
         HStack(spacing: 8) {
-            searchField(idealWidth: 130)
+            FilterSearchFieldView(session: session, idealWidth: 130)
 
             Divider()
                 .frame(height: 18)
 
             ratingAndPickMenu
             colorLabelMenu
-            overflowMetadataMenu
+            overflowMetadataMenu(availableCameras: availableCameras, availableLenses: availableLenses)
 
             if session.filterCriteria.isActive {
                 Divider()
@@ -75,14 +75,14 @@ struct FilterCriteriaBarView: View {
         }
     }
 
-    private var compactBarContent: some View {
+    private func compactBarContent(availableCameras: [String], availableLenses: [String]) -> some View {
         HStack(spacing: 8) {
-            searchField(idealWidth: 110)
+            FilterSearchFieldView(session: session, idealWidth: 110)
 
             Divider()
                 .frame(height: 18)
 
-            allFiltersMenu
+            allFiltersMenu(availableCameras: availableCameras, availableLenses: availableLenses)
 
             if session.filterCriteria.isActive {
                 Divider()
@@ -90,59 +90,6 @@ struct FilterCriteriaBarView: View {
                 activeBadgeAndResetButton
             }
         }
-    }
-
-    // MARK: - Search Field
-
-    private func searchField(idealWidth: CGFloat) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: "magnifyingglass")
-                .foregroundStyle(.secondary)
-                .font(.caption)
-
-            TextField("Filter filename…", text: $session.filterCriteria.searchQuery)
-                .textFieldStyle(.plain)
-                .font(.caption)
-                .focused($isSearchFocused)
-                .onChange(of: isSearchFocused) { _, newValue in
-                    session.isSearchFieldFocused = newValue
-                }
-                .onChange(of: session.isSearchFieldFocused) { _, newValue in
-                    if isSearchFocused != newValue {
-                        isSearchFocused = newValue
-                    }
-                }
-                .onKeyPress(.escape) {
-                    if !session.filterCriteria.searchQuery.isEmpty {
-                        session.filterCriteria.searchQuery = ""
-                    } else {
-                        isSearchFocused = false
-                    }
-                    return .handled
-                }
-                .onSubmit {
-                    isSearchFocused = false
-                }
-
-            if !session.filterCriteria.searchQuery.isEmpty {
-                Button {
-                    session.filterCriteria.searchQuery = ""
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.tertiary)
-                        .font(.caption2)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Clear filename filter")
-            }
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
-        .frame(minWidth: 80, idealWidth: idealWidth, maxWidth: idealWidth + 40)
-        .background(
-            RoundedRectangle(cornerRadius: 6)
-                .fill(Color.secondary.opacity(0.12))
-        )
     }
 
     // MARK: - Rating & Pick Menu
@@ -354,11 +301,11 @@ struct FilterCriteriaBarView: View {
 
     // MARK: - Camera Model Menu
 
-    private var cameraModelMenu: some View {
+    private func cameraModelMenu(available: [String]) -> some View {
         let isActive = session.filterCriteria.isCameraModelActive
 
         return Menu {
-            cameraModelMenuContent
+            cameraModelMenuContent(available: available)
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: "camera")
@@ -380,9 +327,8 @@ struct FilterCriteriaBarView: View {
     }
 
     @ViewBuilder
-    private var cameraModelMenuContent: some View {
+    private func cameraModelMenuContent(available: [String]) -> some View {
         let isActive = session.filterCriteria.isCameraModelActive
-        let available = session.availableCameraModels
 
         if available.isEmpty {
             Text("No Camera Models Detected")
@@ -420,11 +366,11 @@ struct FilterCriteriaBarView: View {
 
     // MARK: - Lens Model Menu
 
-    private var lensModelMenu: some View {
+    private func lensModelMenu(available: [String]) -> some View {
         let isActive = session.filterCriteria.isLensModelActive
 
         return Menu {
-            lensModelMenuContent
+            lensModelMenuContent(available: available)
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: "circle.circle")
@@ -446,9 +392,8 @@ struct FilterCriteriaBarView: View {
     }
 
     @ViewBuilder
-    private var lensModelMenuContent: some View {
+    private func lensModelMenuContent(available: [String]) -> some View {
         let isActive = session.filterCriteria.isLensModelActive
-        let available = session.availableLensModels
 
         if available.isEmpty {
             Text("No Lens Models Detected")
@@ -608,7 +553,7 @@ struct FilterCriteriaBarView: View {
 
     // MARK: - Overflow Metadata Menu (Tier 2)
 
-    private var overflowMetadataMenu: some View {
+    private func overflowMetadataMenu(availableCameras: [String], availableLenses: [String]) -> some View {
         let isCameraActive = session.filterCriteria.isCameraModelActive
         let isLensActive = session.filterCriteria.isLensModelActive
         let isTypeActive = session.filterCriteria.isMediaTypeActive
@@ -618,13 +563,13 @@ struct FilterCriteriaBarView: View {
 
         return Menu {
             Menu {
-                cameraModelMenuContent
+                cameraModelMenuContent(available: availableCameras)
             } label: {
                 Label(isCameraActive ? "Camera (\(session.filterCriteria.cameraModels.count))" : "Camera", systemImage: "camera")
             }
 
             Menu {
-                lensModelMenuContent
+                lensModelMenuContent(available: availableLenses)
             } label: {
                 Label(isLensActive ? "Lens (\(session.filterCriteria.lensModels.count))" : "Lens", systemImage: "circle.circle")
             }
@@ -674,7 +619,7 @@ struct FilterCriteriaBarView: View {
 
     // MARK: - All Filters Menu (Tier 3 Compact)
 
-    private var allFiltersMenu: some View {
+    private func allFiltersMenu(availableCameras: [String], availableLenses: [String]) -> some View {
         let isActive = session.filterCriteria.isActive
 
         return Menu {
@@ -691,13 +636,13 @@ struct FilterCriteriaBarView: View {
             }
 
             Menu {
-                cameraModelMenuContent
+                cameraModelMenuContent(available: availableCameras)
             } label: {
                 Label(session.filterCriteria.isCameraModelActive ? "Camera (\(session.filterCriteria.cameraModels.count))" : "Camera", systemImage: "camera")
             }
 
             Menu {
-                lensModelMenuContent
+                lensModelMenuContent(available: availableLenses)
             } label: {
                 Label(session.filterCriteria.isLensModelActive ? "Lens (\(session.filterCriteria.lensModels.count))" : "Lens", systemImage: "circle.circle")
             }
@@ -784,25 +729,6 @@ struct FilterCriteriaBarView: View {
         )
     }
 
-    // MARK: - Metadata Indexing Indicator
-
-    private var metadataIndexingIndicator: some View {
-        HStack(spacing: 4) {
-            ProgressView()
-                .controlSize(.mini)
-            Text("Indexing... \(session.indexedExifCount)/\(session.totalExifTargetCount)")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-        }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 3)
-        .background(
-            Capsule()
-                .fill(Color.secondary.opacity(0.08))
-        )
-        .help("Extracting EXIF metadata in background")
-    }
-
     // MARK: - Sort Menu
 
     private var sortMenu: some View {
@@ -843,5 +769,128 @@ struct FilterCriteriaBarView: View {
         }
         .buttonStyle(.plain)
         .help("Sort visible MediaItems by Filename, Capture Date, or Star Rating")
+    }
+}
+
+private struct FilterSearchFieldView: View {
+    @Bindable var session: CullingSession
+    let idealWidth: CGFloat
+
+    @FocusState private var isSearchFocused: Bool
+    @State private var draftQuery: String = ""
+    @State private var debounceTask: Task<Void, Never>?
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(.secondary)
+                .font(.caption)
+
+            TextField("Filter filename…", text: $draftQuery)
+                .textFieldStyle(.plain)
+                .font(.caption)
+                .focused($isSearchFocused)
+                .onAppear {
+                    draftQuery = session.filterCriteria.searchQuery
+                }
+                .onDisappear {
+                    debounceTask?.cancel()
+                    debounceTask = nil
+                }
+                .onChange(of: draftQuery) { _, newValue in
+                    guard newValue != session.filterCriteria.searchQuery else { return }
+                    debounceTask?.cancel()
+                    if newValue.isEmpty {
+                        session.filterCriteria.searchQuery = ""
+                    } else {
+                        debounceTask = Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 150_000_000)
+                            guard !Task.isCancelled else { return }
+                            if session.filterCriteria.searchQuery != newValue {
+                                session.filterCriteria.searchQuery = newValue
+                            }
+                        }
+                    }
+                }
+                .onChange(of: session.filterCriteria.searchQuery) { _, newValue in
+                    if draftQuery != newValue {
+                        debounceTask?.cancel()
+                        debounceTask = nil
+                        draftQuery = newValue
+                    }
+                }
+                .onChange(of: isSearchFocused) { _, newValue in
+                    session.isSearchFieldFocused = newValue
+                }
+                .onChange(of: session.isSearchFieldFocused) { _, newValue in
+                    if isSearchFocused != newValue {
+                        isSearchFocused = newValue
+                    }
+                }
+                .onKeyPress(.escape) {
+                    debounceTask?.cancel()
+                    debounceTask = nil
+                    if !draftQuery.isEmpty || !session.filterCriteria.searchQuery.isEmpty {
+                        draftQuery = ""
+                        session.filterCriteria.searchQuery = ""
+                    } else {
+                        isSearchFocused = false
+                    }
+                    return .handled
+                }
+                .onSubmit {
+                    debounceTask?.cancel()
+                    debounceTask = nil
+                    if session.filterCriteria.searchQuery != draftQuery {
+                        session.filterCriteria.searchQuery = draftQuery
+                    }
+                    isSearchFocused = false
+                }
+
+            if !draftQuery.isEmpty {
+                Button {
+                    debounceTask?.cancel()
+                    debounceTask = nil
+                    draftQuery = ""
+                    session.filterCriteria.searchQuery = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.tertiary)
+                        .font(.caption2)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear filename filter")
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .frame(minWidth: 80, idealWidth: idealWidth, maxWidth: idealWidth + 40)
+        .background(
+            RoundedRectangle(cornerRadius: 6)
+                .fill(Color.secondary.opacity(0.12))
+        )
+    }
+}
+
+private struct MetadataIndexingIndicatorView: View {
+    let session: CullingSession
+
+    var body: some View {
+        if session.isExifPreloading && session.totalExifTargetCount > 0 {
+            HStack(spacing: 4) {
+                ProgressView()
+                    .controlSize(.mini)
+                Text("Indexing... \(session.indexedExifCount)/\(session.totalExifTargetCount)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .background(
+                Capsule()
+                    .fill(Color.secondary.opacity(0.08))
+            )
+            .help("Extracting EXIF metadata in background")
+        }
     }
 }

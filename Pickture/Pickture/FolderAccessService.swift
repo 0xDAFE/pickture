@@ -14,11 +14,7 @@ final class FolderAccessService {
     }
 
     func loadRecentFolders() -> [RecentFolder] {
-        guard let data = try? Data(contentsOf: recentFoldersFileURL),
-              let decoded = try? JSONDecoder().decode([RecentFolder].self, from: data) else {
-            return []
-        }
-        return decoded.sorted { $0.lastOpenedAt > $1.lastOpenedAt }
+        Self.loadRecentFolders(from: recentFoldersFileURL)
     }
 
     @discardableResult
@@ -32,28 +28,55 @@ final class FolderAccessService {
         }
         activeFolderURL = url
 
-        let bookmark = Self.makeBookmarkData(for: url)
-        let canonicalPath = url.standardizedFileURL.path
-        let entry = RecentFolder(
-            id: canonicalPath,
-            name: url.lastPathComponent,
-            displayPath: canonicalPath,
-            bookmarkData: bookmark,
-            lastOpenedAt: Date()
+        let list = try Self.recordFolderEntry(
+            for: url,
+            recentFoldersFileURL: recentFoldersFileURL,
+            maxRecentFoldersCount: maxRecentFoldersCount
         )
-
-        var list = loadRecentFolders().filter { $0.id != entry.id }
-        list.insert(entry, at: 0)
-        if list.count > maxRecentFoldersCount {
-            list = Array(list.prefix(maxRecentFoldersCount))
-        }
-        try persistRecentFolders(list)
         return (url, list)
+    }
+
+    /// Asynchronously activates security-scoped access and persists the recent folder bookmark
+    /// off `@MainActor` and off Swift's cooperative thread pool via `BlockingIOExecutor`.
+    @discardableResult
+    func beginAccessingAndRecordFolderAsync(at url: URL) async throws -> (resolvedURL: URL, recentFolders: [RecentFolder]) {
+        stopAccessingCurrentFolder()
+
+        let didStartScope = url.startAccessingSecurityScopedResource()
+        if didStartScope {
+            activeSecurityScopedURL = url
+        }
+        activeFolderURL = url
+
+        let fileURL = self.recentFoldersFileURL
+        let maxCount = self.maxRecentFoldersCount
+        do {
+            let list = try await BlockingIOExecutor.run(qos: .userInitiated) {
+                try Self.recordFolderEntry(
+                    for: url,
+                    recentFoldersFileURL: fileURL,
+                    maxRecentFoldersCount: maxCount
+                )
+            }
+            return (url, list)
+        } catch {
+            stopAccessingCurrentFolder()
+            throw error
+        }
     }
 
     func resolveAndAccess(recentFolder: RecentFolder) throws -> (resolvedURL: URL, recentFolders: [RecentFolder]) {
         let resolvedURL = Self.resolveURL(from: recentFolder)
         return try beginAccessingAndRecordFolder(at: resolvedURL)
+    }
+
+    /// Asynchronously resolves a security-scoped recent-folder bookmark (which may contact/mount
+    /// a remote SMB volume) off `@MainActor` via `BlockingIOExecutor`, then records access.
+    func resolveAndAccessAsync(recentFolder: RecentFolder) async throws -> (resolvedURL: URL, recentFolders: [RecentFolder]) {
+        let resolvedURL = await BlockingIOExecutor.run(qos: .userInitiated) {
+            Self.resolveURL(from: recentFolder)
+        }
+        return try await beginAccessingAndRecordFolderAsync(at: resolvedURL)
     }
 
     func removeRecentFolder(id: String) -> [RecentFolder] {
@@ -75,13 +98,49 @@ final class FolderAccessService {
     }
 
     private func persistRecentFolders(_ folders: [RecentFolder]) throws {
-        let directory = recentFoldersFileURL.deletingLastPathComponent()
+        try Self.persistRecentFolders(folders, to: recentFoldersFileURL)
+    }
+
+    private nonisolated static func loadRecentFolders(from fileURL: URL) -> [RecentFolder] {
+        guard let data = try? Data(contentsOf: fileURL),
+              let decoded = try? JSONDecoder().decode([RecentFolder].self, from: data) else {
+            return []
+        }
+        return decoded.sorted { $0.lastOpenedAt > $1.lastOpenedAt }
+    }
+
+    private nonisolated static func persistRecentFolders(_ folders: [RecentFolder], to fileURL: URL) throws {
+        let directory = fileURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let data = try JSONEncoder().encode(folders)
-        try data.write(to: recentFoldersFileURL, options: .atomic)
+        try data.write(to: fileURL, options: .atomic)
     }
 
-    private static var bookmarkCreationOptionCandidates: [URL.BookmarkCreationOptions] {
+    private nonisolated static func recordFolderEntry(
+        for url: URL,
+        recentFoldersFileURL: URL,
+        maxRecentFoldersCount: Int
+    ) throws -> [RecentFolder] {
+        let bookmark = Self.makeBookmarkData(for: url)
+        let canonicalPath = url.standardizedFileURL.path
+        let entry = RecentFolder(
+            id: canonicalPath,
+            name: url.lastPathComponent,
+            displayPath: canonicalPath,
+            bookmarkData: bookmark,
+            lastOpenedAt: Date()
+        )
+
+        var list = Self.loadRecentFolders(from: recentFoldersFileURL).filter { $0.id != entry.id }
+        list.insert(entry, at: 0)
+        if list.count > maxRecentFoldersCount {
+            list = Array(list.prefix(maxRecentFoldersCount))
+        }
+        try Self.persistRecentFolders(list, to: recentFoldersFileURL)
+        return list
+    }
+
+    private nonisolated static var bookmarkCreationOptionCandidates: [URL.BookmarkCreationOptions] {
         #if os(macOS)
         return [[.withSecurityScope], []]
         #else
@@ -89,7 +148,7 @@ final class FolderAccessService {
         #endif
     }
 
-    private static var bookmarkResolutionOptionCandidates: [URL.BookmarkResolutionOptions] {
+    private nonisolated static var bookmarkResolutionOptionCandidates: [URL.BookmarkResolutionOptions] {
         #if os(macOS)
         return [[.withSecurityScope], []]
         #else
@@ -97,7 +156,7 @@ final class FolderAccessService {
         #endif
     }
 
-    private static func makeBookmarkData(for url: URL) -> Data {
+    private nonisolated static func makeBookmarkData(for url: URL) -> Data {
         for options in bookmarkCreationOptionCandidates {
             if let data = try? url.bookmarkData(
                 options: options,
@@ -110,7 +169,7 @@ final class FolderAccessService {
         return Data(url.standardizedFileURL.path.utf8)
     }
 
-    private static func resolveURL(from recentFolder: RecentFolder) -> URL {
+    private nonisolated static func resolveURL(from recentFolder: RecentFolder) -> URL {
         for options in bookmarkResolutionOptionCandidates {
             var isStale = false
             if let url = try? URL(

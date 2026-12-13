@@ -27,10 +27,10 @@ actor HeavyDecodeLimiter {
 
     private(set) var maxConcurrent: Int
     private var activeCount: Int = 0
-    private var waiters: [(id: UUID, continuation: CheckedContinuation<Void, Never>)] = []
+    private var waiters: [(id: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
 
     init(maxConcurrent: Int = 2) {
-        self.maxConcurrent = maxConcurrent
+        self.maxConcurrent = max(1, maxConcurrent)
     }
 
     func setMaxConcurrent(_ newLimit: Int) {
@@ -38,7 +38,7 @@ actor HeavyDecodeLimiter {
         while activeCount < maxConcurrent && !waiters.isEmpty {
             activeCount += 1
             let next = waiters.removeFirst()
-            next.continuation.resume()
+            next.continuation.resume(returning: true)
         }
     }
 
@@ -50,20 +50,59 @@ actor HeavyDecodeLimiter {
         maxConcurrent
     }
 
-    func withPermit<T: Sendable>(_ operation: @Sendable () async throws -> T) async rethrows -> T {
-        await acquire()
-        defer { release() }
-        return try await operation()
+    /// Executes `operation` outside `HeavyDecodeLimiter`'s serial actor isolation so
+    /// up to `maxConcurrent` operations run truly in parallel. Only releases the permit
+    /// if `acquire()` actually granted one (preventing activeCount corruption on cancel).
+    @concurrent
+    nonisolated func withPermit<T: Sendable>(_ operation: @Sendable () async throws -> T) async rethrows -> T {
+        let acquired = await acquire()
+        do {
+            let result = try await operation()
+            if acquired {
+                await release()
+            }
+            return result
+        } catch {
+            if acquired {
+                await release()
+            }
+            throw error
+        }
     }
 
-    func acquire() async {
+    /// Executes `operation` outside actor isolation only if a permit was acquired without cancellation.
+    @concurrent
+    nonisolated func withPermitIfNotCancelled<T: Sendable>(_ operation: @Sendable () async throws -> T?) async rethrows -> T? {
+        let acquired = await acquire()
+        guard acquired else { return nil }
+        do {
+            let result = try await operation()
+            await release()
+            return result
+        } catch {
+            await release()
+            throw error
+        }
+    }
+
+    /// Attempts to acquire a decode permit. Returns `true` if a permit was acquired
+    /// (caller MUST pair with `release()`), or `false` if cancelled before acquiring.
+    @discardableResult
+    func acquire() async -> Bool {
+        if Task.isCancelled {
+            return false
+        }
         if activeCount < maxConcurrent {
             activeCount += 1
-            return
+            return true
         }
         let id = UUID()
-        await withTaskCancellationHandler {
+        return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(returning: false)
+                    return
+                }
                 waiters.append((id: id, continuation: continuation))
             }
         } onCancel: {
@@ -76,14 +115,15 @@ actor HeavyDecodeLimiter {
     private func cancelWaiter(id: UUID) {
         if let idx = waiters.firstIndex(where: { $0.id == id }) {
             let waiter = waiters.remove(at: idx)
-            waiter.continuation.resume()
+            waiter.continuation.resume(returning: false)
         }
     }
 
     func release() {
         if !waiters.isEmpty {
             let next = waiters.removeFirst()
-            next.continuation.resume()
+            // Permit transfers directly to the resumed waiter; activeCount stays constant.
+            next.continuation.resume(returning: true)
         } else {
             activeCount = max(0, activeCount - 1)
         }
@@ -92,27 +132,45 @@ actor HeavyDecodeLimiter {
 
 nonisolated enum PreviewLoader {
 
+    @concurrent
     static func extractThumbnail(
         for item: MediaItem,
         previewSource: PreviewSource,
-        maxPixelSize: Int = 360
+        maxPixelSize: Int = 360,
+        allowFullDecodeFallback: Bool = true,
+        useHeavyDecodeLimiter: Bool = true
     ) async -> PreviewExtractionResult? {
         guard !Task.isCancelled else { return nil }
         switch item.kind {
         case .photo:
             let file = item.preferredFile(for: previewSource)
-            if let result = await extractImageThumbnailAsync(from: file.url, maxPixelSize: maxPixelSize) {
+            if let result = await extractImageThumbnailAsync(
+                from: file.url,
+                maxPixelSize: maxPixelSize,
+                allowFullDecodeFallback: allowFullDecodeFallback,
+                useHeavyDecodeLimiter: useHeavyDecodeLimiter
+            ) {
                 return result
             }
+            guard !Task.isCancelled else { return nil }
             // If preferred file fails in a MediaPair, try the alternate paired MediaFile
             if let pair = item.mediaPair {
                 let fallbackURL = (file.id == pair.rawFile.id) ? pair.rasterFile.url : pair.rawFile.url
-                return await extractImageThumbnailAsync(from: fallbackURL, maxPixelSize: maxPixelSize)
+                return await extractImageThumbnailAsync(
+                    from: fallbackURL,
+                    maxPixelSize: maxPixelSize,
+                    allowFullDecodeFallback: allowFullDecodeFallback,
+                    useHeavyDecodeLimiter: useHeavyDecodeLimiter
+                )
             }
             return nil
 
         case .video:
-            return await extractVideoThumbnail(from: item.primaryFile.url, maxPixelSize: maxPixelSize)
+            return await extractVideoThumbnail(
+                from: item.primaryFile.url,
+                maxPixelSize: maxPixelSize,
+                useHeavyDecodeLimiter: useHeavyDecodeLimiter
+            )
         }
     }
 
@@ -174,7 +232,13 @@ nonisolated enum PreviewLoader {
         return nil
     }
 
-    static func extractImageThumbnailAsync(from url: URL, maxPixelSize: Int = 360) async -> PreviewExtractionResult? {
+    @concurrent
+    static func extractImageThumbnailAsync(
+        from url: URL,
+        maxPixelSize: Int = 360,
+        allowFullDecodeFallback: Bool = true,
+        useHeavyDecodeLimiter: Bool = true
+    ) async -> PreviewExtractionResult? {
         guard !Task.isCancelled else { return nil }
         let isRaw = MediaFormatKind.classify(fileExtension: url.pathExtension) == .raw
         if isRaw {
@@ -185,19 +249,42 @@ nonisolated enum PreviewLoader {
                     strategy: .embeddedPreview
                 )
             }
+            guard !Task.isCancelled else { return nil }
         }
-        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
-        let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary)
 
-        if let embedded = extractEmbeddedPreview(from: source, url: url, isRaw: isRaw, maxPixelSize: maxPixelSize) {
+        let embedded: PreviewExtractionResult? = await BlockingIOExecutor.runCancellable(qos: .userInitiated) { isCancelled in
+            guard !isCancelled() else { return nil }
+            let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+            let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary)
+            guard !isCancelled() else { return nil }
+            return extractEmbeddedPreview(from: source, url: url, isRaw: isRaw, maxPixelSize: maxPixelSize)
+        }
+        if let embedded {
             return embedded
         }
 
         guard !Task.isCancelled else { return nil }
 
-        return await HeavyDecodeLimiter.shared.withPermit {
+        // ADR-0005: Never automatically stream and demosaic full 40-80 MB RAW files
+        // over remote connections unless the user explicitly invokes Load Full RAW.
+        if isRaw && !allowFullDecodeFallback {
+            return nil
+        }
+
+        let runFallback: @Sendable () async -> PreviewExtractionResult? = {
             guard !Task.isCancelled else { return nil }
-            return extractFullDecodeFallback(from: url, isRaw: isRaw, maxPixelSize: maxPixelSize)
+            return await BlockingIOExecutor.runCancellable(qos: .userInitiated) { isCancelled in
+                guard !isCancelled() else { return nil }
+                return extractFullDecodeFallback(from: url, isRaw: isRaw, maxPixelSize: maxPixelSize)
+            }
+        }
+
+        if useHeavyDecodeLimiter {
+            return await HeavyDecodeLimiter.shared.withPermitIfNotCancelled {
+                await runFallback()
+            }
+        } else {
+            return await runFallback()
         }
     }
 
@@ -432,9 +519,14 @@ nonisolated enum PreviewLoader {
         MetalDownsampler.downsample(cgImage: cgImage, maxPixelSize: maxPixelSize)
     }
 
-    static func extractVideoThumbnail(from url: URL, maxPixelSize: Int = 360) async -> PreviewExtractionResult? {
+    @concurrent
+    static func extractVideoThumbnail(
+        from url: URL,
+        maxPixelSize: Int = 360,
+        useHeavyDecodeLimiter: Bool = true
+    ) async -> PreviewExtractionResult? {
         guard !Task.isCancelled else { return nil }
-        return await HeavyDecodeLimiter.shared.withPermit {
+        let extractFrame: @Sendable () async -> PreviewExtractionResult? = {
             guard !Task.isCancelled else { return nil }
             let asset = AVURLAsset(url: url)
             let generator = AVAssetImageGenerator(asset: asset)
@@ -444,6 +536,7 @@ nonisolated enum PreviewLoader {
             let time = CMTime(seconds: 0.0, preferredTimescale: 600)
             do {
                 let (cgImage, _) = try await generator.image(at: time)
+                guard !Task.isCancelled else { return nil }
                 guard let jpegData = encodeToJPEG(cgImage: cgImage) else {
                     return nil
                 }
@@ -451,6 +544,14 @@ nonisolated enum PreviewLoader {
             } catch {
                 return nil
             }
+        }
+
+        if useHeavyDecodeLimiter {
+            return await HeavyDecodeLimiter.shared.withPermitIfNotCancelled {
+                await extractFrame()
+            }
+        } else {
+            return await extractFrame()
         }
     }
 
@@ -638,6 +739,15 @@ nonisolated enum PreviewLoader {
             return nil
         }
         return mutableData as Data
+    }
+
+    @concurrent
+    static func extractFullRAWAsync(from url: URL) async -> (image: CGImage, data: Data)? {
+        guard !Task.isCancelled else { return nil }
+        return await BlockingIOExecutor.runCancellable(qos: .userInitiated) { isCancelled in
+            guard !isCancelled() else { return nil }
+            return extractFullRAW(from: url)
+        }
     }
 
     static func extractFullRAW(from url: URL) -> (image: CGImage, data: Data)? {

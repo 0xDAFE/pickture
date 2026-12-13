@@ -27,20 +27,45 @@ nonisolated enum SidecarCodec {
         return nil
     }
 
+    /// O(1) sidecar lookup against a pre-fetched directory lowercased filename index
+    /// (avoids per-item `standardizedFileURL`, `NSLock`, and temporary array allocations).
+    public static func resolveSidecarReadURL(
+        for item: MediaItem,
+        in lowercasedIndex: [String: URL]
+    ) -> URL? {
+        if let matched = lowercasedIndex["\(item.baseName.lowercased()).xmp"] {
+            return matched.standardizedFileURL
+        }
+        if let pair = item.mediaPair {
+            if let matched = lowercasedIndex["\(pair.rawFile.fileName.lowercased()).xmp"] {
+                return matched.standardizedFileURL
+            }
+            if let matched = lowercasedIndex["\(pair.rasterFile.fileName.lowercased()).xmp"] {
+                return matched.standardizedFileURL
+            }
+            if item.primaryFile.id != pair.rawFile.id && item.primaryFile.id != pair.rasterFile.id,
+               let matched = lowercasedIndex["\(item.primaryFile.fileName.lowercased()).xmp"] {
+                return matched.standardizedFileURL
+            }
+        } else if let matched = lowercasedIndex["\(item.primaryFile.fileName.lowercased()).xmp"] {
+            return matched.standardizedFileURL
+        }
+        return nil
+    }
+
     public static func resolveSidecarReadURLCached(for item: MediaItem) -> URL? {
-        let dir = item.directoryURL.standardizedFileURL
-        guard let cached = DirectoryListingCache.shared.contents(for: dir) else {
+        guard let index = DirectoryListingCache.shared.lowercasedIndexSnapshot(for: item.directoryURL) else {
             return nil
         }
-        return matchSidecar(in: cached, for: item)
+        return resolveSidecarReadURL(for: item, in: index)
     }
 
     private static func resolveSidecarReadURLSync(for item: MediaItem) -> URL? {
         let dir = item.directoryURL.standardizedFileURL
 
-        // 1. Check DirectoryListingCache first (ADR-0009, ADR-0013)
-        if let cached = DirectoryListingCache.shared.contents(for: dir) {
-            return matchSidecar(in: cached, for: item)
+        // 1. Check DirectoryListingCache first in O(1) (ADR-0009, ADR-0013)
+        if DirectoryListingCache.shared.contents(for: dir) != nil {
+            return resolveSidecarReadURLCached(for: item)
         }
 
         // 2. Uncached directory fallback: check disk without polluting session cache
@@ -69,21 +94,31 @@ nonisolated enum SidecarCodec {
 
 
     static func resolveSidecarWriteURLs(for item: MediaItem) -> [URL] {
-        let fm = FileManager.default
         let dir = item.directoryURL.standardizedFileURL
 
-        // Always write to <basename>.xmp by default
+        // 1. Always write to standard lowercase <basename>.xmp by default
         let basenameURL = dir.appendingPathComponent("\(item.baseName).xmp").standardizedFileURL
         var targets: [URL] = [basenameURL]
 
-        // 2. Also update any <filename>.<ext>.xmp that already exists on disk
+        // 2. Also update any <filename>.<ext>.xmp that already exists (cache-first per ADR-0009/0013)
+        let hasCachedListing = DirectoryListingCache.shared.contents(for: dir) != nil
+        let fm = FileManager.default
         let files = associatedFiles(for: item)
         for file in files {
-            let extURL = dir.appendingPathComponent("\(file.fileName).xmp").standardizedFileURL
-            if fm.fileExists(atPath: extURL.path) {
-                if !targets.contains(where: { $0.standardizedFileURL.path == extURL.standardizedFileURL.path }) {
-                    targets.append(extURL)
-                }
+            let extFileName = "\(file.fileName).xmp"
+            let extURL: URL?
+            if hasCachedListing {
+                extURL = DirectoryListingCache.shared.fileURL(
+                    namedLowercased: extFileName.lowercased(),
+                    in: dir
+                )?.standardizedFileURL
+            } else {
+                let candidate = dir.appendingPathComponent(extFileName).standardizedFileURL
+                extURL = fm.fileExists(atPath: candidate.path) ? candidate : nil
+            }
+            if let extURL,
+               !targets.contains(where: { $0.standardizedFileURL.path == extURL.path }) {
+                targets.append(extURL)
             }
         }
 
@@ -104,16 +139,26 @@ nonisolated enum SidecarCodec {
 
     // MARK: - Safe Disk I/O & Invalidation Helpers
 
+    @concurrent
     static func readData(from url: URL) async -> Data? {
-        try? Data(contentsOf: url)
+        await BlockingIOExecutor.run(qos: .userInitiated) {
+            try? Data(contentsOf: url)
+        }
     }
 
     static func readData(from url: URL) -> Data? {
         try? Data(contentsOf: url)
     }
 
+    @concurrent
     static func resolveSidecarReadURL(for item: MediaItem) async -> URL? {
-        resolveSidecarReadURLSync(for: item)
+        let dir = item.directoryURL.standardizedFileURL
+        if DirectoryListingCache.shared.contents(for: dir) != nil {
+            return resolveSidecarReadURLCached(for: item)
+        }
+        return await BlockingIOExecutor.run(qos: .userInitiated) {
+            resolveSidecarReadURLSync(for: item)
+        }
     }
 
     // MARK: - XMP Parsing
@@ -125,84 +170,169 @@ nonisolated enum SidecarCodec {
 
     // MARK: - XMP Round-Trip Serialization & Disk Persistence
 
+    nonisolated struct WriteResult: Sendable {
+        let writtenURLs: [URL]
+        let primaryWrittenData: Data?
+    }
+
+    @concurrent
     @discardableResult
     static func write(curation: CurationMetadata, for item: MediaItem) async throws -> [URL] {
-        let targets = resolveSidecarWriteURLs(for: item)
-        let fm = FileManager.default
-        var actualWritten: [URL] = []
-        for url in targets {
-            let existingData = try? Data(contentsOf: url)
-            let updatedData = try update(xmlData: existingData, with: curation)
-            let dir = url.deletingLastPathComponent()
-            if !fm.fileExists(atPath: dir.path) {
-                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-            }
-            let writtenURL = try await writeCoordinatedWithRetry(data: updatedData, to: url)
-            actualWritten.append(writtenURL)
+        let result = try await writeWithResult(
+            curation: curation,
+            for: item,
+            prefetchedReadURL: nil,
+            prefetchedReadData: nil
+        )
+        return result.writtenURLs
+    }
 
-            let standardizedDir = dir.standardizedFileURL
-            if var cached = DirectoryListingCache.shared.contents(for: standardizedDir) {
+    @concurrent
+    static func writeWithResult(
+        curation: CurationMetadata,
+        for item: MediaItem,
+        prefetchedReadURL: URL? = nil,
+        prefetchedReadData: Data? = nil
+    ) async throws -> WriteResult {
+        let standardizedDir = item.directoryURL.standardizedFileURL
+        let hasCachedListing = DirectoryListingCache.shared.contents(for: standardizedDir) != nil
+
+        let targets: [URL]
+        if hasCachedListing {
+            targets = resolveSidecarWriteURLs(for: item)
+        } else {
+            targets = await BlockingIOExecutor.run(qos: .userInitiated) {
+                resolveSidecarWriteURLs(for: item)
+            }
+        }
+
+        let normalizedPrefetchedURL = prefetchedReadURL?.standardizedFileURL
+        var actualWritten: [URL] = []
+        var primaryWrittenData: Data? = nil
+
+        for (index, url) in targets.enumerated() {
+            let stdURL = url.standardizedFileURL
+            let existingData: Data?
+            let knownExists: Bool?
+
+            if let normalizedPrefetchedURL, normalizedPrefetchedURL == stdURL {
+                existingData = prefetchedReadData
+                knownExists = (prefetchedReadData != nil)
+            } else if hasCachedListing {
+                if DirectoryListingCache.shared.fileURL(
+                    namedLowercased: stdURL.lastPathComponent.lowercased(),
+                    in: standardizedDir
+                ) == nil {
+                    // Confirmed absent in session directory cache -> 0 remote reads & 0 remote stats
+                    existingData = nil
+                    knownExists = false
+                } else {
+                    existingData = await readData(from: stdURL)
+                    knownExists = (existingData != nil)
+                }
+            } else {
+                existingData = await readData(from: stdURL)
+                knownExists = (existingData != nil)
+            }
+
+            let updatedData = try update(xmlData: existingData, with: curation)
+
+            if !hasCachedListing {
+                let dir = stdURL.deletingLastPathComponent()
+                try await BlockingIOExecutor.run(qos: .userInitiated) {
+                    let fm = FileManager.default
+                    if !fm.fileExists(atPath: dir.path) {
+                        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                    }
+                }
+            }
+
+            let writtenURL = try await writeCoordinatedWithRetry(
+                data: updatedData,
+                to: stdURL,
+                knownExists: knownExists
+            )
+            actualWritten.append(writtenURL)
+            if index == 0 {
+                primaryWrittenData = updatedData
+            }
+
+            let writtenDir = writtenURL.deletingLastPathComponent().standardizedFileURL
+            if var cached = DirectoryListingCache.shared.contents(for: writtenDir) {
                 let stdWritten = writtenURL.standardizedFileURL
-                if !cached.contains(stdWritten) {
+                if DirectoryListingCache.shared.fileURL(
+                    namedLowercased: stdWritten.lastPathComponent.lowercased(),
+                    in: writtenDir
+                ) == nil {
                     cached.append(stdWritten)
-                    DirectoryListingCache.shared.setContents(cached, for: standardizedDir)
+                    DirectoryListingCache.shared.setContents(cached, for: writtenDir)
                 }
             }
         }
-        return actualWritten
+
+        return WriteResult(writtenURLs: actualWritten, primaryWrittenData: primaryWrittenData)
     }
 
 
+    @concurrent
     @discardableResult
-    static func writeCoordinatedWithRetry(data: Data, to url: URL) async throws -> URL {
-        let coordinator = NSFileCoordinator(filePresenter: nil)
-        let fm = FileManager.default
-
-        struct AttemptResult {
-            var coordError: NSError?
-            var writeError: Error?
-
-            var error: Error? {
-                coordError ?? writeError
-            }
-        }
-
-        func attemptWrite(useReplacing: Bool) -> AttemptResult {
-            var result = AttemptResult()
-            let options: NSFileCoordinator.WritingOptions = useReplacing ? [.forReplacing] : []
-            coordinator.coordinate(writingItemAt: url, options: options, error: &result.coordError) { targetURL in
-                do {
-                    try data.write(to: targetURL, options: [])
-                } catch {
-                    result.writeError = error
+    static func writeCoordinatedWithRetry(
+        data: Data,
+        to url: URL,
+        knownExists: Bool? = nil
+    ) async throws -> URL {
+        func attemptWrite(useReplacing: Bool) async -> (any Error)? {
+            await BlockingIOExecutor.run(qos: .userInitiated) {
+                let coordinator = NSFileCoordinator(filePresenter: nil)
+                var coordError: NSError?
+                var writeError: (any Error)?
+                let options: NSFileCoordinator.WritingOptions = useReplacing ? [.forReplacing] : []
+                coordinator.coordinate(writingItemAt: url, options: options, error: &coordError) { targetURL in
+                    do {
+                        try data.write(to: targetURL, options: [])
+                    } catch {
+                        writeError = error
+                    }
                 }
+                return coordError ?? writeError
             }
-            return result
         }
 
-        let initialExists = fm.fileExists(atPath: url.path)
-        var lastAttempt = attemptWrite(useReplacing: !initialExists)
+        let initialExists: Bool
+        if let knownExists {
+            initialExists = knownExists
+        } else {
+            initialExists = await BlockingIOExecutor.run(qos: .userInitiated) {
+                FileManager.default.fileExists(atPath: url.path)
+            }
+        }
 
-        if lastAttempt.error == nil {
+        var lastError = await attemptWrite(useReplacing: !initialExists)
+
+        if lastError == nil {
             return url
         }
 
-        let error = lastAttempt.error!
-        if isStaleOrMissingFileError(error) {
-            // Progressive backoff with .forReplacing
-            let retryDelays: [UInt64] = [50_000_000, 150_000_000]
+        let initialError = lastError!
+        if isRetryableWriteError(initialError) {
+            // Bounded progressive backoff with .forReplacing for stale handles and transient SMB/network errors
+            let retryDelays: [UInt64] = [100_000_000, 300_000_000]
             for delay in retryDelays {
+                guard !Task.isCancelled else { break }
                 try? await Task.sleep(nanoseconds: delay)
-                let retryAttempt = attemptWrite(useReplacing: true)
-                if retryAttempt.error == nil {
+                guard !Task.isCancelled else { break }
+                let retryError = await attemptWrite(useReplacing: true)
+                if retryError == nil {
                     return url
                 }
-                lastAttempt = retryAttempt
+                lastError = retryError
+                if let latestErr = retryError, !isRetryableWriteError(latestErr) {
+                    break
+                }
             }
         }
 
-        let finalError = lastAttempt.error ?? error
-        throw finalError
+        throw lastError ?? initialError
     }
 
     static func hasPOSIXErrorCode(_ error: Error, code: Int) -> Bool {
@@ -239,6 +369,32 @@ nonisolated enum SidecarCodec {
             return true
         }
         return false
+    }
+
+    static func isTransientNetworkError(_ error: Error) -> Bool {
+        let transientCodes: [POSIXError.Code] = [
+            .ETIMEDOUT,
+            .ECONNRESET,
+            .ENOTCONN,
+            .EHOSTUNREACH,
+            .ENETUNREACH,
+            .ENETDOWN,
+            .EAGAIN,
+            .EIO,
+            .EPIPE,
+            .EBUSY,
+            .EINTR
+        ]
+        for code in transientCodes {
+            if hasPOSIXErrorCode(error, code: Int(code.rawValue)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func isRetryableWriteError(_ error: Error) -> Bool {
+        isStaleOrMissingFileError(error) || isTransientNetworkError(error)
     }
 
     static func update(xmlData: Data?, with curation: CurationMetadata) throws -> Data {

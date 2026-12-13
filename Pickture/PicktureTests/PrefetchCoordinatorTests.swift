@@ -357,6 +357,9 @@ struct PrefetchCoordinatorTests {
         try session.openFolder(at: tempDir)
         #expect(session.items.count == 5)
 
+        // Enter Filmstrip mode before sequential navigation (2048px preview prefetching is restricted to Filmstrip)
+        session.setViewMode(.filmstrip)
+
         // Select item 0
         session.selectedItemID = session.items[0].id
         // Step forward to item 1
