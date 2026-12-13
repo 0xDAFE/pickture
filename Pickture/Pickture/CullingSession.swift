@@ -786,6 +786,14 @@ final class CullingSession: CullingInteractionTarget {
         }
     }
 
+    private func applyActiveVolumeProfileAsync() async {
+        let profile = storageVolumeProfile
+        let highSpeed = isHighSpeedLANOverrideEnabled
+        metadataSyncEngine.setStorageVolumeProfile(profile, isHighSpeedLAN: highSpeed)
+        await mediaPipeline.applyStorageVolumeProfile(profile, isHighSpeedLAN: highSpeed)
+        await prefetchCoordinator.applyStorageVolumeProfile(profile, isHighSpeedLAN: highSpeed)
+    }
+
     private func setupMetadataSyncEngineBindings() {
         metadataSyncEngine.setStorageVolumeProfile(storageVolumeProfile, isHighSpeedLAN: isHighSpeedLANOverrideEnabled)
         metadataSyncEngine.itemsProvider = { [weak self] in
@@ -1429,32 +1437,39 @@ final class CullingSession: CullingInteractionTarget {
             isExifPreloading = false
             DirectoryListingCache.shared.clear(under: rootURL)
 
-            let discoveredItems = try await MediaDiscovery.discoverItemsAsync(
-                in: rootURL,
-                mode: mode,
-                storageRootURL: storeURL
-            )
-            guard !Task.isCancelled,
-                  self.folderOpenGeneration == generation,
-                  self.currentFolderURL == currentFolderURL,
-                  self.subfolderMode == mode else {
-                return
-            }
+            do {
+                let discoveredItems = try await MediaDiscovery.discoverItemsAsync(
+                    in: rootURL,
+                    mode: mode,
+                    storageRootURL: storeURL
+                )
+                guard !Task.isCancelled,
+                      self.folderOpenGeneration == generation,
+                      self.currentFolderURL == currentFolderURL,
+                      self.subfolderMode == mode else {
+                    return
+                }
 
-            resetStateForFolderTransition(clearDirectoryCache: false, clearSelection: false, clearItems: false)
-            initializeMetadata(for: discoveredItems)
-            self.items = discoveredItems
-            if let preservedSelectedID, cullingSequence.index(for: preservedSelectedID) != nil {
-                self.selectedItemID = preservedSelectedID
-            } else {
-                self.selectedItemID = nil
-                clearZoomLock()
+                resetStateForFolderTransition(clearDirectoryCache: false, clearSelection: false, clearItems: false)
+                initializeMetadata(for: discoveredItems)
+                self.items = discoveredItems
+                if let preservedSelectedID, cullingSequence.index(for: preservedSelectedID) != nil {
+                    self.selectedItemID = preservedSelectedID
+                } else {
+                    self.selectedItemID = nil
+                    clearZoomLock()
+                }
+                if !isSyncSuspended {
+                    await flushPendingWrites()
+                }
+                warmThumbnailAspectRatios(for: self.items)
+                startBackgroundExifPreloading(for: self.items)
+            } catch {
+                if !(error is CancellationError) {
+                    self.lastErrorMessage = error.localizedDescription
+                }
+                throw error
             }
-            if !isSyncSuspended {
-                await flushPendingWrites()
-            }
-            warmThumbnailAspectRatios(for: self.items)
-            startBackgroundExifPreloading(for: self.items)
         }
     }
 
@@ -1648,7 +1663,7 @@ final class CullingSession: CullingInteractionTarget {
         let detectedProfile = await StorageVolumeDetector.detectProfileAsync(for: resolvedURL)
         guard self.folderOpenGeneration == generation, !Task.isCancelled else { return }
         self.storageVolumeProfile = detectedProfile
-        applyActiveVolumeProfile()
+        await applyActiveVolumeProfileAsync()
 
         let stream = MediaDiscovery.streamDiscoveredItems(
             from: resolvedURL,
@@ -1785,32 +1800,39 @@ final class CullingSession: CullingInteractionTarget {
                     self.isDiscovering = false
                 }
             }
-            let discoveredItems = try await MediaDiscovery.discoverItemsAsync(
-                in: rootURL,
-                mode: mode,
-                storageRootURL: storeURL
-            )
-            guard !Task.isCancelled,
-                  self.folderOpenGeneration == activeGeneration,
-                  self.subfolderMode == mode,
-                  self.currentFolderURL == currentFolderURL else {
-                return
-            }
+            do {
+                let discoveredItems = try await MediaDiscovery.discoverItemsAsync(
+                    in: rootURL,
+                    mode: mode,
+                    storageRootURL: storeURL
+                )
+                guard !Task.isCancelled,
+                      self.folderOpenGeneration == activeGeneration,
+                      self.subfolderMode == mode,
+                      self.currentFolderURL == currentFolderURL else {
+                    return
+                }
 
-            activeGeneration = resetStateForFolderTransition(clearDirectoryCache: false, clearSelection: false, clearItems: false)
-            initializeMetadata(for: discoveredItems)
-            self.items = discoveredItems
-            if let preservedSelectedID, cullingSequence.index(for: preservedSelectedID) != nil {
-                self.selectedItemID = preservedSelectedID
-            } else {
-                self.selectedItemID = nil
-                clearZoomLock()
+                activeGeneration = resetStateForFolderTransition(clearDirectoryCache: false, clearSelection: false, clearItems: false)
+                initializeMetadata(for: discoveredItems)
+                self.items = discoveredItems
+                if let preservedSelectedID, cullingSequence.index(for: preservedSelectedID) != nil {
+                    self.selectedItemID = preservedSelectedID
+                } else {
+                    self.selectedItemID = nil
+                    clearZoomLock()
+                }
+                if !isSyncSuspended {
+                    scheduleFlushPendingWrites()
+                }
+                warmThumbnailAspectRatios(for: self.items)
+                startBackgroundExifPreloading(for: self.items)
+            } catch {
+                if !(error is CancellationError) {
+                    self.lastErrorMessage = error.localizedDescription
+                }
+                throw error
             }
-            if !isSyncSuspended {
-                scheduleFlushPendingWrites()
-            }
-            warmThumbnailAspectRatios(for: self.items)
-            startBackgroundExifPreloading(for: self.items)
         }
     }
 

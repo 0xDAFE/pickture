@@ -27,7 +27,7 @@ actor HeavyDecodeLimiter {
 
     private(set) var maxConcurrent: Int
     private var activeCount: Int = 0
-    private var waiters: [(id: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
+    private var waiters: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
 
     init(maxConcurrent: Int = 2) {
         self.maxConcurrent = max(1, maxConcurrent)
@@ -35,11 +35,7 @@ actor HeavyDecodeLimiter {
 
     func setMaxConcurrent(_ newLimit: Int) {
         self.maxConcurrent = max(1, newLimit)
-        while activeCount < maxConcurrent && !waiters.isEmpty {
-            activeCount += 1
-            let next = waiters.removeFirst()
-            next.continuation.resume(returning: true)
-        }
+        pumpWaiters()
     }
 
     var currentActiveCount: Int {
@@ -50,22 +46,22 @@ actor HeavyDecodeLimiter {
         maxConcurrent
     }
 
+    var pendingWaitersCount: Int {
+        waiters.count
+    }
+
     /// Executes `operation` outside `HeavyDecodeLimiter`'s serial actor isolation so
-    /// up to `maxConcurrent` operations run truly in parallel. Only releases the permit
-    /// if `acquire()` actually granted one (preventing activeCount corruption on cancel).
+    /// up to `maxConcurrent` operations run truly in parallel. Throws `CancellationError`
+    /// if cancelled before acquiring a permit, without corrupting `activeCount`.
     @concurrent
-    nonisolated func withPermit<T: Sendable>(_ operation: @Sendable () async throws -> T) async rethrows -> T {
-        let acquired = await acquire()
+    nonisolated func withPermit<T: Sendable>(_ operation: @Sendable () async throws -> T) async throws -> T {
+        try await acquire()
         do {
             let result = try await operation()
-            if acquired {
-                await release()
-            }
+            await release()
             return result
         } catch {
-            if acquired {
-                await release()
-            }
+            await release()
             throw error
         }
     }
@@ -73,8 +69,13 @@ actor HeavyDecodeLimiter {
     /// Executes `operation` outside actor isolation only if a permit was acquired without cancellation.
     @concurrent
     nonisolated func withPermitIfNotCancelled<T: Sendable>(_ operation: @Sendable () async throws -> T?) async rethrows -> T? {
-        let acquired = await acquire()
-        guard acquired else { return nil }
+        do {
+            try await acquire()
+        } catch is CancellationError {
+            return nil
+        } catch {
+            return nil
+        }
         do {
             let result = try await operation()
             await release()
@@ -85,22 +86,18 @@ actor HeavyDecodeLimiter {
         }
     }
 
-    /// Attempts to acquire a decode permit. Returns `true` if a permit was acquired
-    /// (caller MUST pair with `release()`), or `false` if cancelled before acquiring.
-    @discardableResult
-    func acquire() async -> Bool {
-        if Task.isCancelled {
-            return false
-        }
+    /// Attempts to acquire a decode permit, throwing `CancellationError` if cancelled before acquiring.
+    func acquire() async throws {
+        try Task.checkCancellation()
         if activeCount < maxConcurrent {
             activeCount += 1
-            return true
+            return
         }
         let id = UUID()
-        return await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                 if Task.isCancelled {
-                    continuation.resume(returning: false)
+                    continuation.resume(throwing: CancellationError())
                     return
                 }
                 waiters.append((id: id, continuation: continuation))
@@ -115,17 +112,21 @@ actor HeavyDecodeLimiter {
     private func cancelWaiter(id: UUID) {
         if let idx = waiters.firstIndex(where: { $0.id == id }) {
             let waiter = waiters.remove(at: idx)
-            waiter.continuation.resume(returning: false)
+            waiter.continuation.resume(throwing: CancellationError())
         }
     }
 
     func release() {
-        if !waiters.isEmpty {
+        activeCount = max(0, activeCount - 1)
+        pumpWaiters()
+    }
+
+    private func pumpWaiters() {
+        while activeCount < maxConcurrent && !waiters.isEmpty {
+            activeCount += 1
             let next = waiters.removeFirst()
             // Permit transfers directly to the resumed waiter; activeCount stays constant.
-            next.continuation.resume(returning: true)
-        } else {
-            activeCount = max(0, activeCount - 1)
+            next.continuation.resume()
         }
     }
 }

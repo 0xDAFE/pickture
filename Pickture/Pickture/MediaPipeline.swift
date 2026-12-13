@@ -15,8 +15,13 @@ actor ThumbnailQueueActor {
         let cancel: @Sendable () -> Void
     }
 
+    private struct ActiveTask {
+        let token: UUID
+        let task: Task<Void, Never>
+    }
+
     private var pendingQueue: [PendingRequest] = []
-    private var activeTasks: [String: (token: UUID, task: Task<Void, Never>)] = [:]
+    private var activeTasks: [String: ActiveTask] = [:]
 
     var pendingCount: Int {
         pendingQueue.count
@@ -86,7 +91,7 @@ actor ThumbnailQueueActor {
         }
     }
 
-    private func cancel(id: String, token: UUID) {
+    func cancel(id: String, token: UUID) {
         if let idx = pendingQueue.firstIndex(where: { $0.id == id && $0.token == token }) {
             let removed = pendingQueue.remove(at: idx)
             removed.cancel()
@@ -119,7 +124,7 @@ actor ThumbnailQueueActor {
                 await execute()
                 await self.workerDidFinish(id: itemID, token: token)
             }
-            activeTasks[itemID] = (token: token, task: workerTask)
+            activeTasks[itemID] = ActiveTask(token: token, task: workerTask)
         }
     }
 }
@@ -409,7 +414,6 @@ final class MediaPipeline {
             return inMemory
         }
         guard !Task.isCancelled else { return nil }
-
         let waiterID = UUID()
         let entryToken: UUID
         if let existing = inFlightPreviewTasks[key] {

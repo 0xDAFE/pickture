@@ -140,7 +140,7 @@ nonisolated enum SidecarCodec {
     // MARK: - Safe Disk I/O & Invalidation Helpers
 
     @concurrent
-    static func readData(from url: URL) async -> Data? {
+    static func readDataAsync(from url: URL) async -> Data? {
         await BlockingIOExecutor.run(qos: .userInitiated) {
             try? Data(contentsOf: url)
         }
@@ -227,11 +227,11 @@ nonisolated enum SidecarCodec {
                     existingData = nil
                     knownExists = false
                 } else {
-                    existingData = await readData(from: stdURL)
+                    existingData = await readDataAsync(from: stdURL)
                     knownExists = (existingData != nil)
                 }
             } else {
-                existingData = await readData(from: stdURL)
+                existingData = await readDataAsync(from: stdURL)
                 knownExists = (existingData != nil)
             }
 
@@ -298,13 +298,11 @@ nonisolated enum SidecarCodec {
             }
         }
 
-        var lastError = await attemptWrite(useReplacing: !initialExists)
-
-        if lastError == nil {
+        guard let initialError = await attemptWrite(useReplacing: !initialExists) else {
             return url
         }
 
-        let initialError = lastError!
+        var lastError: any Error = initialError
         if isRetryableWriteError(initialError) {
             // Bounded progressive backoff with .forReplacing for stale handles and transient SMB/network errors
             let retryDelays: [UInt64] = [100_000_000, 300_000_000]
@@ -312,18 +310,17 @@ nonisolated enum SidecarCodec {
                 guard !Task.isCancelled else { break }
                 try? await Task.sleep(nanoseconds: delay)
                 guard !Task.isCancelled else { break }
-                let retryError = await attemptWrite(useReplacing: true)
-                if retryError == nil {
+                guard let retryError = await attemptWrite(useReplacing: true) else {
                     return url
                 }
                 lastError = retryError
-                if let latestErr = retryError, !isRetryableWriteError(latestErr) {
+                if !isRetryableWriteError(retryError) {
                     break
                 }
             }
         }
 
-        throw lastError ?? initialError
+        throw lastError
     }
 
     static func hasPOSIXErrorCode(_ error: Error, code: Int) -> Bool {

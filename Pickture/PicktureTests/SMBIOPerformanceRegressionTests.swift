@@ -163,10 +163,10 @@ struct SMBIOPerformanceRegressionTests {
         let limiter = HeavyDecodeLimiter(maxConcurrent: 4)
         let clock = ContinuousClock()
         let elapsed = await clock.measure {
-            await withTaskGroup(of: Int.self) { group in
+            await withTaskGroup(of: Int?.self) { group in
                 for i in 0..<4 {
                     group.addTask {
-                        await limiter.withPermit {
+                        try? await limiter.withPermit {
                             await BlockingIOExecutor.run(qos: .userInitiated) {
                                 Thread.sleep(forTimeInterval: 0.1)
                                 return i
@@ -233,7 +233,7 @@ struct SMBIOPerformanceRegressionTests {
         let holderRelease = AsyncSignal()
 
         let holder = Task {
-            await limiter.withPermit {
+            try? await limiter.withPermit {
                 await holderStarted.signal()
                 await holderRelease.wait()
             }
@@ -242,7 +242,7 @@ struct SMBIOPerformanceRegressionTests {
         #expect(await limiter.currentActiveCount == 1)
 
         let waiter = Task {
-            await limiter.withPermit {
+            try? await limiter.withPermit {
                 return 99
             }
         }
@@ -574,16 +574,16 @@ struct SMBIOPerformanceRegressionTests {
         let cases: [StorageVolumeDetector.VolumeAttributes] = [
             .init(path: "/Users/alice/Photos", volumeIsLocal: true, volumeIsInternal: true, isUbiquitousItem: true),
             .init(path: "/Users/alice/Photos", volumeIsLocal: true, volumeIsInternal: true, isFileProviderItem: true),
-            .init(path: "/Volumes/Share", volumeIsLocal: true, statfsIsLocal: true, statfsFSTypeName: "lifs"),
-            .init(path: "/Volumes/Share", volumeIsLocal: true, statfsIsLocal: true, statfsFSTypeName: "cifs"),
-            .init(path: "/Volumes/Share", volumeIsLocal: true, statfsIsLocal: true, statfsFSTypeName: "webdavfs"),
-            .init(path: "/Volumes/RemoteSSH", volumeIsLocal: true, statfsIsLocal: true, statfsFSTypeName: "macfuse"),
-            .init(path: "/Volumes/RemoteSSH", volumeIsLocal: true, statfsIsLocal: true, statfsFSTypeName: "fuse-t"),
-            .init(path: "/Volumes/RemoteSSH", volumeIsLocal: true, statfsIsLocal: true, statfsFSTypeName: "sshfs")
+            .init(path: "/Volumes/Share", volumeIsLocal: true, volumeTypeName: "lifs"),
+            .init(path: "/Volumes/Share", volumeIsLocal: true, volumeTypeName: "cifs"),
+            .init(path: "/Volumes/Share", volumeIsLocal: true, volumeTypeName: "webdavfs"),
+            .init(path: "/Volumes/RemoteSSH", volumeIsLocal: true, volumeTypeName: "macfuse"),
+            .init(path: "/Volumes/RemoteSSH", volumeIsLocal: true, volumeTypeName: "fuse-t"),
+            .init(path: "/Volumes/RemoteSSH", volumeIsLocal: true, volumeTypeName: "sshfs")
         ]
 
         for attrs in cases {
-            #expect(StorageVolumeDetector.profile(for: attrs) == .networkShare, "Expected .networkShare for \(attrs.path) / \(attrs.statfsFSTypeName ?? "nil")")
+            #expect(StorageVolumeDetector.profile(for: attrs) == .networkShare, "Expected .networkShare for \(attrs.path) / \(attrs.volumeTypeName ?? "nil")")
         }
     }
 
@@ -711,7 +711,7 @@ struct SMBIOPerformanceRegressionTests {
         let permitHeld = AsyncSignal()
         let releasePermit = AsyncSignal()
         let blocker = Task {
-            await limiter.withPermit {
+            try? await limiter.withPermit {
                 await permitHeld.signal()
                 await releasePermit.wait()
             }

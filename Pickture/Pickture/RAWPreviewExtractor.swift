@@ -218,14 +218,10 @@ public nonisolated enum RAWPreviewExtractor {
 
     // MARK: - TIFF-Based (ARW, NEF, DNG, ORF, CR2, RW2)
 
-    private static func fileSize(for handle: FileHandle) -> UInt64 {
-        #if canImport(Darwin)
-        var st = stat()
-        if fstat(handle.fileDescriptor, &st) == 0, st.st_size >= 0 {
-            return UInt64(st.st_size)
-        }
-        #endif
-        return (try? handle.seekToEnd()) ?? 0
+    private static func fileSize(for url: URL, handle: FileHandle) -> UInt64 {
+        (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize.map(UInt64.init)
+            ?? (try? handle.seekToEnd())
+            ?? 0
     }
 
     private static func extractTIFFBased(
@@ -250,7 +246,7 @@ public nonisolated enum RAWPreviewExtractor {
 
         guard !isCancelled() else { return .matchedFormatNoPreview }
 
-        let size = fileSize(for: handle)
+        let size = fileSize(for: url, handle: handle)
 
         guard let parseResult = parseTIFFHeader(reader: reader, fileSize: size, isCancelled: isCancelled) else {
             return .matchedFormatNoPreview

@@ -110,7 +110,7 @@ struct SyncAndPrefetchPerformanceRegressionTests {
         DirectoryListingCache.shared.setContents([item.primaryFile.url, xmpURL], for: root)
 
         // Verify direct calls from @MainActor hop off MainActor via @concurrent + BlockingIOExecutor
-        let readResult = await SidecarCodec.readData(from: xmpURL)
+        let readResult = await SidecarCodec.readDataAsync(from: xmpURL)
         #expect(readResult == initialData)
 
         let writeResult = try await SidecarCodec.writeWithResult(

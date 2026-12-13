@@ -147,7 +147,7 @@ actor HydrationQueueActor {
         }
     }
 
-    private func cancel(id: String, token: UUID) {
+    func cancel(id: String, token: UUID) {
         if let idx = pendingQueue.firstIndex(where: { $0.id == id }) {
             if let wIdx = pendingQueue[idx].waiters.firstIndex(where: { $0.token == token }) {
                 let waiter = pendingQueue[idx].waiters.remove(at: wIdx)
@@ -745,7 +745,7 @@ final class MetadataSyncEngine {
         var diskCuration: CurationMetadata? = nil
         var diskDigest = ""
 
-        if let readURL, let data = await SidecarCodec.readData(from: readURL) {
+        if let readURL, let data = await SidecarCodec.readDataAsync(from: readURL) {
             existingReadData = data
             diskDigest = SidecarCodec.computeDigest(for: data)
             if let parsed = try? SidecarCodec.parse(data: data) {
@@ -852,7 +852,7 @@ final class MetadataSyncEngine {
     static func readRemoteSnapshot(for item: MediaItem, resolvedMetadata: CurationMetadata) async -> BaseSnapshot {
         let readURL = await SidecarCodec.resolveSidecarReadURL(for: item)
         let diskData: Data
-        if let readURL, let data = await SidecarCodec.readData(from: readURL) {
+        if let readURL, let data = await SidecarCodec.readDataAsync(from: readURL) {
             diskData = data
         } else {
             diskData = Data()
@@ -1050,7 +1050,7 @@ final class MetadataSyncEngine {
         guard let sidecarURL else {
             return .none
         }
-        guard let data = await SidecarCodec.readData(from: sidecarURL) else {
+        guard let data: Data = await SidecarCodec.readDataAsync(from: sidecarURL) else {
             return .none
         }
 

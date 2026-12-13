@@ -25,6 +25,9 @@ struct MediaGridCellView: View, Equatable {
     @State private var isLoadingThumbnail = false
     @State private var isHovered = false
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @ScaledMetric(relativeTo: .caption) private var scaledDeckReference: CGFloat = 48.0
 
     var thumbnailTaskKey: String {
         "\(item.id)-\(previewSource.rawValue)-\(cacheGeneration)"
@@ -44,6 +47,11 @@ struct MediaGridCellView: View, Equatable {
             displayedThumbnail: displayedThumbnail,
             mediaKind: item.kind
         )
+    }
+
+    private var effectiveMetadataDeckHeight: CGFloat {
+        let scale = scaledDeckReference / 48.0
+        return metadataDeckHeight * scale
     }
 
     private var floatingDropShadowColor: Color {
@@ -66,19 +74,77 @@ struct MediaGridCellView: View, Equatable {
         platformFillColor(opacity: 0.5)
     }
 
+    private var nextColorLabel: ColorLabel {
+        let all = ColorLabel.allCases
+        guard let idx = all.firstIndex(of: curation.colorLabel) else {
+            return .red
+        }
+        return all[(idx + 1) % all.count]
+    }
+
     var body: some View {
-        Button(action: {
+        cellButton
+            .onHover { hovering in
+                if reduceMotion {
+                    isHovered = hovering
+                } else {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        isHovered = hovering
+                    }
+                }
+            }
+            .simultaneousGesture(
+                TapGesture(count: 2).onEnded {
+                    onDoubleClick?()
+                }
+            )
+            .contextMenu {
+                contextMenuContent
+            }
+            .modifier(
+                MediaGridCellAccessibilityModifier(
+                    summary: item.accessibilitySummary(curation: curation, syncState: syncState),
+                    isSelected: isSelected,
+                    isConflicted: syncState == .conflicted,
+                    nextColorLabel: nextColorLabel,
+                    onPrimaryAction: {
+                        if syncState == .conflicted {
+                            onResolveConflict?()
+                        } else {
+                            onSelect?()
+                        }
+                    },
+                    onDoubleClick: onDoubleClick,
+                    onResolveConflict: onResolveConflict,
+                    onCurationAction: onCurationAction
+                )
+            )
+            .task(id: thumbnailTaskKey) {
+                await runThumbnailLoadTask()
+            }
+            .task(id: shouldHydrate) {
+                if shouldHydrate {
+                    await hydrateMetadata?()
+                }
+            }
+            .onDisappear {
+                thumbnailImage = nil
+            }
+    }
+
+    private var cellButton: some View {
+        Button {
             if syncState == .conflicted {
                 onResolveConflict?()
             } else {
                 onSelect?()
             }
-        }) {
+        } label: {
             VStack(alignment: .leading, spacing: 6) {
                 // Tier 1: Image Stage (upper zone with fixed maximum height & uniform baseline shelf)
                 imageStageView
 
-                // Tier 2: Metadata Deck (pinned fixed height with middle-truncated filename & toolbar)
+                // Tier 2: Metadata Deck (pinned minimum height with middle-truncated filename & toolbar)
                 metadataDeckView
             }
             .padding(6)
@@ -93,43 +159,21 @@ struct MediaGridCellView: View, Equatable {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .onHover { hovering in
-            withAnimation(.easeInOut(duration: 0.15)) {
-                isHovered = hovering
+    }
+
+    private func runThumbnailLoadTask() async {
+        guard let loadThumbnail else { return }
+        isLoadingThumbnail = true
+        defer { isLoadingThumbnail = false }
+        if let decoded = await loadThumbnail() {
+            if !Task.isCancelled {
+                thumbnailImage = decoded
+                onThumbnailLoaded?(decoded)
             }
-        }
-        .simultaneousGesture(
-            TapGesture(count: 2).onEnded {
-                onDoubleClick?()
+        } else {
+            if !Task.isCancelled {
+                thumbnailImage = nil
             }
-        )
-        .contextMenu {
-            contextMenuContent
-        }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(item.displayFileName), \(item.mediaTypeBadge)\(item.isMediaPair ? ", RAW+JPG pair" : ""), \(curation.starRating.value) stars, \(curation.pickFlag.rawValue), sync: \(syncState.rawValue)")
-        .task(id: thumbnailTaskKey) {
-            guard let loadThumbnail else { return }
-            isLoadingThumbnail = true
-            defer { isLoadingThumbnail = false }
-            if let decoded = await loadThumbnail() {
-                if !Task.isCancelled {
-                    thumbnailImage = decoded
-                    onThumbnailLoaded?(decoded)
-                }
-            } else {
-                if !Task.isCancelled {
-                    thumbnailImage = nil
-                }
-            }
-        }
-        .task(id: shouldHydrate) {
-            if shouldHydrate {
-                await hydrateMetadata?()
-            }
-        }
-        .onDisappear {
-            thumbnailImage = nil
         }
     }
 
@@ -220,7 +264,7 @@ struct MediaGridCellView: View, Equatable {
     @ViewBuilder
     private var formatBadgeView: some View {
         if item.isMediaPair {
-            Text("RAW+JPG")
+            Text(item.badgeText)
                 .font(.caption2.weight(.bold))
                 .padding(.horizontal, 6)
                 .padding(.vertical, 3)
@@ -239,7 +283,7 @@ struct MediaGridCellView: View, Equatable {
     @ViewBuilder
     private var videoBadgeView: some View {
         Image(systemName: "play.fill")
-            .font(.system(size: 8, weight: .bold))
+            .font(.caption2.weight(.bold))
             .padding(.horizontal, 6)
             .padding(.vertical, 4)
             .background(.black.opacity(0.7), in: Capsule())
@@ -261,7 +305,7 @@ struct MediaGridCellView: View, Equatable {
                     .foregroundStyle(.white)
             }
             .buttonStyle(.plain)
-            .help("Click to resolve 3-way conflict")
+            .help("Resolve metadata conflict")
 
         case .pendingWrite:
             Label("Pending", systemImage: "arrow.triangle.2.circlepath")
@@ -294,10 +338,10 @@ struct MediaGridCellView: View, Equatable {
 
     @ViewBuilder
     private var metadataDeckView: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            // Row 1: Filename with middle truncation (and optional relative directory path in recursive SubfolderMode)
+        VStack(alignment: .center, spacing: 4) {
+            // Row 1: Centered basename with middle truncation (and optional relative directory path in recursive SubfolderMode)
             HStack(spacing: 4) {
-                Text(item.displayFileName)
+                Text(item.baseName)
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
@@ -311,11 +355,12 @@ struct MediaGridCellView: View, Equatable {
                         .truncationMode(.head)
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .center)
 
             // Row 2: Interactive curation toolbar
             curationToolbarView
         }
-        .frame(height: metadataDeckHeight, alignment: .top)
+        .frame(minHeight: effectiveMetadataDeckHeight, alignment: .top)
         .padding(.horizontal, 2)
     }
 
@@ -327,8 +372,12 @@ struct MediaGridCellView: View, Equatable {
                 onCurationAction?(.pickFlag(next))
             } label: {
                 Image(systemName: curation.pickFlag == .picked ? "flag.fill" : "flag")
-                    .font(.system(size: 11))
+                    .font(.caption.weight(.medium))
                     .foregroundStyle(curation.pickFlag == .picked ? .green : .secondary)
+                    #if !os(macOS)
+                    .frame(minWidth: 32, minHeight: 36)
+                    .contentShape(Rectangle())
+                    #endif
             }
             .buttonStyle(.plain)
             .help("Flag as Picked")
@@ -338,76 +387,150 @@ struct MediaGridCellView: View, Equatable {
                 onCurationAction?(.pickFlag(next))
             } label: {
                 Image(systemName: curation.pickFlag == .rejected ? "xmark.circle.fill" : "xmark.circle")
-                    .font(.system(size: 11))
+                    .font(.caption.weight(.medium))
                     .foregroundStyle(curation.pickFlag == .rejected ? .red : .secondary)
+                    #if !os(macOS)
+                    .frame(minWidth: 32, minHeight: 36)
+                    .contentShape(Rectangle())
+                    #endif
             }
             .buttonStyle(.plain)
             .help("Mark as Rejected")
 
-            Spacer()
+            Spacer(minLength: 2)
 
-            // 1-5 Star Ratings
-            HStack(spacing: 1) {
-                ForEach(1...5, id: \.self) { star in
-                    Button {
-                        let newRating: StarRating = (curation.starRating.value == star) ? StarRating(0) : StarRating(star)
-                        onCurationAction?(.starRating(newRating))
-                    } label: {
-                        Image(systemName: star <= curation.starRating.value ? "star.fill" : "star")
-                            .font(.system(size: 10))
-                            .foregroundStyle(star <= curation.starRating.value ? .yellow : .secondary.opacity(0.5))
-                    }
-                    .buttonStyle(.plain)
-                }
+            // Star Ratings
+            #if os(macOS)
+            inlineStarButtons(hitTargetMinHeight: nil)
+            #else
+            if horizontalSizeClass == .compact {
+                compactTouchStarMenu
+            } else {
+                inlineStarButtons(hitTargetMinHeight: 36)
             }
+            #endif
 
-            Spacer()
+            Spacer(minLength: 2)
 
             // Color label menu
-            Menu {
-                ForEach(ColorLabel.allCases, id: \.self) { label in
-                    Button {
-                        onCurationAction?(.colorLabel(label))
-                    } label: {
-                        HStack {
-                            Circle()
-                                .fill(label.displayColor)
-                                .frame(width: 8, height: 8)
-                            Text(label.rawValue.capitalized)
-                            if curation.colorLabel == label {
-                                Image(systemName: "checkmark")
-                            }
+            colorLabelMenu
+        }
+        .padding(.top, 2)
+    }
+
+    private func inlineStarButtons(hitTargetMinHeight: CGFloat?) -> some View {
+        HStack(spacing: hitTargetMinHeight == nil ? 1 : 2) {
+            ForEach(1...5, id: \.self) { star in
+                Button {
+                    let newRating: StarRating = (curation.starRating.value == star) ? StarRating(0) : StarRating(star)
+                    onCurationAction?(.starRating(newRating))
+                } label: {
+                    Image(systemName: star <= curation.starRating.value ? "star.fill" : "star")
+                        .font(.caption2)
+                        .foregroundStyle(star <= curation.starRating.value ? .yellow : .secondary.opacity(0.5))
+                        .frame(minHeight: hitTargetMinHeight)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private var compactTouchStarMenu: some View {
+        Menu {
+            Button("0 Stars (Unrated)") { onCurationAction?(.starRating(0)) }
+            ForEach(1...5, id: \.self) { rating in
+                Button {
+                    onCurationAction?(.starRating(StarRating(rating)))
+                } label: {
+                    HStack {
+                        Text("\(rating) Star\(rating == 1 ? "" : "s")")
+                        if curation.starRating.value == rating {
+                            Image(systemName: "checkmark")
                         }
                     }
                 }
-            } label: {
-                Circle()
-                    .fill(curation.colorLabel == .none ? Color.secondary.opacity(0.3) : curation.colorLabel.displayColor)
-                    .frame(width: 9, height: 9)
             }
-            .buttonStyle(.plain)
-            .help("Assign ColorLabel")
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: curation.starRating.value > 0 ? "star.fill" : "star")
+                    .font(.caption2)
+                    .foregroundStyle(curation.starRating.value > 0 ? .yellow : .secondary)
+                if curation.starRating.value > 0 {
+                    Text("\(curation.starRating.value)")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.primary)
+                }
+            }
+            .padding(.horizontal, 6)
+            .frame(minWidth: 38, minHeight: 36)
+            .contentShape(Rectangle())
         }
-        .padding(.top, 2)
+        .help("Set Star Rating")
+    }
+
+    private var colorLabelMenu: some View {
+        Menu {
+            ForEach(ColorLabel.allCases, id: \.self) { label in
+                Button {
+                    onCurationAction?(.colorLabel(label))
+                } label: {
+                    HStack {
+                        if label == .none {
+                            Image(systemName: "tag")
+                        } else {
+                            Circle()
+                                .fill(label.displayColor)
+                                .frame(width: 8, height: 8)
+                        }
+                        Text(label.displayName)
+                        if curation.colorLabel == label {
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
+            }
+        } label: {
+            colorLabelIndicator
+                #if !os(macOS)
+                .frame(minWidth: 32, minHeight: 36)
+                .contentShape(Rectangle())
+                #endif
+        }
+        #if os(macOS)
+        .buttonStyle(.plain)
+        #endif
+        .help("Assign Color Label")
+    }
+
+    private var colorLabelIndicator: some View {
+        ColorLabelIndicatorView(label: curation.colorLabel, diameter: 10, showEmptyAsTagIcon: true, strokeColor: .primary.opacity(0.25))
     }
 
     // MARK: - Context Menu
 
     @ViewBuilder
     private var contextMenuContent: some View {
+        Button {
+            onDoubleClick?()
+        } label: {
+            Label("Inspect in Filmstrip", systemImage: "rectangle.split.3x1")
+        }
+
         if syncState == .conflicted {
             Button {
                 onResolveConflict?()
             } label: {
                 Label("Resolve Conflict…", systemImage: "exclamationmark.triangle.fill")
             }
-            Divider()
         }
+
+        Divider()
 
         Menu("Star Rating") {
             Button("0 Stars (Unrated)") { onCurationAction?(.starRating(0)) }
             ForEach(1...5, id: \.self) { rating in
-                Button("\(rating) Stars") { onCurationAction?(.starRating(StarRating(rating))) }
+                Button("\(rating) Star\(rating == 1 ? "" : "s")") { onCurationAction?(.starRating(StarRating(rating))) }
             }
         }
 
@@ -419,8 +542,105 @@ struct MediaGridCellView: View, Equatable {
 
         Menu("Color Label") {
             ForEach(ColorLabel.allCases, id: \.self) { label in
-                Button(label.rawValue.capitalized) { onCurationAction?(.colorLabel(label)) }
+                Button(label.displayName) { onCurationAction?(.colorLabel(label)) }
             }
+        }
+    }
+}
+
+private struct MediaGridCellAccessibilityModifier: ViewModifier {
+    let summary: String
+    let isSelected: Bool
+    let isConflicted: Bool
+    let nextColorLabel: ColorLabel
+    let onPrimaryAction: (() -> Void)?
+    let onDoubleClick: (() -> Void)?
+    let onResolveConflict: (() -> Void)?
+    let onCurationAction: ((CurationAction) -> Void)?
+
+    func body(content: Content) -> some View {
+        content
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(summary)
+            .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+            .accessibilityHint(
+                isConflicted
+                    ? "Resolves metadata conflict"
+                    : "Selects item. Double-tap or use actions to inspect in Filmstrip."
+            )
+            .accessibilityAction {
+                onPrimaryAction?()
+            }
+            .accessibilityAction(named: "Inspect in Filmstrip") {
+                onDoubleClick?()
+            }
+            .modifier(MediaGridCellCurationActionsModifier(
+                nextColorLabel: nextColorLabel,
+                onCurationAction: onCurationAction
+            ))
+            .modifier(MediaGridCellStarActionsModifier(onCurationAction: onCurationAction))
+            .modifier(ConflictAccessibilityActionModifier(isConflicted: isConflicted, onResolve: onResolveConflict))
+    }
+}
+
+private struct MediaGridCellCurationActionsModifier: ViewModifier {
+    let nextColorLabel: ColorLabel
+    let onCurationAction: ((CurationAction) -> Void)?
+
+    func body(content: Content) -> some View {
+        content
+            .accessibilityAction(named: "Flag as Picked") {
+                onCurationAction?(.pickFlag(.picked))
+            }
+            .accessibilityAction(named: "Mark as Rejected") {
+                onCurationAction?(.pickFlag(.rejected))
+            }
+            .accessibilityAction(named: "Unflag") {
+                onCurationAction?(.pickFlag(.unflagged))
+            }
+            .accessibilityAction(named: "Set Color Label to \(nextColorLabel.displayName)") {
+                onCurationAction?(.colorLabel(nextColorLabel))
+            }
+    }
+}
+
+private struct MediaGridCellStarActionsModifier: ViewModifier {
+    let onCurationAction: ((CurationAction) -> Void)?
+
+    func body(content: Content) -> some View {
+        content
+            .accessibilityAction(named: "Clear Star Rating") {
+                onCurationAction?(.starRating(0))
+            }
+            .accessibilityAction(named: "Rate 1 Star") {
+                onCurationAction?(.starRating(1))
+            }
+            .accessibilityAction(named: "Rate 2 Stars") {
+                onCurationAction?(.starRating(2))
+            }
+            .accessibilityAction(named: "Rate 3 Stars") {
+                onCurationAction?(.starRating(3))
+            }
+            .accessibilityAction(named: "Rate 4 Stars") {
+                onCurationAction?(.starRating(4))
+            }
+            .accessibilityAction(named: "Rate 5 Stars") {
+                onCurationAction?(.starRating(5))
+            }
+    }
+}
+
+private struct ConflictAccessibilityActionModifier: ViewModifier {
+    let isConflicted: Bool
+    let onResolve: (() -> Void)?
+
+    func body(content: Content) -> some View {
+        if isConflicted {
+            content.accessibilityAction(named: "Resolve Conflict") {
+                onResolve?()
+            }
+        } else {
+            content
         }
     }
 }

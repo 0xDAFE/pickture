@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 import SQLite3
 
 nonisolated private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
@@ -11,6 +12,7 @@ nonisolated private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destruc
 ///   pointers are guarded by an internal `NSLock`. This eliminates statement recompilation churn on every query
 ///   and guarantees thread-safe statement reuse and resets across concurrent callers.
 nonisolated final class SQLiteMediaCacheIndex: @unchecked Sendable {
+    private static let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "com.pickture", category: "cache")
     private var db: OpaquePointer?
     let databaseURL: URL
     private let lock = NSLock()
@@ -36,7 +38,7 @@ nonisolated final class SQLiteMediaCacheIndex: @unchecked Sendable {
 
         if sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil) != SQLITE_OK {
             let errorMsg = db.flatMap { String(cString: sqlite3_errmsg($0)) } ?? "Unknown error"
-            print("Failed to open SQLite cache index at \(path): \(errorMsg)")
+            Self.logger.error("Failed to open SQLite cache index at \(path, privacy: .public): \(errorMsg, privacy: .public)")
         }
 
         execute("PRAGMA journal_mode = WAL;")
@@ -164,7 +166,7 @@ nonisolated final class SQLiteMediaCacheIndex: @unchecked Sendable {
         guard let db else { return }
         if sqlite3_prepare_v2(db, sql, -1, &dest, nil) != SQLITE_OK {
             let msg = String(cString: sqlite3_errmsg(db))
-            print("SQLite prepare error for [\(sql)]: \(msg)")
+            Self.logger.error("SQLite prepare error for [\(sql, privacy: .public)]: \(msg, privacy: .public)")
         }
     }
 
@@ -210,7 +212,8 @@ nonisolated final class SQLiteMediaCacheIndex: @unchecked Sendable {
         var errorMessage: UnsafeMutablePointer<CChar>?
         if sqlite3_exec(db, sql, nil, nil, &errorMessage) != SQLITE_OK {
             if let errorMessage {
-                print("SQLite exec error (\(sql)): \(String(cString: errorMessage))")
+                let message = String(cString: errorMessage)
+                Self.logger.error("SQLite exec error (\(sql, privacy: .public)): \(message, privacy: .public)")
                 sqlite3_free(errorMessage)
             }
         }
@@ -267,7 +270,8 @@ nonisolated final class SQLiteMediaCacheIndex: @unchecked Sendable {
         }
 
         if sqlite3_step(stmt) == SQLITE_ROW {
-            let fileName = String(cString: sqlite3_column_text(stmt, 0))
+            guard let fileNamePtr = sqlite3_column_text(stmt, 0) else { return nil }
+            let fileName = String(cString: fileNamePtr)
             let byteSize = sqlite3_column_int64(stmt, 1)
             let lastAccessedAt = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 2))
             let accessSequence = UInt64(sqlite3_column_int64(stmt, 3))
@@ -441,8 +445,12 @@ nonisolated final class SQLiteMediaCacheIndex: @unchecked Sendable {
 
         var entries: [MediaCacheEntry] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
-            let key = String(cString: sqlite3_column_text(stmt, 0))
-            let fileName = String(cString: sqlite3_column_text(stmt, 1))
+            guard let keyPtr = sqlite3_column_text(stmt, 0),
+                  let fileNamePtr = sqlite3_column_text(stmt, 1) else {
+                continue
+            }
+            let key = String(cString: keyPtr)
+            let fileName = String(cString: fileNamePtr)
             let byteSize = sqlite3_column_int64(stmt, 2)
             let lastAccessedAt = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 3))
             let accessSequence = UInt64(sqlite3_column_int64(stmt, 4))
@@ -480,8 +488,9 @@ nonisolated final class SQLiteMediaCacheIndex: @unchecked Sendable {
 
         var fileNames: [String] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
-            let fileName = String(cString: sqlite3_column_text(stmt, 0))
-            fileNames.append(fileName)
+            if let fileNamePtr = sqlite3_column_text(stmt, 0) {
+                fileNames.append(String(cString: fileNamePtr))
+            }
         }
         return fileNames
     }

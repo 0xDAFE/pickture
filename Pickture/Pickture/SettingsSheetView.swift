@@ -6,7 +6,6 @@ struct SettingsSheetView: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        @Bindable var session = session
         NavigationStack {
             Form {
                 Section {
@@ -31,7 +30,7 @@ struct SettingsSheetView: View {
                             in: 250.0...(20.0 * 1_024.0),
                             step: 250.0
                         ) {
-                            Text("MediaCache Quota")
+                            Text("Cache Size Limit")
                         } minimumValueLabel: {
                             Text("250 MB")
                                 .font(.caption2)
@@ -39,17 +38,32 @@ struct SettingsSheetView: View {
                             Text("20 GB")
                                 .font(.caption2)
                         }
+                        .accessibilityValue(session.formattedCacheLimit)
+                        .accessibilityHint("Adjusts cache limit from 250 megabytes to 20 gigabytes")
 
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
-                                ForEach(MediaCache.quotaPresetsBytes, id: \.bytes) { preset in
-                                    Button(preset.label) {
-                                        session.setUserConfiguredCacheSizeLimitBytes(preset.bytes)
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .tint(session.cacheSizeLimitBytes == preset.bytes ? .accentColor : .secondary)
-                                    .controlSize(.small)
+                        LazyVGrid(
+                            columns: [GridItem(.adaptive(minimum: 74), spacing: 8)],
+                            spacing: 8
+                        ) {
+                            ForEach(MediaCache.quotaPresetsBytes, id: \.bytes) { preset in
+                                Button {
+                                    session.setUserConfiguredCacheSizeLimitBytes(preset.bytes)
+                                } label: {
+                                    Text(preset.label)
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.85)
+                                        .frame(maxWidth: .infinity)
                                 }
+                                .buttonStyle(.bordered)
+                                .tint(session.cacheSizeLimitBytes == preset.bytes ? .accentColor : .secondary)
+                                #if os(iOS)
+                                .controlSize(.small)
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
+                                #else
+                                .controlSize(.small)
+                                #endif
+                                .accessibilityAddTraits(session.cacheSizeLimitBytes == preset.bytes ? .isSelected : [])
                             }
                         }
                     }
@@ -62,9 +76,9 @@ struct SettingsSheetView: View {
                         Label("Clear Cache", systemImage: "trash")
                     }
                 } header: {
-                    Text("MediaCache (Thumbnails & Previews)")
+                    Text("Thumbnail & Preview Cache")
                 } footer: {
-                    Text("MediaCache evicts least-recently-used thumbnails automatically when usage exceeds your configured byte quota (250 MB – 20 GB). Clearing MediaCache never deletes unsynchronized ratings or pending sidecar writes in MetadataSyncStore.")
+                    Text("Oldest cached thumbnails are removed automatically when usage exceeds your limit (250 MB – 20 GB). Clearing the cache never deletes your ratings, flags, or unsynced changes.")
                 }
 
                 Section {
@@ -74,15 +88,15 @@ struct SettingsSheetView: View {
                         }
                     }
 
-                    Toggle("Border Tap Navigation", isOn: $session.isBorderTapNavigationEnabled)
+                    Toggle("Edge Tap Navigation", isOn: $session.isBorderTapNavigationEnabled)
                 } header: {
                     Text("Filmstrip & Touch")
                 } footer: {
-                    Text("When Border Tap Navigation is enabled, tapping within the left or right outer border zones (min(width * 0.12, 64pt)) navigates to the previous or next item. Disable to prevent accidental navigation from hand/thumb grip.")
+                    Text("When enabled, tapping the left or right edge of a photo navigates to the previous or next item. Turn off to avoid accidental taps while holding your device.")
                 }
 
                 Section {
-                    Toggle("SwipeMode Culling", isOn: $session.isSwipeModeEnabled)
+                    Toggle("Swipe Culling", isOn: $session.isSwipeModeEnabled)
 
                     NavigationLink {
                         SwipeActionDetailEditorView(
@@ -116,9 +130,9 @@ struct SettingsSheetView: View {
                         }
                     }
                 } header: {
-                    Text("SwipeMode Culling")
+                    Text("Swipe Culling")
                 } footer: {
-                    Text("Swipe left or right on the central canvas in Filmstrip View to rapidly execute single or compound curation actions (e.g. Picked + 5 Stars or Rejected + Red Label) with auto-advancement. Pinch to zoom (1x – 4x) remains active; panning when zoomed will not trigger a swipe. Undo anytime with ⌘Z.")
+                    Text("Swipe left or right on the central view in Filmstrip View to quickly apply single or combined ratings, flags, and color labels with auto-advance. Pinch to zoom (1x – 4x) remains active; panning when zoomed will not trigger a swipe. Undo anytime with ⌘Z.")
                 }
 
                 Section {
@@ -136,12 +150,13 @@ struct SettingsSheetView: View {
                 }
 
                 Section("Preview & Discovery Defaults") {
-                    Picker("Default PreviewSource", selection: $session.previewSource) {
-                        Text("Prefer Raster (JPEG/HEIC)").tag(PreviewSource.preferRaster)
-                        Text("Prefer RAW Embedded Preview").tag(PreviewSource.preferRAW)
+                    Picker("Default Preview Source", selection: $session.previewSource) {
+                        ForEach(PreviewSource.allCases, id: \.self) { source in
+                            Text(source.displayName).tag(source)
+                        }
                     }
 
-                    Toggle("Subfolder Mode", isOn: $session.isRecursiveSubfolderMode)
+                    Toggle("Include Subfolders", isOn: $session.isRecursiveSubfolderMode)
                 }
 
                 Section {
@@ -154,16 +169,17 @@ struct SettingsSheetView: View {
                             }
                         }
                     } label: {
-                        Label("Reset Metadata Sync Store", systemImage: "arrow.counterclockwise")
+                        Label("Reset Local Sync Database", systemImage: "arrow.counterclockwise")
                     }
                 } header: {
                     Text("Advanced / Troubleshooting")
                 } footer: {
-                    Text("Purges the internal SQLite metadata sync database without deleting sidecars (.xmp) or media files on disk. If unwritten mutations exist, a confirmation warning will be shown.")
+                    Text("Clears Pickture's local sync journal without deleting your media files or .xmp sidecars on disk. If unsaved changes have not yet synced to sidecars, a confirmation warning will be shown.")
                 }
             }
             .formStyle(.grouped)
             .navigationTitle("Pickture Settings")
+            .sensoryFeedback(.selection, trigger: session.cacheSizeLimitBytes)
             .toolbar {
                 if showsDismissButton {
                     ToolbarItem(placement: .confirmationAction) {
@@ -174,11 +190,11 @@ struct SettingsSheetView: View {
                 }
             }
             .confirmationDialog(
-                "Reset Metadata Sync Store?",
+                "Reset Local Sync Database?",
                 isPresented: $session.isResetSyncStoreAlertPresented,
                 titleVisibility: .visible
             ) {
-                Button("Reset Sync Store", role: .destructive) {
+                Button("Reset Sync Database", role: .destructive) {
                     session.isResetSyncStoreAlertPresented = false
                     Task {
                         await session.resetMetadataSyncStore()
@@ -188,10 +204,12 @@ struct SettingsSheetView: View {
                     session.isResetSyncStoreAlertPresented = false
                 }
             } message: {
-                Text("You have \(session.pendingWritesCount) unwritten rating(s) or flag(s) that have not yet synced to sidecars. Resetting will discard these unwritten changes.")
+                Text("You have \(session.pendingWritesCount) unsynced rating(s) or flag(s) that have not yet been written to .xmp sidecars. Resetting will discard these unsynced changes.")
             }
         }
-        .frame(minWidth: 440, minHeight: 380)
+        #if os(macOS)
+        .frame(minWidth: 480, idealWidth: 540, minHeight: 480)
+        #endif
     }
 }
 
@@ -299,6 +317,8 @@ struct SwipeActionDetailEditorView: View {
                     Spacer()
                     SwipeActionBadgeView(action: action, direction: direction)
                         .scaleEffect(0.8)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel("Preview: \(direction == .right ? "Swipe Right" : "Swipe Left") applies \(action.displayName)")
                 }
             }
 
@@ -334,37 +354,52 @@ struct SwipeActionDetailEditorView: View {
 
             Section("Attributes (Combine for Compound Action)") {
                 Picker("Pick Flag", selection: pickFlagBinding) {
-                    Text("-- (Unchanged)").tag(PickFlagSelection.unchanged)
+                    Text("Unchanged").tag(PickFlagSelection.unchanged)
                     Text("Picked (P)").tag(PickFlagSelection.flag(.picked))
                     Text("Rejected (X)").tag(PickFlagSelection.flag(.rejected))
                     Text("Unflagged (U)").tag(PickFlagSelection.flag(.unflagged))
                 }
 
                 Picker("Star Rating", selection: starRatingBinding) {
-                    Text("-- (Unchanged)").tag(StarRatingSelection.unchanged)
+                    Text("Unchanged").tag(StarRatingSelection.unchanged)
                     Text("0 Stars (Unrated)").tag(StarRatingSelection.rating(0))
                     ForEach(1...5, id: \.self) { star in
                         Text("\(star) Star\(star == 1 ? "" : "s")").tag(StarRatingSelection.rating(star))
                     }
                 }
 
-                Picker("Color Label", selection: colorLabelBinding) {
-                    Text("-- (Unchanged)").tag(ColorLabelSelection.unchanged)
-                    Text("Clear Color (None)").tag(ColorLabelSelection.color(.none))
-                    ForEach(ColorLabel.allCases.filter { $0 != .none }, id: \.self) { label in
-                        HStack {
-                            Circle()
-                                .fill(label.displayColor)
-                                .frame(width: 10, height: 10)
-                            Text(label.rawValue.capitalized)
+                LabeledContent("Color Label") {
+                    HStack(spacing: 8) {
+                        if let selectedColor = action.colorLabelValue, selectedColor != .none {
+                            colorLabelIndicator(for: selectedColor)
                         }
-                        .tag(ColorLabelSelection.color(label))
+
+                        Picker("Color Label", selection: colorLabelBinding) {
+                            Text("Unchanged").tag(ColorLabelSelection.unchanged)
+                            Text("Clear Color (None)").tag(ColorLabelSelection.color(.none))
+                            ForEach(ColorLabel.allCases.filter { $0 != .none }, id: \.self) { label in
+                                Text(label.displayName)
+                                    .tag(ColorLabelSelection.color(label))
+                            }
+                        }
+                        .labelsHidden()
                     }
                 }
             }
         }
         .formStyle(.grouped)
         .navigationTitle(title)
+        .sensoryFeedback(.selection, trigger: action)
+    }
+
+    @ViewBuilder
+    private func colorLabelIndicator(for label: ColorLabel) -> some View {
+        ColorLabelIndicatorView(
+            label: label,
+            diameter: 12,
+            showEmptyAsTagIcon: false,
+            strokeColor: .primary.opacity(0.25),
+            showMonogramInline: true
+        )
     }
 }
-

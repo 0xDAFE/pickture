@@ -97,7 +97,7 @@ struct CullingSessionDiscoveryAndCacheTests {
             $0.baseName.uppercased() == "DSC0020" && $0.relativeDirectoryPath == "Day1"
         })
         #expect(day1Pair.isMediaPair == true)
-        #expect(day1Pair.badgeText == "RAW+JPG")
+        #expect(day1Pair.badgeText == "RAW+HEIC")
 
         let day2Standalone = try #require(session.items.first {
             $0.baseName.uppercased() == "DSC0020" && $0.relativeDirectoryPath == "Day2/Nested"
@@ -484,7 +484,7 @@ struct CullingSessionDiscoveryAndCacheTests {
         await withTaskGroup(of: Void.self) { group in
             for _ in 0..<8 {
                 group.addTask {
-                    await limiter.withPermit {
+                    try? await limiter.withPermit {
                         await peakCounter.increment()
                         try? await Task.sleep(nanoseconds: 20_000_000)
                         await peakCounter.decrement()
@@ -565,6 +565,198 @@ struct CullingSessionDiscoveryAndCacheTests {
         // LIFO order: item3 was enqueued last, so it must execute before item1
         let order = await orderTracker.order
         #expect(order == ["item3", "item1"])
+    }
+
+    @Test("HeavyDecodeLimiter throws CancellationError when cancelled while waiting and preserves permit accounting")
+    func heavyDecodeLimiterCancellationSafety() async throws {
+        let limiter = HeavyDecodeLimiter(maxConcurrent: 1)
+        let blockerStarted = AsyncSignal()
+        let blockerRelease = AsyncSignal()
+        let waiterExecuted = ExecutionFlag()
+
+        let holderTask = Task {
+            try await limiter.withPermit {
+                await blockerStarted.signal()
+                await blockerRelease.wait()
+                return "holder"
+            }
+        }
+        await blockerStarted.wait()
+        #expect(await limiter.currentActiveCount == 1)
+
+        // Start a second task that must wait for a permit, then cancel it before it acquires
+        let cancelledWaiterTask = Task { () -> Int in
+            try await limiter.withPermit {
+                await waiterExecuted.markExecuted()
+                return 42
+            }
+        }
+        while await limiter.pendingWaitersCount < 1 {
+            await Task.yield()
+        }
+
+        cancelledWaiterTask.cancel()
+        var threwCancellation = false
+        do {
+            _ = try await cancelledWaiterTask.value
+        } catch is CancellationError {
+            threwCancellation = true
+        }
+        #expect(threwCancellation)
+        #expect(await waiterExecuted.didExecute == false)
+        // Permit count must still be 1 (holder still holds the single permit; cancelled waiter did not call release)
+        #expect(await limiter.currentActiveCount == 1)
+
+        // Pre-cancelled task entering withPermit must also throw CancellationError without running operation
+        let preCancelledTask = Task { () -> Int in
+            try await Task.sleep(nanoseconds: 1_000_000)
+            return try await limiter.withPermit {
+                await waiterExecuted.markExecuted()
+                return 7
+            }
+        }
+        preCancelledTask.cancel()
+        var preCancelledThrew = false
+        do {
+            _ = try await preCancelledTask.value
+        } catch is CancellationError {
+            preCancelledThrew = true
+        }
+        #expect(preCancelledThrew)
+        #expect(await waiterExecuted.didExecute == false)
+        #expect(await limiter.currentActiveCount == 1)
+
+        // Release holder and verify permits return cleanly to 0 and subsequent work succeeds
+        await blockerRelease.signal()
+        _ = try await holderTask.value
+        #expect(await limiter.currentActiveCount == 0)
+
+        let nextValue = try await limiter.withPermit { 99 }
+        #expect(nextValue == 99)
+        #expect(await limiter.currentActiveCount == 0)
+    }
+
+    @Test("ThumbnailQueueActor token-scoped cancel does not cancel a newer request for the same id")
+    func thumbnailQueueActorTokenScopedCancellation() async {
+        let queue = ThumbnailQueueActor(maxConcurrentWorkers: 1)
+        let blockerStarted = AsyncSignal()
+        let blockerRelease = AsyncSignal()
+
+        let blockerTask = Task {
+            await queue.enqueue(id: "blocker") {
+                await blockerStarted.signal()
+                await blockerRelease.wait()
+                return Data("blocker".utf8)
+            }
+        }
+        await blockerStarted.wait()
+
+        let staleTask = Task {
+            await queue.enqueue(id: "same-id") {
+                Data("stale".utf8)
+            }
+        }
+        while await queue.pendingCount < 1 {
+            await Task.yield()
+        }
+
+        staleTask.cancel()
+        let replacementTask = Task {
+            await queue.enqueue(id: "same-id") {
+                Data("fresh".utf8)
+            }
+        }
+        try? await Task.sleep(nanoseconds: 20_000_000)
+
+        // Explicit mismatched token cancellation must not cancel the newer request
+        await queue.cancel(id: "same-id", token: UUID())
+
+        await blockerRelease.signal()
+        _ = await blockerTask.value
+
+        let staleResult = await staleTask.value
+        let replacementResult = await replacementTask.value
+
+        #expect(staleResult == nil)
+        #expect(replacementResult == Data("fresh".utf8))
+    }
+
+    @Test("DomainModels displayName, shortBadgeText, shortLabel, and accessibilitySummary helpers match UI contracts")
+    func domainModelsDisplayAndAccessibilityHelpers() {
+        #expect(PickFlag.picked.displayName == "Picked")
+        #expect(PickFlag.unflagged.displayName == "Unflagged")
+        #expect(PickFlag.rejected.displayName == "Rejected")
+
+        #expect(ColorLabel.none.displayName == "None")
+        #expect(ColorLabel.red.displayName == "Red")
+        #expect(ColorLabel.orange.displayName == "Orange")
+        #expect(ColorLabel.yellow.displayName == "Yellow")
+        #expect(ColorLabel.green.displayName == "Green")
+        #expect(ColorLabel.blue.displayName == "Blue")
+        #expect(ColorLabel.purple.displayName == "Purple")
+        #expect(ColorLabel.grey.displayName == "Grey")
+
+        #expect(ColorLabel.none.shortBadgeText == "")
+        #expect(ColorLabel.red.shortBadgeText == "R")
+        #expect(ColorLabel.orange.shortBadgeText == "O")
+        #expect(ColorLabel.yellow.shortBadgeText == "Y")
+        #expect(ColorLabel.green.shortBadgeText == "G")
+        #expect(ColorLabel.blue.shortBadgeText == "B")
+        #expect(ColorLabel.purple.shortBadgeText == "P")
+        #expect(ColorLabel.grey.shortBadgeText == "Gr")
+
+        #expect(SyncState.synced.displayName == "Synced")
+        #expect(SyncState.loading.displayName == "Loading")
+        #expect(SyncState.pendingWrite.displayName == "Pending Write")
+        #expect(SyncState.conflicted.displayName == "Conflict")
+        #expect(SyncState.syncError.displayName == "Sync Error")
+
+        #expect(PreviewSource.preferRaster.displayName == "Raster (JPEG/HEIC)")
+        #expect(PreviewSource.preferRAW.displayName == "RAW Embedded Preview")
+        #expect(PreviewSource.preferRaster.shortLabel == "Raster")
+        #expect(PreviewSource.preferRAW.shortLabel == "RAW")
+
+        let dir = URL(fileURLWithPath: "/tmp/shoot", isDirectory: true)
+        let jpgFile = MediaFile(url: dir.appendingPathComponent("IMG_001.JPG"), formatKind: .raster)
+        let photoItem = MediaItem(
+            id: jpgFile.id,
+            baseName: "IMG_001",
+            directoryURL: dir,
+            relativeDirectoryPath: "",
+            kind: .photo,
+            primaryFile: jpgFile,
+            mediaPair: nil,
+            sidecarURL: nil
+        )
+        let syncedDefaultSummary = photoItem.accessibilitySummary(
+            curation: CurationMetadata(starRating: 0, pickFlag: .unflagged, colorLabel: .none),
+            syncState: .synced
+        )
+        #expect(syncedDefaultSummary == "IMG_001.JPG, Photo, 0 stars, Unflagged")
+
+        let singularStarSummary = photoItem.accessibilitySummary(
+            curation: CurationMetadata(starRating: 1, pickFlag: .picked, colorLabel: .red),
+            syncState: .pendingWrite
+        )
+        #expect(singularStarSummary == "IMG_001.JPG, Photo, 1 star, Picked, Red label, Pending Write")
+
+        let rawFile = MediaFile(url: dir.appendingPathComponent("DSC_002.ARW"), formatKind: .raw)
+        let heicFile = MediaFile(url: dir.appendingPathComponent("DSC_002.HEIC"), formatKind: .raster)
+        let pairItem = MediaItem(
+            id: rawFile.id,
+            baseName: "DSC_002",
+            directoryURL: dir,
+            relativeDirectoryPath: "",
+            kind: .photo,
+            primaryFile: heicFile,
+            mediaPair: MediaPair(rawFile: rawFile, rasterFile: heicFile),
+            sidecarURL: nil
+        )
+        let pairSummary = pairItem.accessibilitySummary(
+            curation: CurationMetadata(starRating: 4, pickFlag: .rejected, colorLabel: .blue),
+            syncState: .conflicted
+        )
+        #expect(pairSummary == "DSC_002 (ARW+HEIC), RAW+HEIC pair, 4 stars, Rejected, Blue label, Conflict")
     }
 
     @Test("500ms sidecar write debouncing coalesces rapid curation mutations and flushes on close")
@@ -1265,6 +1457,14 @@ actor AsyncSignal {
         await withCheckedContinuation { continuation in
             waiters.append(continuation)
         }
+    }
+}
+
+private actor ExecutionFlag {
+    private(set) var didExecute = false
+
+    func markExecuted() {
+        didExecute = true
     }
 }
 
