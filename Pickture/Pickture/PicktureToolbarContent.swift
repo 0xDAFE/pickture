@@ -435,23 +435,29 @@ struct PicktureToolbarContent: ToolbarContent {
 
 struct SyncStateBadgeView: View {
     @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
-    @Bindable var session: CullingSession
+    let session: CullingSession
     var isCompact: Bool
     @State private var isErrorPopoverPresented: Bool = false
 
     var body: some View {
+        let summaryState = session.syncSummaryState
+        let helpText = syncBadgeHelpText
+        let conflictsCount = session.conflictedItemsCount
+        let syncErrorsCount = session.syncErrorItemsCount
+        let pendingCount = session.pendingWritesCount
+
         Button {
-            if session.conflictedItemsCount > 0 {
+            if conflictsCount > 0 {
                 session.activeConflictItemID = nil
                 session.isConflictSheetPresented = true
-            } else if session.syncSummaryState == .syncError {
+            } else if summaryState == .syncError {
                 isErrorPopoverPresented = true
-            } else if session.pendingWritesCount > 0 {
+            } else if pendingCount > 0 {
                 Task { await session.flushPendingWrites() }
             }
         } label: {
             HStack(spacing: 4) {
-                switch session.syncSummaryState {
+                switch summaryState {
                 case .synced:
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundStyle(.green)
@@ -473,18 +479,18 @@ struct SyncStateBadgeView: View {
                         .font(.caption.weight(.medium))
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
-                } else if session.conflictedItemsCount > 0 {
-                    Text("\(session.conflictedItemsCount)")
+                } else if conflictsCount > 0 {
+                    Text("\(conflictsCount)")
                         .font(.caption2.weight(.bold))
                         .lineLimit(1)
-                } else if session.syncSummaryState == .syncError {
-                    if session.syncErrorItemsCount > 0 {
-                        Text("\(session.syncErrorItemsCount)")
+                } else if summaryState == .syncError {
+                    if syncErrorsCount > 0 {
+                        Text("\(syncErrorsCount)")
                             .font(.caption2.weight(.bold))
                             .lineLimit(1)
                     }
-                } else if session.pendingWritesCount > 0 {
-                    Text("\(session.pendingWritesCount)")
+                } else if pendingCount > 0 {
+                    Text("\(pendingCount)")
                         .font(.caption2.weight(.bold))
                         .lineLimit(1)
                 }
@@ -494,7 +500,7 @@ struct SyncStateBadgeView: View {
             .padding(.vertical, 4)
             .background(
                 Capsule()
-                    .fill(badgeBackgroundColor)
+                    .fill(badgeBackgroundColor(for: summaryState))
             )
             .overlay(
                 Capsule()
@@ -508,14 +514,14 @@ struct SyncStateBadgeView: View {
         .buttonStyle(.plain)
         .accessibilityLabel(syncBadgeAccessibilityLabel)
         .accessibilityHint(syncBadgeAccessibilityHint)
-        .help(syncBadgeHelpText)
+        .help(helpText)
         .popover(isPresented: $isErrorPopoverPresented) {
             syncErrorPopover
         }
     }
 
-    private var badgeBackgroundColor: Color {
-        switch session.syncSummaryState {
+    private func badgeBackgroundColor(for summaryState: SyncState) -> Color {
+        switch summaryState {
         case .conflicted:
             return Color.orange.opacity(0.2)
         case .syncError:

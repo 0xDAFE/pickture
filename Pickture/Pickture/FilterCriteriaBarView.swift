@@ -3,8 +3,7 @@ import SwiftUI
 struct FilterCriteriaBarView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
-    @Bindable var session: CullingSession
-    @FocusState private var isSearchFocused: Bool
+    let session: CullingSession
 
     var body: some View {
         VStack(spacing: 0) {
@@ -21,9 +20,7 @@ struct FilterCriteriaBarView: View {
 
                 Spacer(minLength: 4)
 
-                if session.isExifPreloading && session.totalExifTargetCount > 0 {
-                    metadataIndexingIndicator
-                }
+                MetadataIndexingIndicatorView(session: session)
 
                 sortMenu
             }
@@ -41,15 +38,15 @@ struct FilterCriteriaBarView: View {
 
     private var fullBarContent: some View {
         HStack(spacing: 8) {
-            searchField(idealWidth: 160)
+            FilterSearchFieldView(session: session, idealWidth: 160)
 
             Divider()
                 .frame(height: 18)
 
             ratingAndPickMenu
             colorLabelMenu
-            cameraModelMenu
-            lensModelMenu
+            CameraModelFilterMenu(session: session)
+            LensModelFilterMenu(session: session)
             mediaTypeMenu
             syncStateMenu
 
@@ -63,7 +60,7 @@ struct FilterCriteriaBarView: View {
 
     private var mediumBarContent: some View {
         HStack(spacing: 8) {
-            searchField(idealWidth: 130)
+            FilterSearchFieldView(session: session, idealWidth: 130)
 
             Divider()
                 .frame(height: 18)
@@ -82,7 +79,7 @@ struct FilterCriteriaBarView: View {
 
     private var compactBarContent: some View {
         HStack(spacing: 8) {
-            searchField(idealWidth: 110)
+            FilterSearchFieldView(session: session, idealWidth: 110)
 
             Divider()
                 .frame(height: 18)
@@ -95,74 +92,6 @@ struct FilterCriteriaBarView: View {
                 activeBadgeAndResetButton
             }
         }
-    }
-
-    // MARK: - Search Field
-
-    private func searchField(idealWidth: CGFloat) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: "magnifyingglass")
-                .foregroundStyle(.secondary)
-                .font(.caption)
-                .accessibilityHidden(true)
-
-            TextField(
-                horizontalSizeClass == .compact ? "Filter…" : "Filter filename…",
-                text: $session.filterCriteria.searchQuery
-            )
-                .textFieldStyle(.plain)
-                .font(.caption)
-                .focused($isSearchFocused)
-                .onChange(of: isSearchFocused) { _, newValue in
-                    session.isSearchFieldFocused = newValue
-                }
-                .onChange(of: session.isSearchFieldFocused) { _, newValue in
-                    if isSearchFocused != newValue {
-                        isSearchFocused = newValue
-                    }
-                }
-                .onKeyPress(.escape) {
-                    if !session.filterCriteria.searchQuery.isEmpty {
-                        session.filterCriteria.searchQuery = ""
-                    } else {
-                        isSearchFocused = false
-                    }
-                    return .handled
-                }
-                .onSubmit {
-                    isSearchFocused = false
-                }
-
-            if !session.filterCriteria.searchQuery.isEmpty {
-                Button {
-                    session.filterCriteria.searchQuery = ""
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.tertiary)
-                        .font(.caption2)
-                        #if os(iOS)
-                        .frame(minWidth: 44, minHeight: 44)
-                        .contentShape(Rectangle())
-                        #endif
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Clear filename filter")
-            }
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
-        .frame(
-            minWidth: horizontalSizeClass == .compact ? 72 : 80,
-            idealWidth: idealWidth,
-            maxWidth: idealWidth + 40
-        )
-        .background(
-            RoundedRectangle(cornerRadius: 6)
-                .fill(Color.secondary.opacity(0.12))
-        )
-        #if os(iOS)
-        .frame(minHeight: 44)
-        #endif
     }
 
     // MARK: - Rating & Pick Menu
@@ -366,138 +295,6 @@ struct FilterCriteriaBarView: View {
         }
     }
 
-    // MARK: - Camera Model Menu
-
-    private var cameraModelMenu: some View {
-        let isActive = session.filterCriteria.isCameraModelActive
-        let title = isActive
-            ? "\(session.filterCriteria.cameraModels.count) Camera\(session.filterCriteria.cameraModels.count == 1 ? "" : "s")"
-            : "Camera"
-
-        return Menu {
-            cameraModelMenuContent
-        } label: {
-            FilterPillLabel(
-                systemImage: "camera",
-                iconColor: isActive ? Color.accentColor : .secondary,
-                title: title,
-                isActive: isActive
-            )
-        }
-        .accessibilityLabel("Camera Model Filter")
-        .accessibilityValue(
-            isActive
-                ? session.filterCriteria.cameraModels.sorted().joined(separator: ", ")
-                : "All"
-        )
-        .accessibilityHint("Filters items by camera model")
-    }
-
-    @ViewBuilder
-    private var cameraModelMenuContent: some View {
-        let isActive = session.filterCriteria.isCameraModelActive
-        let available = session.availableCameraModels
-
-        if available.isEmpty {
-            Text("No Camera Models Detected")
-        } else {
-            Section("Camera Models") {
-                ForEach(available, id: \.self) { model in
-                    let isSelected = session.filterCriteria.cameraModels.contains(model)
-                    Toggle(
-                        model,
-                        isOn: Binding(
-                            get: { isSelected },
-                            set: { selected in
-                                if selected {
-                                    session.filterCriteria.cameraModels.insert(model)
-                                } else {
-                                    session.filterCriteria.cameraModels.remove(model)
-                                }
-                            }
-                        )
-                    )
-                }
-            }
-        }
-
-        if isActive {
-            Section {
-                Button(role: .destructive) {
-                    session.filterCriteria.cameraModels.removeAll()
-                } label: {
-                    Label("Clear Camera Filters", systemImage: "xmark")
-                }
-            }
-        }
-    }
-
-    // MARK: - Lens Model Menu
-
-    private var lensModelMenu: some View {
-        let isActive = session.filterCriteria.isLensModelActive
-        let title = isActive
-            ? "\(session.filterCriteria.lensModels.count) Lens\(session.filterCriteria.lensModels.count == 1 ? "" : "es")"
-            : "Lens"
-
-        return Menu {
-            lensModelMenuContent
-        } label: {
-            FilterPillLabel(
-                systemImage: "circle.circle",
-                iconColor: isActive ? Color.accentColor : .secondary,
-                title: title,
-                isActive: isActive
-            )
-        }
-        .accessibilityLabel("Lens Model Filter")
-        .accessibilityValue(
-            isActive
-                ? session.filterCriteria.lensModels.sorted().joined(separator: ", ")
-                : "All"
-        )
-        .accessibilityHint("Filters items by lens model")
-    }
-
-    @ViewBuilder
-    private var lensModelMenuContent: some View {
-        let isActive = session.filterCriteria.isLensModelActive
-        let available = session.availableLensModels
-
-        if available.isEmpty {
-            Text("No Lens Models Detected")
-        } else {
-            Section("Lens Models") {
-                ForEach(available, id: \.self) { lens in
-                    let isSelected = session.filterCriteria.lensModels.contains(lens)
-                    Toggle(
-                        lens,
-                        isOn: Binding(
-                            get: { isSelected },
-                            set: { selected in
-                                if selected {
-                                    session.filterCriteria.lensModels.insert(lens)
-                                } else {
-                                    session.filterCriteria.lensModels.remove(lens)
-                                }
-                            }
-                        )
-                    )
-                }
-            }
-        }
-
-        if isActive {
-            Section {
-                Button(role: .destructive) {
-                    session.filterCriteria.lensModels.removeAll()
-                } label: {
-                    Label("Clear Lens Filters", systemImage: "xmark")
-                }
-            }
-        }
-    }
-
     // MARK: - Media Type Menu
 
     private var mediaTypeMenu: some View {
@@ -632,13 +429,13 @@ struct FilterCriteriaBarView: View {
 
         return Menu {
             Menu {
-                cameraModelMenuContent
+                CameraModelFilterMenuContent(session: session)
             } label: {
                 Label(isCameraActive ? "Camera (\(session.filterCriteria.cameraModels.count))" : "Camera", systemImage: "camera")
             }
 
             Menu {
-                lensModelMenuContent
+                LensModelFilterMenuContent(session: session)
             } label: {
                 Label(isLensActive ? "Lens (\(session.filterCriteria.lensModels.count))" : "Lens", systemImage: "circle.circle")
             }
@@ -698,13 +495,13 @@ struct FilterCriteriaBarView: View {
             }
 
             Menu {
-                cameraModelMenuContent
+                CameraModelFilterMenuContent(session: session)
             } label: {
                 Label(session.filterCriteria.isCameraModelActive ? "Camera (\(session.filterCriteria.cameraModels.count))" : "Camera", systemImage: "camera")
             }
 
             Menu {
-                lensModelMenuContent
+                LensModelFilterMenuContent(session: session)
             } label: {
                 Label(session.filterCriteria.isLensModelActive ? "Lens (\(session.filterCriteria.lensModels.count))" : "Lens", systemImage: "circle.circle")
             }
@@ -780,27 +577,6 @@ struct FilterCriteriaBarView: View {
         .accessibilityLabel("\(count) active \(count == 1 ? "filter" : "filters"), Reset Filters")
         .accessibilityHint("Clears all active filters")
         .help("Clear all active filters")
-    }
-
-    // MARK: - Metadata Indexing Indicator
-
-    private var metadataIndexingIndicator: some View {
-        HStack(spacing: 4) {
-            ProgressView()
-                .controlSize(.mini)
-            Text("Indexing EXIF… \(session.indexedExifCount)/\(session.totalExifTargetCount)")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-        }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 3)
-        .background(
-            Capsule()
-                .fill(Color.secondary.opacity(0.08))
-        )
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("Indexing EXIF metadata, \(session.indexedExifCount) of \(session.totalExifTargetCount)")
-        .help("Extracting EXIF metadata in background")
     }
 
     // MARK: - Sort Menu
@@ -885,5 +661,290 @@ private struct FilterPillLabel: View {
         .frame(minHeight: 44)
         .contentShape(Rectangle())
         #endif
+    }
+}
+
+private struct CameraModelFilterMenu: View {
+    let session: CullingSession
+
+    var body: some View {
+        let isActive = session.filterCriteria.isCameraModelActive
+        let title = isActive
+            ? "\(session.filterCriteria.cameraModels.count) Camera\(session.filterCriteria.cameraModels.count == 1 ? "" : "s")"
+            : "Camera"
+
+        Menu {
+            CameraModelFilterMenuContent(session: session)
+        } label: {
+            FilterPillLabel(
+                systemImage: "camera",
+                iconColor: isActive ? Color.accentColor : .secondary,
+                title: title,
+                isActive: isActive
+            )
+        }
+        .accessibilityLabel("Camera Model Filter")
+        .accessibilityValue(
+            isActive
+                ? session.filterCriteria.cameraModels.sorted().joined(separator: ", ")
+                : "All"
+        )
+        .accessibilityHint("Filters items by camera model")
+    }
+}
+
+private struct CameraModelFilterMenuContent: View {
+    let session: CullingSession
+
+    var body: some View {
+        let isActive = session.filterCriteria.isCameraModelActive
+        let available = session.availableCameraModels
+
+        if available.isEmpty {
+            Text("No Camera Models Detected")
+        } else {
+            Section("Camera Models") {
+                ForEach(available, id: \.self) { model in
+                    let isSelected = session.filterCriteria.cameraModels.contains(model)
+                    Toggle(
+                        model,
+                        isOn: Binding(
+                            get: { isSelected },
+                            set: { selected in
+                                if selected {
+                                    session.filterCriteria.cameraModels.insert(model)
+                                } else {
+                                    session.filterCriteria.cameraModels.remove(model)
+                                }
+                            }
+                        )
+                    )
+                }
+            }
+        }
+
+        if isActive {
+            Section {
+                Button(role: .destructive) {
+                    session.filterCriteria.cameraModels.removeAll()
+                } label: {
+                    Label("Clear Camera Filters", systemImage: "xmark")
+                }
+            }
+        }
+    }
+}
+
+private struct LensModelFilterMenu: View {
+    let session: CullingSession
+
+    var body: some View {
+        let isActive = session.filterCriteria.isLensModelActive
+        let title = isActive
+            ? "\(session.filterCriteria.lensModels.count) Lens\(session.filterCriteria.lensModels.count == 1 ? "" : "es")"
+            : "Lens"
+
+        Menu {
+            LensModelFilterMenuContent(session: session)
+        } label: {
+            FilterPillLabel(
+                systemImage: "circle.circle",
+                iconColor: isActive ? Color.accentColor : .secondary,
+                title: title,
+                isActive: isActive
+            )
+        }
+        .accessibilityLabel("Lens Model Filter")
+        .accessibilityValue(
+            isActive
+                ? session.filterCriteria.lensModels.sorted().joined(separator: ", ")
+                : "All"
+        )
+        .accessibilityHint("Filters items by lens model")
+    }
+}
+
+private struct LensModelFilterMenuContent: View {
+    let session: CullingSession
+
+    var body: some View {
+        let isActive = session.filterCriteria.isLensModelActive
+        let available = session.availableLensModels
+
+        if available.isEmpty {
+            Text("No Lens Models Detected")
+        } else {
+            Section("Lens Models") {
+                ForEach(available, id: \.self) { lens in
+                    let isSelected = session.filterCriteria.lensModels.contains(lens)
+                    Toggle(
+                        lens,
+                        isOn: Binding(
+                            get: { isSelected },
+                            set: { selected in
+                                if selected {
+                                    session.filterCriteria.lensModels.insert(lens)
+                                } else {
+                                    session.filterCriteria.lensModels.remove(lens)
+                                }
+                            }
+                        )
+                    )
+                }
+            }
+        }
+
+        if isActive {
+            Section {
+                Button(role: .destructive) {
+                    session.filterCriteria.lensModels.removeAll()
+                } label: {
+                    Label("Clear Lens Filters", systemImage: "xmark")
+                }
+            }
+        }
+    }
+}
+
+private struct FilterSearchFieldView: View {
+    let session: CullingSession
+    let idealWidth: CGFloat
+
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @FocusState private var isSearchFocused: Bool
+    @State private var draftQuery: String = ""
+    @State private var debounceTask: Task<Void, Never>?
+
+    private func commitSearchQuery(_ query: String) {
+        debounceTask?.cancel()
+        debounceTask = nil
+        if session.filterCriteria.searchQuery != query {
+            session.filterCriteria.searchQuery = query
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(.secondary)
+                .font(.caption)
+                .accessibilityHidden(true)
+
+            TextField(
+                horizontalSizeClass == .compact ? "Filter…" : "Filter filename…",
+                text: $draftQuery
+            )
+                .textFieldStyle(.plain)
+                .font(.caption)
+                .focused($isSearchFocused)
+                .onAppear {
+                    draftQuery = session.filterCriteria.searchQuery
+                }
+                .onDisappear {
+                    if session.currentFolderURL != nil, draftQuery != session.filterCriteria.searchQuery {
+                        commitSearchQuery(draftQuery)
+                    } else {
+                        debounceTask?.cancel()
+                        debounceTask = nil
+                    }
+                }
+                .onChange(of: draftQuery) { _, newValue in
+                    guard newValue != session.filterCriteria.searchQuery else { return }
+                    debounceTask?.cancel()
+                    if newValue.isEmpty {
+                        commitSearchQuery("")
+                    } else {
+                        debounceTask = Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 150_000_000)
+                            guard !Task.isCancelled else { return }
+                            commitSearchQuery(newValue)
+                        }
+                    }
+                }
+                .onChange(of: session.filterCriteria.searchQuery) { _, newValue in
+                    if draftQuery != newValue {
+                        debounceTask?.cancel()
+                        debounceTask = nil
+                        draftQuery = newValue
+                    }
+                }
+                .onChange(of: isSearchFocused) { _, newValue in
+                    session.isSearchFieldFocused = newValue
+                }
+                .onChange(of: session.isSearchFieldFocused) { _, newValue in
+                    if isSearchFocused != newValue {
+                        isSearchFocused = newValue
+                    }
+                }
+                .onKeyPress(.escape) {
+                    if !draftQuery.isEmpty || !session.filterCriteria.searchQuery.isEmpty {
+                        draftQuery = ""
+                        commitSearchQuery("")
+                    } else {
+                        isSearchFocused = false
+                    }
+                    return .handled
+                }
+                .onSubmit {
+                    commitSearchQuery(draftQuery)
+                    isSearchFocused = false
+                }
+
+            if !draftQuery.isEmpty {
+                Button {
+                    draftQuery = ""
+                    commitSearchQuery("")
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.tertiary)
+                        .font(.caption2)
+                        #if os(iOS)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                        #endif
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear filename filter")
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .frame(
+            minWidth: horizontalSizeClass == .compact ? 72 : 80,
+            idealWidth: idealWidth,
+            maxWidth: idealWidth + 40
+        )
+        .background(
+            RoundedRectangle(cornerRadius: 6)
+                .fill(Color.secondary.opacity(0.12))
+        )
+        #if os(iOS)
+        .frame(minHeight: 44)
+        #endif
+    }
+}
+
+private struct MetadataIndexingIndicatorView: View {
+    let session: CullingSession
+
+    var body: some View {
+        if session.isExifPreloading && session.totalExifTargetCount > 0 {
+            HStack(spacing: 4) {
+                ProgressView()
+                    .controlSize(.mini)
+                Text("Indexing EXIF… \(session.indexedExifCount)/\(session.totalExifTargetCount)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .background(
+                Capsule()
+                    .fill(Color.secondary.opacity(0.08))
+            )
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("Indexing EXIF metadata, \(session.indexedExifCount) of \(session.totalExifTargetCount)")
+            .help("Extracting EXIF metadata in background")
+        }
     }
 }

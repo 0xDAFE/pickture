@@ -95,29 +95,47 @@ actor MediaCache {
         }
     }
 
-    func contains(key: String) -> Bool {
-        guard let entry = db.entry(forKey: key) else {
-            return false
-        }
-        let fileURL = cacheDirectoryURL.appendingPathComponent(entry.fileName)
-        return FileManager.default.fileExists(atPath: fileURL.path)
+    private func lookupEntry(forKey key: String) -> MediaCacheEntry? {
+        db.entry(forKey: key)
     }
 
-    func readData(forKey key: String) -> Data? {
-        guard let entry = db.entry(forKey: key) else {
-            return nil
-        }
-        let fileURL = cacheDirectoryURL.appendingPathComponent(entry.fileName)
-        guard let data = try? Data(contentsOf: fileURL) else {
-            db.remove(key: key)
-            totalCachedBytes = max(0, totalCachedBytes - entry.byteSize)
-            entryCount = max(0, entryCount - 1)
-            return nil
-        }
+    private func removeMissingEntry(key: String, byteSize: Int64) {
+        db.remove(key: key)
+        totalCachedBytes = max(0, totalCachedBytes - byteSize)
+        entryCount = max(0, entryCount - 1)
+    }
 
+    private func recordReadAccess(forKey key: String) {
         let seq = nextSequenceNumber()
         pendingAccessUpdates[key] = (Date(), seq)
         scheduleDebouncedPersistIndex()
+    }
+
+    @concurrent
+    nonisolated func contains(key: String) async -> Bool {
+        guard let entry = await lookupEntry(forKey: key) else {
+            return false
+        }
+        let fileURL = cacheDirectoryURL.appendingPathComponent(entry.fileName)
+        return await BlockingIOExecutor.run(qos: .userInitiated) {
+            FileManager.default.fileExists(atPath: fileURL.path)
+        }
+    }
+
+    @concurrent
+    nonisolated func readData(forKey key: String) async -> Data? {
+        guard let entry = await lookupEntry(forKey: key) else {
+            return nil
+        }
+        let fileURL = cacheDirectoryURL.appendingPathComponent(entry.fileName)
+        let data: Data? = await BlockingIOExecutor.run(qos: .userInitiated) {
+            try? Data(contentsOf: fileURL)
+        }
+        guard let data else {
+            await removeMissingEntry(key: key, byteSize: entry.byteSize)
+            return nil
+        }
+        await recordReadAccess(forKey: key)
         return data
     }
 
@@ -145,17 +163,18 @@ actor MediaCache {
         }
     }
 
+    @discardableResult
     func recordEntry(
         key: String,
         fileName: String,
         byteSize: Int64,
         pixelWidth: Int? = nil,
         pixelHeight: Int? = nil
-    ) {
+    ) -> [URL] {
+        var urlsToRemove: [URL] = []
         if let existing = db.entry(forKey: key) {
             if existing.fileName != fileName {
-                let oldURL = cacheDirectoryURL.appendingPathComponent(existing.fileName)
-                try? FileManager.default.removeItem(at: oldURL)
+                urlsToRemove.append(cacheDirectoryURL.appendingPathComponent(existing.fileName))
             }
             db.remove(key: key)
             totalCachedBytes = max(0, totalCachedBytes - existing.byteSize)
@@ -177,66 +196,90 @@ actor MediaCache {
         entryCount += 1
         pendingAccessUpdates.removeValue(forKey: key)
 
-        evictIfNeeded()
+        urlsToRemove.append(contentsOf: evictIfNeeded())
         db.setMetadata(key: "next_sequence", value: String(nextSequence))
-        db.setMetadata(key: "cache_size_limit_bytes", value: String(cacheSizeLimitBytes))
+        return urlsToRemove
     }
 
+    private nonisolated func removeEvictedFiles(_ urls: [URL]) async {
+        guard !urls.isEmpty else { return }
+        await BlockingIOExecutor.run(qos: .userInitiated) {
+            let fm = FileManager.default
+            for url in urls {
+                try? fm.removeItem(at: url)
+            }
+        }
+    }
+
+    @concurrent
     nonisolated func storeData(_ data: Data, forKey key: String, pixelWidth: Int? = nil, pixelHeight: Int? = nil) async {
         guard !Task.isCancelled else { return }
-        guard let (fileName, byteSize) = writeDiskFile(data, forKey: key) else {
+        let written: (fileName: String, byteSize: Int64)? = await BlockingIOExecutor.run(qos: .userInitiated) {
+            self.writeDiskFile(data, forKey: key)
+        }
+        guard let (fileName, byteSize) = written else {
             return
         }
         guard !Task.isCancelled else {
             let fileURL = cacheDirectoryURL.appendingPathComponent(fileName)
-            try? FileManager.default.removeItem(at: fileURL)
+            await removeEvictedFiles([fileURL])
             return
         }
-        await recordEntry(key: key, fileName: fileName, byteSize: byteSize, pixelWidth: pixelWidth, pixelHeight: pixelHeight)
+        let evictedURLs = await recordEntry(key: key, fileName: fileName, byteSize: byteSize, pixelWidth: pixelWidth, pixelHeight: pixelHeight)
+        await removeEvictedFiles(evictedURLs)
     }
 
-    func setCacheSizeLimitBytes(_ newLimitBytes: Int64) {
+    private func applyNewCacheSizeLimit(_ newLimitBytes: Int64) -> [URL] {
         cacheSizeLimitBytes = max(0, newLimitBytes)
         db.setMetadata(key: "cache_size_limit_bytes", value: String(cacheSizeLimitBytes))
-        evictIfNeeded()
+        return evictIfNeeded()
     }
 
-    func clear() {
-        let fm = FileManager.default
+    @concurrent
+    nonisolated func setCacheSizeLimitBytes(_ newLimitBytes: Int64) async {
+        let evictedURLs = await applyNewCacheSizeLimit(newLimitBytes)
+        await removeEvictedFiles(evictedURLs)
+    }
+
+    private func clearIndexAndCollectFiles() -> [URL] {
         let fileNames = db.allFileNames()
-        for fileName in fileNames {
-            let fileURL = cacheDirectoryURL.appendingPathComponent(fileName)
-            try? fm.removeItem(at: fileURL)
-        }
+        let urls = fileNames.map { cacheDirectoryURL.appendingPathComponent($0) }
         db.clearAll()
         pendingAccessUpdates.removeAll()
         totalCachedBytes = 0
         entryCount = 0
         flushIndexImmediately()
+        return urls
+    }
+
+    @concurrent
+    nonisolated func clear() async {
+        let urls = await clearIndexAndCollectFiles()
+        await removeEvictedFiles(urls)
     }
 
     func metrics() -> (totalBytes: Int64, limitBytes: Int64, count: Int) {
         (totalCachedBytes, cacheSizeLimitBytes, entryCount)
     }
 
-    private func evictIfNeeded() {
-        flushPendingAccessUpdates()
+    private func evictIfNeeded() -> [URL] {
         let limit = cacheSizeLimitBytes
-        guard totalCachedBytes > limit else { return }
+        guard totalCachedBytes > limit else { return [] }
+        flushPendingAccessUpdates()
 
-        let fm = FileManager.default
+        var evictedURLs: [URL] = []
         while totalCachedBytes > limit {
             let batch = db.fetchOldestEntries(limit: 50)
             if batch.isEmpty { break }
             for candidate in batch {
                 guard totalCachedBytes > limit else { break }
-                let fileURL = cacheDirectoryURL.appendingPathComponent(candidate.fileName)
-                try? fm.removeItem(at: fileURL)
+                evictedURLs.append(cacheDirectoryURL.appendingPathComponent(candidate.fileName))
                 db.remove(key: candidate.key)
                 totalCachedBytes = max(0, totalCachedBytes - candidate.byteSize)
                 entryCount = max(0, entryCount - 1)
             }
         }
+        return evictedURLs
     }
 
     private func nextSequenceNumber() -> UInt64 {
@@ -257,7 +300,8 @@ actor MediaCache {
     private func finishDebouncedPersist() {
         guard !Task.isCancelled else { return }
         self.debouncedPersistTask = nil
-        self.persistIndex()
+        flushPendingAccessUpdates()
+        db.setMetadata(key: "next_sequence", value: String(nextSequence))
     }
 
     func persistIndex() {

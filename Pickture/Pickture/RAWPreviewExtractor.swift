@@ -1,4 +1,7 @@
 import CoreGraphics
+#if canImport(Darwin)
+import Darwin
+#endif
 import Foundation
 import ImageIO
 
@@ -23,50 +26,94 @@ public nonisolated enum RAWPreviewExtractor {
     public static let cr3InitialBufferSize = 131_072  // 128 KB upfront buffer
     public static let rafInitialBufferSize = 160      // 160 bytes upfront buffer
 
+    private enum ProbeOutcome {
+        case extracted(RAWPreviewExtraction)
+        case matchedFormatNoPreview
+        case wrongFormat
+    }
+
+    @concurrent
     public static func extractEmbeddedPreview(from url: URL, maxPixelSize: Int = 4096) async -> RAWPreviewExtraction? {
         guard !Task.isCancelled else { return nil }
-        let ext = url.pathExtension.lowercased()
+        return await BlockingIOExecutor.runCancellable(qos: .userInitiated) { isCancelled in
+            guard !isCancelled() else { return nil }
+            let ext = url.pathExtension.lowercased()
 
-        if ext == "raf" {
-            if let result = extractRAF(url: url, maxPixelSize: maxPixelSize) {
-                return result
-            }
-        } else if ext == "cr3" {
-            if let result = extractCR3(url: url, maxPixelSize: maxPixelSize) {
-                return result
-            }
-        } else {
-            // TIFF-based (ARW, NEF, DNG, CR2, ORF, PEF, RW2, etc.)
-            if let result = extractTIFFBased(url: url, maxPixelSize: maxPixelSize) {
-                return result
-            }
-        }
+            let ranRAF = (ext == "raf")
+            let ranCR3 = (ext == "cr3")
+            let ranTIFF = (!ranRAF && !ranCR3)
 
-        // Generic fallback probes if extension matching was ambiguous
-        if ext != "raf", let result = extractRAF(url: url, maxPixelSize: maxPixelSize) {
-            return result
+            let primaryOutcome: ProbeOutcome
+            if ranRAF {
+                primaryOutcome = extractRAF(url: url, maxPixelSize: maxPixelSize, isCancelled: isCancelled)
+            } else if ranCR3 {
+                primaryOutcome = extractCR3(url: url, maxPixelSize: maxPixelSize, isCancelled: isCancelled)
+            } else {
+                // TIFF-based (ARW, NEF, DNG, CR2, ORF, PEF, RW2, etc.)
+                primaryOutcome = extractTIFFBased(url: url, maxPixelSize: maxPixelSize, isCancelled: isCancelled)
+            }
+
+            switch primaryOutcome {
+            case .extracted(let result):
+                return result
+            case .matchedFormatNoPreview:
+                // Format magic matched but container has no extractable embedded preview;
+                // do not waste SMB round-trips re-opening the same file under other container formats.
+                return nil
+            case .wrongFormat:
+                break
+            }
+
+            // Generic fallback probes only if extension/format magic was ambiguous,
+            // never re-running a parser that already ran.
+            guard !isCancelled() else { return nil }
+            if !ranRAF {
+                switch extractRAF(url: url, maxPixelSize: maxPixelSize, isCancelled: isCancelled) {
+                case .extracted(let result): return result
+                case .matchedFormatNoPreview: return nil
+                case .wrongFormat: break
+                }
+            }
+            guard !isCancelled() else { return nil }
+            if !ranCR3 {
+                switch extractCR3(url: url, maxPixelSize: maxPixelSize, isCancelled: isCancelled) {
+                case .extracted(let result): return result
+                case .matchedFormatNoPreview: return nil
+                case .wrongFormat: break
+                }
+            }
+            guard !isCancelled() else { return nil }
+            if !ranTIFF {
+                if case .extracted(let result) = extractTIFFBased(url: url, maxPixelSize: maxPixelSize, isCancelled: isCancelled) {
+                    return result
+                }
+            }
+            return nil
         }
-        if ext != "cr3", let result = extractCR3(url: url, maxPixelSize: maxPixelSize) {
-            return result
-        }
-        return extractTIFFBased(url: url, maxPixelSize: maxPixelSize)
     }
 
     // MARK: - Fujifilm RAF
 
-    private static func extractRAF(url: URL, maxPixelSize: Int) -> RAWPreviewExtraction? {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+    private static func extractRAF(
+        url: URL,
+        maxPixelSize: Int,
+        isCancelled: () -> Bool
+    ) -> ProbeOutcome {
+        guard !isCancelled() else { return .matchedFormatNoPreview }
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return .wrongFormat }
         defer { try? handle.close() }
 
         guard let headerData = try? handle.read(upToCount: rafInitialBufferSize), headerData.count >= 92 else {
-            return nil
+            return .wrongFormat
         }
 
         // Verify RAF magic: "FUJIFILMCCD-RAW"
         guard let magic = String(data: headerData.prefix(15), encoding: .ascii),
               magic.hasPrefix("FUJIFILMCCD-RAW") else {
-            return nil
+            return .wrongFormat
         }
+
+        guard !isCancelled() else { return .matchedFormatNoPreview }
 
         // JPEG offset (4 bytes big-endian) at 84 (0x54) and length at 88 (0x58)
         let offset = headerData.withUnsafeBytes { ptr in
@@ -76,38 +123,59 @@ public nonisolated enum RAWPreviewExtractor {
             ptr.loadUnaligned(fromByteOffset: 88, as: UInt32.self).bigEndian
         }
 
-        guard offset > 0, length > 1024 else { return nil }
+        guard offset > 0, length > 1024 else { return .matchedFormatNoPreview }
 
         do {
             try handle.seek(toOffset: UInt64(offset))
+            guard !isCancelled() else { return .matchedFormatNoPreview }
             guard let jpegData = try handle.read(upToCount: Int(length)), jpegData.count >= 4 else {
-                return nil
+                return .matchedFormatNoPreview
             }
             // Check SOI: 0xFF 0xD8
-            guard jpegData[0] == 0xFF, jpegData[1] == 0xD8 else { return nil }
+            guard jpegData[0] == 0xFF, jpegData[1] == 0xD8 else { return .matchedFormatNoPreview }
+            guard !isCancelled() else { return .matchedFormatNoPreview }
 
-            let containerOrientation = PreviewLoader.extractContainerOrientation(from: nil, prefixData: headerData, url: url)
+            // Check embedded JPEG EXIF orientation in RAM first to avoid an extra
+            // remote CGImageSourceCreateWithURL open over SMB on 100% of Fuji .RAF files.
+            let containerOrientation: CGImagePropertyOrientation?
+            if jpegHasExplicitOrientation(data: jpegData) {
+                containerOrientation = nil
+            } else {
+                containerOrientation = PreviewLoader.extractContainerOrientation(from: nil, prefixData: nil, url: url)
+            }
             if let result = decodeJPEG(data: jpegData, maxPixelSize: maxPixelSize, fallbackOrientation: containerOrientation) {
-                return RAWPreviewExtraction(cgImage: result.cgImage, jpegData: result.jpegData)
+                return .extracted(RAWPreviewExtraction(cgImage: result.cgImage, jpegData: result.jpegData))
             }
         } catch {
-            return nil
+            return .matchedFormatNoPreview
         }
 
-        return nil
+        return .matchedFormatNoPreview
     }
 
     // MARK: - Canon CR3 (ISOBMFF)
 
-    private static func extractCR3(url: URL, maxPixelSize: Int) -> RAWPreviewExtraction? {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+    private static func extractCR3(
+        url: URL,
+        maxPixelSize: Int,
+        isCancelled: () -> Bool
+    ) -> ProbeOutcome {
+        guard !isCancelled() else { return .matchedFormatNoPreview }
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return .wrongFormat }
         defer { try? handle.close() }
 
         // Read initial container chunk to locate PRVW box (typically in first 96KB - 128KB)
         let searchSize = cr3InitialBufferSize
         guard let chunk = try? handle.read(upToCount: searchSize), chunk.count > 16 else {
-            return nil
+            return .wrongFormat
         }
+
+        // Verify ISOBMFF 'ftyp' box header at byte offset 4
+        guard chunk[4] == 0x66, chunk[5] == 0x74, chunk[6] == 0x79, chunk[7] == 0x70 else {
+            return .wrongFormat
+        }
+
+        guard !isCancelled() else { return .matchedFormatNoPreview }
 
         // Search for 'PRVW' fourcc: [0x50, 0x52, 0x56, 0x57]
         let prvwPattern = Data([0x50, 0x52, 0x56, 0x57])
@@ -121,67 +189,124 @@ public nonisolated enum RAWPreviewExtractor {
                 let jpegLength = Int(boxSize - 24)
                 do {
                     try handle.seek(toOffset: jpegOffset)
+                    guard !isCancelled() else { return .matchedFormatNoPreview }
                     if let jpegData = try handle.read(upToCount: jpegLength),
                        jpegData.count > 4,
                        jpegData[0] == 0xFF, jpegData[1] == 0xD8 {
+                        guard !isCancelled() else { return .matchedFormatNoPreview }
                         var containerOrientation: CGImagePropertyOrientation? = nil
-                        let cmt1Pattern = Data("CMT1".utf8)
-                        if let cmt1Index = chunk.range(of: cmt1Pattern)?.upperBound, cmt1Index + 12 <= chunk.count {
-                            let tiffSlice = chunk.subdata(in: cmt1Index..<min(chunk.count, cmt1Index + 4096))
-                            containerOrientation = PreviewLoader.extractTIFFOrientation(from: tiffSlice)
-                        }
-                        if containerOrientation == nil {
-                            containerOrientation = PreviewLoader.extractContainerOrientation(from: nil, url: url)
+                        if !jpegHasExplicitOrientation(data: jpegData) {
+                            let cmt1Pattern = Data("CMT1".utf8)
+                            if let cmt1Index = chunk.range(of: cmt1Pattern)?.upperBound, cmt1Index + 12 <= chunk.count {
+                                let tiffSlice = chunk.subdata(in: cmt1Index..<min(chunk.count, cmt1Index + 4096))
+                                containerOrientation = PreviewLoader.extractTIFFOrientation(from: tiffSlice)
+                            }
+                            if containerOrientation == nil {
+                                containerOrientation = PreviewLoader.extractContainerOrientation(from: nil, url: url)
+                            }
                         }
                         if let result = decodeJPEG(data: jpegData, maxPixelSize: maxPixelSize, fallbackOrientation: containerOrientation) {
-                            return RAWPreviewExtraction(cgImage: result.cgImage, jpegData: result.jpegData)
+                            return .extracted(RAWPreviewExtraction(cgImage: result.cgImage, jpegData: result.jpegData))
                         }
                     }
                 } catch { }
             }
         }
 
-        return nil
+        return .matchedFormatNoPreview
     }
 
     // MARK: - TIFF-Based (ARW, NEF, DNG, ORF, CR2, RW2)
 
-    private static func extractTIFFBased(url: URL, maxPixelSize: Int) -> RAWPreviewExtraction? {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+    private static func fileSize(for url: URL, handle: FileHandle) -> UInt64 {
+        (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize.map(UInt64.init)
+            ?? (try? handle.seekToEnd())
+            ?? 0
+    }
+
+    private static func extractTIFFBased(
+        url: URL,
+        maxPixelSize: Int,
+        isCancelled: () -> Bool
+    ) -> ProbeOutcome {
+        guard !isCancelled() else { return .matchedFormatNoPreview }
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return .wrongFormat }
         defer { try? handle.close() }
 
         guard let reader = try? TIFFStreamReader(handle: handle, upfrontBufferSize: tiffInitialBufferSize) else {
-            return nil
+            return .wrongFormat
         }
-        guard reader.initialBuffer.count >= 8 else { return nil }
+        guard reader.initialBuffer.count >= 8 else { return .wrongFormat }
 
-        let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize.map(UInt64.init)
-            ?? (try? handle.seekToEnd())
-            ?? 0
-
-        guard let parseResult = parseTIFFHeader(reader: reader, fileSize: fileSize) else {
-            return nil
+        let b0 = reader.initialBuffer[0]
+        let b1 = reader.initialBuffer[1]
+        guard (b0 == 0x49 && b1 == 0x49) || (b0 == 0x4D && b1 == 0x4D) else {
+            return .wrongFormat
         }
 
-        // Sort candidates by byte length descending (largest high-resolution preview first)
-        let sortedCandidates = parseResult.candidates.sorted { $0.length > $1.length }
-        for cand in sortedCandidates {
-            guard UInt64(cand.offset + cand.length) <= fileSize else { continue }
-            guard let data = reader.readPayload(at: UInt64(cand.offset), length: Int(cand.length)),
-                  data.count >= 4 else { continue }
-            guard data[0] == 0xFF && data[1] == 0xD8 else { continue }
+        guard !isCancelled() else { return .matchedFormatNoPreview }
 
-            if let result = decodeJPEG(data: data, maxPixelSize: maxPixelSize, fallbackOrientation: parseResult.orientation) {
-                return RAWPreviewExtraction(cgImage: result.cgImage, jpegData: result.jpegData)
+        let size = fileSize(for: url, handle: handle)
+
+        guard let parseResult = parseTIFFHeader(reader: reader, fileSize: size, isCancelled: isCancelled) else {
+            return .matchedFormatNoPreview
+        }
+
+        let preferSmallestSufficient = maxPixelSize < 1024
+
+        if preferSmallestSufficient {
+            // For grid/filmstrip thumbnails (< 1024px), scan candidates ascending by byte length
+            // and pick the smallest embedded JPEG whose dimensions satisfy maxPixelSize,
+            // avoiding multi-MB full-resolution preview downloads over SMB.
+            let ascendingCandidates = parseResult.candidates.sorted { $0.length < $1.length }
+            var bestSubTargetData: Data? = nil
+
+            for cand in ascendingCandidates {
+                guard !isCancelled() else { return .matchedFormatNoPreview }
+                guard UInt64(cand.offset) + UInt64(cand.length) <= size else { continue }
+                guard let data = reader.readPayload(at: UInt64(cand.offset), length: Int(cand.length)),
+                      data.count >= 4 else { continue }
+                guard data[0] == 0xFF && data[1] == 0xD8 else { continue }
+                guard !isCancelled() else { return .matchedFormatNoPreview }
+
+                let maxDim = jpegPixelMaxDimension(data: data) ?? 0
+                if maxDim >= maxPixelSize {
+                    if let result = decodeJPEG(data: data, maxPixelSize: maxPixelSize, fallbackOrientation: parseResult.orientation) {
+                        return .extracted(RAWPreviewExtraction(cgImage: result.cgImage, jpegData: result.jpegData))
+                    }
+                } else {
+                    bestSubTargetData = data
+                }
+            }
+
+            if let fallbackData = bestSubTargetData, !isCancelled(),
+               let result = decodeJPEG(data: fallbackData, maxPixelSize: maxPixelSize, fallbackOrientation: parseResult.orientation) {
+                return .extracted(RAWPreviewExtraction(cgImage: result.cgImage, jpegData: result.jpegData))
+            }
+        } else {
+            // For full-size previews (>= 1024px), sort descending by byte length (largest preview first)
+            let descendingCandidates = parseResult.candidates.sorted { $0.length > $1.length }
+            for cand in descendingCandidates {
+                guard !isCancelled() else { return .matchedFormatNoPreview }
+                guard UInt64(cand.offset) + UInt64(cand.length) <= size else { continue }
+                guard let data = reader.readPayload(at: UInt64(cand.offset), length: Int(cand.length)),
+                      data.count >= 4 else { continue }
+                guard data[0] == 0xFF && data[1] == 0xD8 else { continue }
+                guard !isCancelled() else { return .matchedFormatNoPreview }
+
+                if let result = decodeJPEG(data: data, maxPixelSize: maxPixelSize, fallbackOrientation: parseResult.orientation) {
+                    return .extracted(RAWPreviewExtraction(cgImage: result.cgImage, jpegData: result.jpegData))
+                }
             }
         }
 
-        return nil
+        return .matchedFormatNoPreview
     }
 
     internal static func parseTIFFHeader(
         reader: TIFFStreamReader,
-        fileSize: UInt64
+        fileSize: UInt64,
+        isCancelled: () -> Bool = { false }
     ) -> TIFFHeaderParseResult? {
         guard reader.initialBuffer.count >= 8 else { return nil }
 
@@ -209,6 +334,7 @@ public nonisolated enum RAWPreviewExtractor {
         var visited = Set<UInt32>()
 
         while !toVisit.isEmpty && visited.count < 30 {
+            if isCancelled() { return nil }
             toVisit.sort()
             let offset = toVisit.removeFirst()
             guard offset > 0, offset < fileSize, !visited.contains(offset) else { continue }
@@ -444,6 +570,36 @@ public nonisolated enum RAWPreviewExtractor {
     }
 
     // MARK: - Helpers
+
+    private static func jpegHasExplicitOrientation(data: Data) -> Bool {
+        let options = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithData(data as CFData, options),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, options) as? [CFString: Any] else {
+            return false
+        }
+        if let num = props[kCGImagePropertyOrientation] as? NSNumber,
+           CGImagePropertyOrientation(rawValue: num.uint32Value) != nil {
+            return true
+        }
+        if let tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any],
+           let num = tiff[kCGImagePropertyTIFFOrientation] as? NSNumber,
+           CGImagePropertyOrientation(rawValue: num.uint32Value) != nil {
+            return true
+        }
+        return false
+    }
+
+    private static func jpegPixelMaxDimension(data: Data) -> Int? {
+        let options = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithData(data as CFData, options),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, options) as? [CFString: Any] else {
+            return nil
+        }
+        let width = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+        let height = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+        let maxDim = max(width, height)
+        return maxDim > 0 ? maxDim : nil
+    }
 
     private static func decodeJPEG(
         data: Data,

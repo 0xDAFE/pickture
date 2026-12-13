@@ -919,42 +919,105 @@ nonisolated struct FilterCriteria: Codable, Hashable, Sendable {
         syncStates.removeAll()
     }
 
+    public func prepared() -> PreparedFilterCriteria {
+        PreparedFilterCriteria(criteria: self)
+    }
+
     public func matches(
         item: MediaItem,
         curation: CurationMetadata,
         exif: ExifMetadata?,
         syncState: SyncState
     ) -> Bool {
-        // 1. Search Query (filename substring, case-insensitive)
+        prepared().matches(item: item, metadata: curation, exif: exif, syncState: syncState)
+    }
+}
+
+nonisolated struct PreparedFilterCriteria: Sendable {
+    public let normalizedSearchQuery: String
+    public let isSearchActive: Bool
+    public let starRatingFilter: StarRatingFilter?
+    public let isStarRatingActive: Bool
+    public let pickFlags: Set<PickFlag>
+    public let isPickFlagActive: Bool
+    public let colorLabels: Set<ColorLabel>
+    public let isColorLabelActive: Bool
+    public let cameraModels: Set<String>
+    public let isCameraModelActive: Bool
+    public let lensModels: Set<String>
+    public let isLensModelActive: Bool
+    public let mediaTypes: Set<MediaTypeFilter>
+    public let isMediaTypeActive: Bool
+    public let syncStates: Set<SyncState>
+    public let isSyncStateActive: Bool
+    public let isActive: Bool
+
+    public init(criteria: FilterCriteria) {
+        let trimmedQuery = criteria.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.normalizedSearchQuery = trimmedQuery
+        self.isSearchActive = !trimmedQuery.isEmpty
+        self.starRatingFilter = criteria.starRatingFilter
+        self.isStarRatingActive = criteria.isStarRatingActive
+        self.pickFlags = criteria.pickFlags
+        self.isPickFlagActive = criteria.isPickFlagActive
+        self.colorLabels = criteria.colorLabels
+        self.isColorLabelActive = criteria.isColorLabelActive
+        self.cameraModels = criteria.cameraModels
+        self.isCameraModelActive = criteria.isCameraModelActive
+        self.lensModels = criteria.lensModels
+        self.isLensModelActive = criteria.isLensModelActive
+        self.mediaTypes = criteria.mediaTypes
+        self.isMediaTypeActive = criteria.isMediaTypeActive
+        self.syncStates = criteria.syncStates
+        self.isSyncStateActive = criteria.isSyncStateActive
+        self.isActive = self.isSearchActive
+            || self.isStarRatingActive
+            || self.isPickFlagActive
+            || self.isColorLabelActive
+            || self.isCameraModelActive
+            || self.isLensModelActive
+            || self.isMediaTypeActive
+            || self.isSyncStateActive
+    }
+
+    public func matches(
+        item: MediaItem,
+        metadata: CurationMetadata,
+        exif: ExifMetadata?,
+        syncState: SyncState
+    ) -> Bool {
+        guard isActive else { return true }
+
+        // 1. Search Query (filename substring, case-insensitive, zero intermediate lowercased copies)
         if isSearchActive {
-            let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let matchesPrimary = item.primaryFile.fileName.lowercased().contains(query)
-            let matchesBase = item.baseName.lowercased().contains(query)
-            let matchesDisplay = item.displayFileName.lowercased().contains(query)
-            let matchesRaw = item.mediaPair?.rawFile.fileName.lowercased().contains(query) ?? false
-            let matchesRaster = item.mediaPair?.rasterFile.fileName.lowercased().contains(query) ?? false
-            if !matchesPrimary && !matchesBase && !matchesDisplay && !matchesRaw && !matchesRaster {
+            let query = normalizedSearchQuery
+            let matched = item.primaryFile.fileName.range(of: query, options: .caseInsensitive) != nil
+                || item.baseName.range(of: query, options: .caseInsensitive) != nil
+                || (item.mediaPair?.rawFile.fileName.range(of: query, options: .caseInsensitive) != nil)
+                || (item.mediaPair?.rasterFile.fileName.range(of: query, options: .caseInsensitive) != nil)
+                || item.displayFileName.range(of: query, options: .caseInsensitive) != nil
+            if !matched {
                 return false
             }
         }
 
         // 2. Star Rating (exact or minimum >=)
         if isStarRatingActive, let filter = starRatingFilter {
-            if !filter.matches(curation.starRating.value) {
+            if !filter.matches(metadata.starRating.value) {
                 return false
             }
         }
 
         // 3. Pick Flag (OR within category)
         if isPickFlagActive {
-            if !pickFlags.contains(curation.pickFlag) {
+            if !pickFlags.contains(metadata.pickFlag) {
                 return false
             }
         }
 
         // 4. Color Label (OR within category)
         if isColorLabelActive {
-            if !colorLabels.contains(curation.colorLabel) {
+            if !colorLabels.contains(metadata.colorLabel) {
                 return false
             }
         }

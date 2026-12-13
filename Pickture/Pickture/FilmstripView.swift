@@ -8,18 +8,13 @@ import AppKit
 struct FilmstripView: View {
     let session: CullingSession
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     @ScaledMetric(relativeTo: .caption) private var bottomDockHeight: CGFloat = 138
     @ScaledMetric(relativeTo: .caption) private var compactBottomDockHeight: CGFloat = 112
     @ScaledMetric(relativeTo: .caption) private var rightDockWidth: CGFloat = 144
     @ScaledMetric(relativeTo: .caption) private var compactRightDockWidth: CGFloat = 132
-
-    @State private var curationFeedbackCounter = 0
 
     private var isCompactWidth: Bool {
         horizontalSizeClass == .compact
@@ -33,41 +28,113 @@ struct FilmstripView: View {
         isCompactHeight ? .right : session.filmstripDockPosition
     }
 
-    private var usesDedicatedCurationFooter: Bool {
-        isCompactWidth || isCompactHeight
-    }
-
     var body: some View {
         VStack(spacing: 0) {
-            if session.conflictedItemsCount > 0 {
-                conflictAlertBanner
-                Divider()
-            }
+            FilmstripConflictBannerView(session: session)
 
             switch effectiveDockPosition {
             case .bottom:
                 VStack(spacing: 0) {
-                    canvasWithOptionalFooter
+                    FilmstripMainCanvasSection(session: session)
 
                     Divider()
 
-                    thumbnailStrip(position: .bottom)
+                    FilmstripThumbnailStripSection(session: session, position: .bottom)
                         .frame(height: isCompactWidth ? max(112, compactBottomDockHeight) : max(138, bottomDockHeight))
                         .background(.bar)
                 }
             case .right:
                 HStack(spacing: 0) {
-                    canvasWithOptionalFooter
+                    FilmstripMainCanvasSection(session: session)
 
                     Divider()
 
-                    thumbnailStrip(position: .right)
+                    FilmstripThumbnailStripSection(session: session, position: .right)
                         .frame(width: isCompactHeight ? max(132, compactRightDockWidth) : max(144, rightDockWidth))
                         .background(.bar)
                 }
             }
         }
-        .sensoryFeedback(.selection, trigger: curationFeedbackCounter)
+    }
+}
+
+private struct FilmstripConflictBannerView: View {
+    let session: CullingSession
+
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    var body: some View {
+        if session.conflictedItemsCount > 0 {
+            let shouldStack = horizontalSizeClass == .compact || dynamicTypeSize.isAccessibilitySize
+            let layout = shouldStack
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+                : AnyLayout(HStackLayout(alignment: .center, spacing: 12))
+
+            layout {
+                HStack(spacing: 12) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("\(session.conflictedItemsCount) Conflict\(session.conflictedItemsCount == 1 ? "" : "s") Detected")
+                            .font(.caption.weight(.semibold))
+                        Text("External changes diverged from local edits.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if !shouldStack {
+                    Spacer()
+                }
+
+                Button("Resolve…") {
+                    session.activeConflictItemID = session.selectedItemID
+                    session.isConflictSheetPresented = true
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.orange)
+                #if os(macOS)
+                .controlSize(.mini)
+                #else
+                .controlSize(.small)
+                #endif
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.orange.opacity(0.15))
+
+            Divider()
+        }
+    }
+}
+
+private struct FilmstripMainCanvasSection: View {
+    let session: CullingSession
+
+    @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+
+    @State private var curationFeedbackCounter = 0
+
+    private var isCompactWidth: Bool {
+        horizontalSizeClass == .compact
+    }
+
+    private var isCompactHeight: Bool {
+        verticalSizeClass == .compact
+    }
+
+    private var usesDedicatedCurationFooter: Bool {
+        isCompactWidth || isCompactHeight
+    }
+
+    var body: some View {
+        canvasWithOptionalFooter
+            .sensoryFeedback(.selection, trigger: curationFeedbackCounter)
     }
 
     @ViewBuilder
@@ -520,11 +587,15 @@ struct FilmstripView: View {
         return 0
         #endif
     }
+}
 
-    // MARK: - Unified Thumbnail Strip
+private struct FilmstripThumbnailStripSection: View {
+    let session: CullingSession
+    let position: FilmstripDockPosition
 
-    @ViewBuilder
-    private func thumbnailStrip(position: FilmstripDockPosition) -> some View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
         ScrollViewReader { proxy in
             let isHorizontal = position == .bottom
             let axis: Axis.Set = isHorizontal ? .horizontal : .vertical
@@ -574,6 +645,7 @@ struct FilmstripView: View {
             cacheGeneration: session.cacheGeneration,
             cachedThumbnail: session.inMemoryThumbnailImage(for: item, maxPixelSize: 360),
             aspectRatio: session.thumbnailAspectRatio(for: item),
+            needsHydration: session.needsHydration(for: item),
             onSelect: {
                 session.selectItemDirectly(id: item.id)
             },
@@ -589,50 +661,6 @@ struct FilmstripView: View {
         )
         .equatable()
         .id(item.id)
-    }
-
-    // MARK: - Conflict Alert Banner
-
-    private var conflictAlertBanner: some View {
-        let shouldStack = horizontalSizeClass == .compact || dynamicTypeSize.isAccessibilitySize
-        let layout = shouldStack
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
-            : AnyLayout(HStackLayout(alignment: .center, spacing: 12))
-
-        return layout {
-            HStack(spacing: 12) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange)
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("\(session.conflictedItemsCount) Conflict\(session.conflictedItemsCount == 1 ? "" : "s") Detected")
-                        .font(.caption.weight(.semibold))
-                    Text("External changes diverged from local edits.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            if !shouldStack {
-                Spacer()
-            }
-
-            Button("Resolve…") {
-                session.activeConflictItemID = session.selectedItemID
-                session.isConflictSheetPresented = true
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(.orange)
-            #if os(macOS)
-            .controlSize(.mini)
-            #else
-            .controlSize(.small)
-            #endif
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.orange.opacity(0.15))
     }
 }
 
@@ -1171,15 +1199,15 @@ struct FilmstripImageCanvasView: View {
             ?? session.inMemoryThumbnailImage(for: item, maxPixelSize: 360)
     }
 
-    private func currentImageSize(in containerSize: CGSize) -> CGSize {
-        if let cgImage = displayedImage {
+    private func currentImageSize(in containerSize: CGSize, image: CGImage? = nil) -> CGSize {
+        if let cgImage = image ?? displayedImage {
             return CGSize(width: cgImage.width, height: cgImage.height)
         }
         let ratio = session.thumbnailAspectRatio(for: item)
         return CGSize(width: max(1.0, ratio * 1000), height: 1000)
     }
 
-    private func activePanOffset(in containerSize: CGSize) -> CGSize {
+    private func activePanOffset(in containerSize: CGSize, image: CGImage? = nil) -> CGSize {
         if panOffset != .zero || dragOffset != .zero {
             return CGSize(width: panOffset.width + dragOffset.width, height: panOffset.height + dragOffset.height)
         }
@@ -1187,7 +1215,7 @@ struct FilmstripImageCanvasView: View {
             return CullingLayoutCalculator.calculatePanOffset(
                 forNormalizedAnchor: lock.normalizedAnchor,
                 containerSize: containerSize,
-                imageSize: currentImageSize(in: containerSize),
+                imageSize: currentImageSize(in: containerSize, image: image),
                 scale: lock.scale
             )
         }
@@ -1261,13 +1289,14 @@ struct FilmstripImageCanvasView: View {
         GeometryReader { geo in
             let isSwipeCullingActive = session.isSwipeModeEnabled && effectiveScale <= 1.0
             let isSwipeNavActive = !session.isSwipeModeEnabled && effectiveScale <= 1.0
-            let currentPan = activePanOffset(in: geo.size)
+            let resolvedImage = displayedImage
+            let currentPan = activePanOffset(in: geo.size, image: resolvedImage)
             let repState = session.previewRepresentation(for: item)
             let tiltAngle: Angle = (isSwipeCullingActive && !reduceMotion)
                 ? Angle.degrees(Double(min(12.0, max(-12.0, swipeTranslation / 25.0))))
                 : .zero
 
-            previewContent(containerSize: geo.size, currentPan: currentPan, tiltAngle: tiltAngle, isSwipeOffsetActive: isSwipeCullingActive || isSwipeNavActive)
+            previewContent(containerSize: geo.size, resolvedImage: resolvedImage, currentPan: currentPan, tiltAngle: tiltAngle, isSwipeOffsetActive: isSwipeCullingActive || isSwipeNavActive)
                 .gesture(
                     SpatialTapGesture(count: 2)
                         .onEnded { event in
@@ -1330,6 +1359,7 @@ struct FilmstripImageCanvasView: View {
     @ViewBuilder
     private func previewContent(
         containerSize: CGSize,
+        resolvedImage: CGImage?,
         currentPan: CGSize,
         tiltAngle: Angle,
         isSwipeOffsetActive: Bool
@@ -1337,7 +1367,7 @@ struct FilmstripImageCanvasView: View {
         ZStack {
             Color.clear
 
-            if let cgImage = displayedImage {
+            if let cgImage = resolvedImage {
                 Image(cgImage, scale: 1.0, orientation: .up, label: Text(item.displayFileName))
                     .resizable()
                     .scaledToFit()
@@ -1559,6 +1589,7 @@ struct FilmstripThumbnailCell: View, Equatable {
     var cacheGeneration: Int = 0
     var cachedThumbnail: CGImage? = nil
     var aspectRatio: CGFloat? = nil
+    var needsHydration: Bool? = nil
     var onSelect: (() -> Void)? = nil
     var loadThumbnail: (() async -> CGImage?)? = nil
     var onThumbnailLoaded: ((CGImage) -> Void)? = nil
@@ -1573,6 +1604,10 @@ struct FilmstripThumbnailCell: View, Equatable {
 
     private var displayedImage: CGImage? {
         thumbnail ?? cachedThumbnail
+    }
+
+    private var shouldHydrate: Bool {
+        needsHydration ?? (syncState == .loading)
     }
 
     private var thumbnailSize: CGSize {
@@ -1750,10 +1785,13 @@ struct FilmstripThumbnailCell: View, Equatable {
                 }
             }
         }
-        .task(id: syncState == .loading) {
-            if syncState == .loading {
+        .task(id: shouldHydrate) {
+            if shouldHydrate {
                 await hydrateMetadata?()
             }
+        }
+        .onDisappear {
+            thumbnail = nil
         }
     }
 
@@ -1799,6 +1837,7 @@ extension FilmstripThumbnailCell {
         lhs.previewSource == rhs.previewSource &&
         lhs.cacheGeneration == rhs.cacheGeneration &&
         lhs.aspectRatio == rhs.aspectRatio &&
+        lhs.needsHydration == rhs.needsHydration &&
         lhs.cachedThumbnail === rhs.cachedThumbnail
     }
 }

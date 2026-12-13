@@ -5,13 +5,6 @@ struct GridContentView: View {
     var gridColumns: [GridItem]
     private let usesCustomGridColumns: Bool
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @Environment(\.verticalSizeClass) private var verticalSizeClass
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-
-    @State private var curationFeedbackCounter = 0
-
     init(
         session: CullingSession,
         gridColumns: [GridItem]? = nil
@@ -21,19 +14,24 @@ struct GridContentView: View {
         self.gridColumns = gridColumns ?? [GridItem(.adaptive(minimum: 185, maximum: 260), spacing: 12)]
     }
 
-    private var effectiveGridColumns: [GridItem] {
-        if usesCustomGridColumns {
-            return gridColumns
+    var body: some View {
+        VStack(spacing: 0) {
+            GridConflictBannerView(session: session)
+            GridStatusSummaryBarView(session: session)
+            Divider()
+            GridItemsScrollView(
+                session: session,
+                gridColumns: gridColumns,
+                usesCustomGridColumns: usesCustomGridColumns
+            )
         }
-        if horizontalSizeClass == .compact {
-            return [GridItem(.adaptive(minimum: 155, maximum: 260), spacing: 10)]
-        }
-        return gridColumns
     }
+}
 
-    private var gridPaddingAndSpacing: CGFloat {
-        horizontalSizeClass == .compact ? 10 : 12
-    }
+private struct GridConflictBannerView: View {
+    let session: CullingSession
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     private var shouldStackConflictBanner: Bool {
         horizontalSizeClass == .compact || dynamicTypeSize.isAccessibilitySize
@@ -42,66 +40,62 @@ struct GridContentView: View {
     var body: some View {
         VStack(spacing: 0) {
             if session.conflictedItemsCount > 0 {
-                conflictBanner
+                let layout = shouldStackConflictBanner
+                    ? AnyLayout(VStackLayout(alignment: .leading, spacing: 10))
+                    : AnyLayout(HStackLayout(alignment: .center, spacing: 12))
+
+                layout {
+                    HStack(alignment: .top, spacing: 12) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                            .font(.headline)
+                            .accessibilityHidden(true)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(session.conflictedItemsCount) Metadata Conflict\(session.conflictedItemsCount == 1 ? "" : "s") Detected")
+                                .font(.subheadline.weight(.semibold))
+                            Text("External edits on disk diverged from local changes. Review and resolve before syncing.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    if !shouldStackConflictBanner {
+                        Spacer(minLength: 8)
+                    }
+
+                    Button("Resolve Conflicts…") {
+                        session.activeConflictItemID = nil
+                        session.isConflictSheetPresented = true
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                    #if os(macOS)
+                    .controlSize(.small)
+                    #else
+                    .controlSize(.regular)
+                    #endif
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.orange.opacity(0.15))
+
                 Divider()
             }
-
-            statusSummaryBar
-
-            Divider()
-
-            gridLayout
         }
-        .sensoryFeedback(.selection, trigger: curationFeedbackCounter)
         .sensoryFeedback(.warning, trigger: session.conflictedItemsCount) { oldCount, newCount in
             newCount > oldCount
         }
     }
+}
 
-    private var conflictBanner: some View {
-        let layout = shouldStackConflictBanner
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 10))
-            : AnyLayout(HStackLayout(alignment: .center, spacing: 12))
+private struct GridStatusSummaryBarView: View {
+    let session: CullingSession
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
-        return layout {
-            HStack(alignment: .top, spacing: 12) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange)
-                    .font(.headline)
-                    .accessibilityHidden(true)
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("\(session.conflictedItemsCount) Metadata Conflict\(session.conflictedItemsCount == 1 ? "" : "s") Detected")
-                        .font(.subheadline.weight(.semibold))
-                    Text("External edits on disk diverged from local changes. Review and resolve before syncing.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            if !shouldStackConflictBanner {
-                Spacer(minLength: 8)
-            }
-
-            Button("Resolve Conflicts…") {
-                session.activeConflictItemID = nil
-                session.isConflictSheetPresented = true
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(.orange)
-            #if os(macOS)
-            .controlSize(.small)
-            #else
-            .controlSize(.regular)
-            #endif
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.orange.opacity(0.15))
-    }
-
-    private var statusSummaryBar: some View {
+    var body: some View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 12) {
                 statusSummaryItems
@@ -165,8 +159,32 @@ struct GridContentView: View {
             .accessibilityElement(children: .combine)
         }
     }
+}
 
-    private var gridLayout: some View {
+private struct GridItemsScrollView: View {
+    let session: CullingSession
+    let gridColumns: [GridItem]
+    let usesCustomGridColumns: Bool
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @State private var curationFeedbackCounter = 0
+
+    private var effectiveGridColumns: [GridItem] {
+        if usesCustomGridColumns {
+            return gridColumns
+        }
+        if horizontalSizeClass == .compact {
+            return [GridItem(.adaptive(minimum: 155, maximum: 260), spacing: 10)]
+        }
+        return gridColumns
+    }
+
+    private var gridPaddingAndSpacing: CGFloat {
+        horizontalSizeClass == .compact ? 10 : 12
+    }
+
+    var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVGrid(columns: effectiveGridColumns, spacing: gridPaddingAndSpacing) {
@@ -182,6 +200,7 @@ struct GridContentView: View {
                             cachedThumbnail: session.inMemoryThumbnailImage(for: item, maxPixelSize: 360),
                             aspectRatio: session.thumbnailAspectRatio(for: item),
                             metadataDeckHeight: CullingLayoutCalculator.defaultGridMetadataDeckHeight,
+                            needsHydration: session.needsHydration(for: item),
                             onSelect: {
                                 if session.selectedItemID != item.id {
                                     curationFeedbackCounter &+= 1
@@ -216,6 +235,9 @@ struct GridContentView: View {
                 }
                 .padding(horizontalSizeClass == .compact ? 12 : 16)
             }
+            .modifier(GridScrollActivityModifier(onScrollActivity: {
+                session.notifyGridScrollingActivity()
+            }))
             .onChange(of: session.selectedItemID) { _, newID in
                 if let newID, session.viewMode == .grid {
                     scrollToItem(newID, using: proxy)
@@ -232,6 +254,7 @@ struct GridContentView: View {
                 }
             }
         }
+        .sensoryFeedback(.selection, trigger: curationFeedbackCounter)
     }
 
     private func scrollToItem(_ id: String, anchor: UnitPoint? = nil, using proxy: ScrollViewProxy) {
@@ -241,6 +264,22 @@ struct GridContentView: View {
             withAnimation(.easeInOut(duration: 0.15)) {
                 proxy.scrollTo(id, anchor: anchor)
             }
+        }
+    }
+}
+
+private struct GridScrollActivityModifier: ViewModifier {
+    let onScrollActivity: () -> Void
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, macOS 15.0, *) {
+            content.onScrollPhaseChange { _, newPhase in
+                if newPhase != .idle {
+                    onScrollActivity()
+                }
+            }
+        } else {
+            content
         }
     }
 }

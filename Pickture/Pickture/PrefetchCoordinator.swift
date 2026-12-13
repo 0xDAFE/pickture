@@ -32,6 +32,7 @@ actor PrefetchCoordinator {
 
     private(set) var lastSelectedIndex: Int?
     private(set) var lastSelectedID: String?
+    private(set) var lastPreviewSource: PreviewSource?
     private(set) var immediatePredecessorID: String?
     private(set) var lastDirection: Direction = .stationary
 
@@ -49,8 +50,15 @@ actor PrefetchCoordinator {
     var currentMinWorkers: Int { baselineWorkerCount }
     var currentLookaheadDepth: Int { configuredLookaheadDepth }
 
-    // Active prefetch tasks: [ItemID: Task<Void, Never>]
-    private var activePrefetchTasks: [String: Task<Void, Never>] = [:]
+    // Active prefetch tasks keyed by ItemID, tagged with PreviewSource so source switches
+    // immediately cancel stale-source work and never block scheduling for the new source.
+    private struct ActivePrefetchEntry {
+        let previewSource: PreviewSource
+        let token: UUID
+        let task: Task<Void, Never>
+    }
+
+    private var activePrefetchTasks: [String: ActivePrefetchEntry] = [:]
     private var pendingTargetItems: [MediaItem] = []
     private var activePreviewSource: PreviewSource = .preferRaster
 
@@ -115,25 +123,41 @@ actor PrefetchCoordinator {
     func navigate(
         selectedID: String?,
         visibleItems: [MediaItem],
-        previewSource: PreviewSource
+        previewSource: PreviewSource = .preferRaster,
+        selectedIndex: Int? = nil
     ) {
         // 1. Cancel existing idle warming & timer
         cancelIdleWarming()
 
-        guard let selectedID,
-              let currentIndex = visibleItems.firstIndex(where: { $0.id == selectedID }) else {
+        let resolvedIndex: Int?
+        if let selectedID {
+            if let hint = selectedIndex,
+               hint >= 0,
+               hint < visibleItems.count,
+               visibleItems[hint].id == selectedID {
+                resolvedIndex = hint
+            } else {
+                resolvedIndex = visibleItems.firstIndex(where: { $0.id == selectedID })
+            }
+        } else {
+            resolvedIndex = nil
+        }
+
+        guard let selectedID, let currentIndex = resolvedIndex else {
             cancelAll()
             lastSelectedIndex = nil
             lastSelectedID = nil
+            lastPreviewSource = nil
             immediatePredecessorID = nil
             return
         }
 
         let previousIndex = lastSelectedIndex
         let previousID = lastSelectedID
+        let previewSourceChanged = (lastPreviewSource != nil && lastPreviewSource != previewSource)
 
-        // Same item selected?
-        if currentIndex == previousIndex && selectedID == previousID {
+        // Same item AND same previewSource selected?
+        if currentIndex == previousIndex && selectedID == previousID && !previewSourceChanged {
             lastDirection = .stationary
             scheduleIdleWarming(visibleItems: visibleItems, currentIndex: currentIndex, previewSource: previewSource)
             return
@@ -143,7 +167,10 @@ actor PrefetchCoordinator {
         let direction: Direction
         let isSequential: Bool
 
-        if let prev = previousIndex {
+        if previewSourceChanged && currentIndex == previousIndex && selectedID == previousID {
+            direction = .stationary
+            isSequential = false
+        } else if let prev = previousIndex {
             let delta = currentIndex - prev
             if delta == 1 {
                 direction = .forward
@@ -175,7 +202,7 @@ actor PrefetchCoordinator {
         let isReversal = (direction == .forward && lastDirection == .backward) ||
                          (direction == .backward && lastDirection == .forward)
 
-        if isSequential && !isReversal && isWithinPauseThreshold {
+        if isSequential && !isReversal && !previewSourceChanged && isWithinPauseThreshold {
             consecutiveSequentialSteps += 1
             currentWorkerCount = min(maxWorkerCount, baselineWorkerCount + consecutiveSequentialSteps)
         } else {
@@ -204,6 +231,7 @@ actor PrefetchCoordinator {
         // - Selected frame
         // - Immediate predecessor (ADR-0007)
         // - Lookahead candidates in the active direction (avoids cancel/requeue churn during scrub)
+        // Only retain tasks matching the active previewSource; stale-source tasks are cancelled.
         var retainedIDs: Set<String> = [selectedID]
         if let predecessorID {
             retainedIDs.insert(predecessorID)
@@ -212,22 +240,28 @@ actor PrefetchCoordinator {
             retainedIDs.insert(visibleItems[idx].id)
         }
 
-        // Cancel tasks that are outside our retained working set
-        for (itemID, task) in activePrefetchTasks {
-            if !retainedIDs.contains(itemID) {
-                task.cancel()
+        // Cancel tasks outside our retained working set or targeting a stale PreviewSource
+        for (itemID, entry) in activePrefetchTasks {
+            if !retainedIDs.contains(itemID) || entry.previewSource != previewSource {
+                entry.task.cancel()
                 activePrefetchTasks.removeValue(forKey: itemID)
             }
         }
 
         lastSelectedIndex = currentIndex
         lastSelectedID = selectedID
+        lastPreviewSource = previewSource
         lastDirection = direction
 
-        // 6. Filter target items for those not yet cached and not already running in flight
+        // 6. Filter target items: skip .video items (FilmstripVideoCanvasView streams via AVPlayer directly),
+        // items already cached in memory, and items already in flight for this previewSource.
         let targetItems = targetIndices.compactMap { idx -> MediaItem? in
             let item = visibleItems[idx]
-            if isItemCached(item, previewSource) || activePrefetchTasks[item.id] != nil {
+            guard item.kind != .video else { return nil }
+            if isItemCached(item, previewSource) {
+                return nil
+            }
+            if let existing = activePrefetchTasks[item.id], existing.previewSource == previewSource {
                 return nil
             }
             return item
@@ -301,22 +335,29 @@ actor PrefetchCoordinator {
     private func drainPrefetchQueue() {
         while activePrefetchTasks.count < currentWorkerCount, !pendingTargetItems.isEmpty {
             let item = pendingTargetItems.removeFirst()
+            guard item.kind != .video else { continue }
             let itemID = item.id
-            if activePrefetchTasks[itemID] != nil || isItemCached(item, activePreviewSource) {
+            let source = activePreviewSource
+            if let existing = activePrefetchTasks[itemID], existing.previewSource == source {
                 continue
             }
-            let source = activePreviewSource
-            let task = Task(priority: .medium) { [weak self, previewFetcher] in
+            if isItemCached(item, source) {
+                continue
+            }
+            let token = UUID()
+            let task = Task.detached(priority: .medium) { [weak self, previewFetcher] in
                 guard !Task.isCancelled else { return }
                 await previewFetcher(item, source)
-                await self?.taskDidComplete(itemID: itemID)
+                await self?.taskDidComplete(itemID: itemID, token: token)
             }
-            activePrefetchTasks[itemID] = task
+            activePrefetchTasks[itemID] = ActivePrefetchEntry(previewSource: source, token: token, task: task)
         }
     }
 
-    private func taskDidComplete(itemID: String) {
-        activePrefetchTasks.removeValue(forKey: itemID)
+    private func taskDidComplete(itemID: String, token: UUID) {
+        if activePrefetchTasks[itemID]?.token == token {
+            activePrefetchTasks.removeValue(forKey: itemID)
+        }
         drainPrefetchQueue()
     }
 
@@ -327,7 +368,7 @@ actor PrefetchCoordinator {
     ) {
         guard isIdleWarmingEnabled else { return }
         idleTimerTask?.cancel()
-        idleTimerTask = Task(priority: .userInitiated) { [weak self, idleDelayNanoseconds] in
+        idleTimerTask = Task.detached(priority: .utility) { [weak self, idleDelayNanoseconds] in
             do {
                 try await Task.sleep(nanoseconds: idleDelayNanoseconds)
             } catch {
@@ -374,6 +415,7 @@ actor PrefetchCoordinator {
         for idx in warmIndices {
             guard !Task.isCancelled else { break }
             let item = visibleItems[idx]
+            guard item.kind != .video else { continue }
             if !isItemCached(item, previewSource) {
                 await previewFetcher(item, previewSource)
                 await Task.yield()
@@ -390,10 +432,11 @@ actor PrefetchCoordinator {
     func cancelAll() {
         cancelIdleWarming()
         pendingTargetItems.removeAll()
-        for (_, task) in activePrefetchTasks {
-            task.cancel()
+        for (_, entry) in activePrefetchTasks {
+            entry.task.cancel()
         }
         activePrefetchTasks.removeAll()
+        lastPreviewSource = nil
         consecutiveSequentialSteps = 0
         currentWorkerCount = baselineWorkerCount
     }

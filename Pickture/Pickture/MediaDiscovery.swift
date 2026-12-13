@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Encapsulates directory traversal, cache folder skipping, and MediaPair matching
 /// behind a deep module seam.
@@ -9,31 +10,62 @@ nonisolated enum MediaDiscovery {
         let progress: Double
     }
 
-    /// Discovers media items across a directory tree according to the specified SubfolderMode.
+    /// Discovers media items across a directory tree according to the specified SubfolderMode
+    /// using a single-pass traversal (listing each directory at most once).
     static func discoverItems(
         in rootURL: URL,
         mode: SubfolderMode,
         storageRootURL: URL,
         fileManager: FileManager = FileManager()
     ) throws -> [MediaItem] {
-        let directories = try collectDirectories(
-            from: rootURL,
-            mode: mode,
-            storageRootURL: storageRootURL,
-            fileManager: fileManager
-        )
-        var allItems: [MediaItem] = []
-
-        for directoryURL in directories {
-            let dirItems = try discoverItems(
-                inSingleDirectory: directoryURL,
-                rootURL: rootURL,
+        let standardizedRoot = rootURL.standardizedFileURL
+        guard mode == .recursive else {
+            let items = try discoverItems(
+                inSingleDirectory: standardizedRoot,
+                rootURL: standardizedRoot,
                 fileManager: fileManager
             )
-            allItems.append(contentsOf: dirItems)
+            return items.sorted(by: Self.mediaItemSortComparator)
+        }
+
+        let storagePathPrefix = storageRootURL.standardizedFileURL.path
+        var pendingDirs: [URL] = [standardizedRoot]
+        var cursor = 0
+        var allItems: [MediaItem] = []
+
+        while cursor < pendingDirs.count {
+            let directoryURL = pendingDirs[cursor]
+            cursor += 1
+            let scanned = try scanSingleDirectory(
+                directoryURL,
+                rootURL: standardizedRoot,
+                storagePathPrefix: storagePathPrefix,
+                fileManager: fileManager
+            )
+            allItems.append(contentsOf: scanned.items)
+            if !scanned.subdirectories.isEmpty {
+                pendingDirs.append(contentsOf: scanned.subdirectories)
+            }
         }
 
         return allItems.sorted(by: Self.mediaItemSortComparator)
+    }
+
+    /// Asynchronously discovers media items off `@MainActor` and off Swift's cooperative thread pool.
+    @concurrent
+    static func discoverItemsAsync(
+        in rootURL: URL,
+        mode: SubfolderMode,
+        storageRootURL: URL
+    ) async throws -> [MediaItem] {
+        try await BlockingIOExecutor.run(qos: .userInitiated) {
+            try discoverItems(
+                in: rootURL,
+                mode: mode,
+                storageRootURL: storageRootURL,
+                fileManager: FileManager()
+            )
+        }
     }
 
     /// Discovers media items strictly within a single directory, pairing RAW + raster files sharing a common basename.
@@ -42,9 +74,27 @@ nonisolated enum MediaDiscovery {
         rootURL: URL,
         fileManager: FileManager = FileManager()
     ) throws -> [MediaItem] {
+        try scanSingleDirectory(
+            directoryURL,
+            rootURL: rootURL,
+            storagePathPrefix: nil,
+            fileManager: fileManager
+        ).items
+    }
+
+    /// Performs a single `contentsOfDirectory` listing, caches it in `DirectoryListingCache`,
+    /// pairs media items in the directory, and optionally returns non-ignored subdirectories
+    /// for single-pass recursive traversal.
+    private static func scanSingleDirectory(
+        _ directoryURL: URL,
+        rootURL: URL,
+        storagePathPrefix: String?,
+        fileManager: FileManager
+    ) throws -> (items: [MediaItem], subdirectories: [URL]) {
+        let propertyKeys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey, .isHiddenKey, .isPackageKey]
         let contents = try fileManager.contentsOfDirectory(
             at: directoryURL,
-            includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .isHiddenKey],
+            includingPropertiesForKeys: propertyKeys,
             options: [.skipsHiddenFiles, .skipsPackageDescendants]
         )
         DirectoryListingCache.shared.setContents(contents, for: directoryURL)
@@ -52,10 +102,19 @@ nonisolated enum MediaDiscovery {
         var mediaFiles: [MediaFile] = []
         var sidecarsByLowerBase: [String: URL] = [:]
         var exactBasenameSidecars: Set<String> = []
+        var subdirectories: [URL] = []
 
         for fileURL in contents {
-            let values = try? fileURL.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey])
+            let values = try? fileURL.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .isPackageKey])
             if values?.isDirectory == true {
+                if let storagePathPrefix, values?.isPackage != true {
+                    let standardized = fileURL.standardizedFileURL
+                    let isStoragePath = standardized.path == storagePathPrefix
+                        || standardized.path.hasPrefix(storagePathPrefix + "/")
+                    if !isStoragePath && !Self.isIgnoredNonMediaDirectory(name: standardized.lastPathComponent) {
+                        subdirectories.append(standardized)
+                    }
+                }
                 continue
             }
             let ext = fileURL.pathExtension.lowercased()
@@ -86,12 +145,17 @@ nonisolated enum MediaDiscovery {
             mediaFiles.append(MediaFile(url: fileURL, formatKind: formatKind))
         }
 
-        return Self.pairDirectoryMediaFiles(
+        if subdirectories.count > 1 {
+            subdirectories.sort { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+        }
+
+        let items = Self.pairDirectoryMediaFiles(
             mediaFiles,
             sidecarsByLowerBase: sidecarsByLowerBase,
             directoryURL: directoryURL,
             rootURL: rootURL
         )
+        return (items: items, subdirectories: subdirectories)
     }
 
     /// Deterministic comparator for MediaItems: primary sort by baseName, secondary by relative directory path, fallback to ID.
@@ -146,25 +210,28 @@ nonisolated enum MediaDiscovery {
             options: [.skipsHiddenFiles, .skipsPackageDescendants]
         ) {
             for case let url as URL in enumerator {
+                // Query prefetched property cache on the enumerator's original URL before standardizing
+                let values = try? url.resourceValues(forKeys: [.isDirectoryKey])
+                guard values?.isDirectory == true else {
+                    continue
+                }
                 let standardized = url.standardizedFileURL
                 let isStoragePath = standardized.path == storagePathPrefix || standardized.path.hasPrefix(storagePathPrefix + "/")
                 if isStoragePath || Self.isIgnoredNonMediaDirectory(name: standardized.lastPathComponent) {
                     enumerator.skipDescendants()
                     continue
                 }
-                let values = try? standardized.resourceValues(forKeys: [.isDirectoryKey])
-                if values?.isDirectory == true {
-                    directories.append(standardized)
-                }
+                directories.append(standardized)
             }
         }
 
         return directories.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
     }
 
-    /// Streams discovered items asynchronously in directory batches.
-    /// Traversal runs in Task.detached at .userInitiated priority with an isolated local FileManager
-    /// to eliminate Main Thread NAS beachballs and stream results progressively to the UI.
+    /// Streams discovered items asynchronously in single-pass directory batches.
+    /// All blocking FileManager traversal runs via `BlockingIOExecutor` off `@MainActor`
+    /// and off Swift Concurrency's cooperative thread pool, yielding results immediately
+    /// per directory without traversing the subtree twice.
     static func streamDiscoveredItems(
         from rootURL: URL,
         mode: SubfolderMode,
@@ -172,40 +239,58 @@ nonisolated enum MediaDiscovery {
         fileManagerFactory: (@Sendable () -> FileManager)? = nil
     ) -> AsyncThrowingStream<DiscoveredBatch, Error> {
         AsyncThrowingStream { continuation in
+            let cancelled = OSAllocatedUnfairLock(initialState: false)
             let task = Task.detached(priority: .userInitiated) {
                 do {
-                    let fm = fileManagerFactory?() ?? FileManager()
-                    let standardizedRoot = rootURL.standardizedFileURL
-                    var isDir: ObjCBool = false
-                    guard fm.fileExists(atPath: standardizedRoot.path, isDirectory: &isDir), isDir.boolValue else {
-                        continuation.finish(throwing: CocoaError(.fileReadNoSuchFile))
-                        return
-                    }
+                    try await BlockingIOExecutor.run(qos: .userInitiated) {
+                        let fm = fileManagerFactory?() ?? FileManager()
+                        let standardizedRoot = rootURL.standardizedFileURL
+                        var isDir: ObjCBool = false
+                        guard fm.fileExists(atPath: standardizedRoot.path, isDirectory: &isDir), isDir.boolValue else {
+                            throw CocoaError(.fileReadNoSuchFile)
+                        }
 
-                    let directories = try collectDirectories(
-                        from: standardizedRoot,
-                        mode: mode,
-                        storageRootURL: storageRootURL,
-                        fileManager: fm
-                    )
-                    let totalDirs = max(directories.count, 1)
+                        let storagePathPrefix = (mode == .recursive) ? storageRootURL.standardizedFileURL.path : nil
+                        var pendingDirs: [URL] = [standardizedRoot]
+                        var cursor = 0
+                        var processedDirs = 0
+                        var lastProgress = 0.0
 
-                    for (index, dirURL) in directories.enumerated() {
-                        if Task.isCancelled { break }
-                        let dirItems = try discoverItems(
-                            inSingleDirectory: dirURL,
-                            rootURL: standardizedRoot,
-                            fileManager: fm
-                        )
-                        let progress = Double(index + 1) / Double(totalDirs)
-                        continuation.yield(DiscoveredBatch(items: dirItems, progress: progress))
+                        while cursor < pendingDirs.count {
+                            if cancelled.withLock({ $0 }) { break }
+                            let dirURL = pendingDirs[cursor]
+                            cursor += 1
+                            let scanned = try scanSingleDirectory(
+                                dirURL,
+                                rootURL: standardizedRoot,
+                                storagePathPrefix: storagePathPrefix,
+                                fileManager: fm
+                            )
+                            if !scanned.subdirectories.isEmpty {
+                                pendingDirs.append(contentsOf: scanned.subdirectories)
+                            }
+                            processedDirs += 1
+                            let isDone = cursor >= pendingDirs.count
+                            let progress: Double
+                            if isDone {
+                                progress = 1.0
+                            } else {
+                                let raw = Double(processedDirs) / Double(max(pendingDirs.count, 1))
+                                progress = min(0.99, max(lastProgress, raw))
+                            }
+                            lastProgress = progress
+                            continuation.yield(DiscoveredBatch(items: scanned.items, progress: progress))
+                        }
                     }
+                    continuation.finish()
+                } catch is CancellationError {
                     continuation.finish()
                 } catch {
                     continuation.finish(throwing: error)
                 }
             }
             continuation.onTermination = { _ in
+                cancelled.withLock { $0 = true }
                 task.cancel()
             }
         }
@@ -247,7 +332,7 @@ nonisolated enum MediaDiscovery {
                     return sidecar
                 }
             }
-            return SidecarCodec.resolveSidecarReadURL(for: item)
+            return nil
         }
 
         func makeItem(

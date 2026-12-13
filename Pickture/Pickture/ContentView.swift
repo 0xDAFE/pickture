@@ -23,6 +23,7 @@ struct ContentView: View {
     @State private var isSettingsPresented = false
     @State private var isCloseConfirmationPresented = false
     @State private var pendingWritesCountForClose = 0
+    @State private var activeOpenTask: Task<Void, Never>?
     @FocusState private var isWorkspaceFocused: Bool
 
     init(
@@ -56,12 +57,15 @@ struct ContentView: View {
             switch result {
             case .success(let urls):
                 guard let folderURL = urls.first else { return }
-                Task {
+                activeOpenTask?.cancel()
+                activeOpenTask = Task {
                     do {
                         try await session.openFolderAsync(at: folderURL, lazySidecars: true)
+                        guard !Task.isCancelled else { return }
                         session.lastErrorMessage = nil
                         preferredCompactColumn = .detail
                     } catch {
+                        guard !Task.isCancelled, !(error is CancellationError) else { return }
                         session.lastErrorMessage = error.localizedDescription
                         preferredCompactColumn = .sidebar
                     }
@@ -135,12 +139,15 @@ struct ContentView: View {
     }
 
     private func handleReopenRecentFolder(_ recent: RecentFolder) {
-        Task {
+        activeOpenTask?.cancel()
+        activeOpenTask = Task {
             do {
                 try await session.reopenRecentFolderAsync(recent, lazySidecars: true)
+                guard !Task.isCancelled else { return }
                 session.lastErrorMessage = nil
                 preferredCompactColumn = .detail
             } catch {
+                guard !Task.isCancelled, !(error is CancellationError) else { return }
                 session.lastErrorMessage = error.localizedDescription
                 preferredCompactColumn = .sidebar
             }
@@ -148,6 +155,8 @@ struct ContentView: View {
     }
 
     private func handleCloseFolder(force: Bool = false) {
+        activeOpenTask?.cancel()
+        activeOpenTask = nil
         Task {
             let result = await session.closeFolder(force: force)
             switch result {

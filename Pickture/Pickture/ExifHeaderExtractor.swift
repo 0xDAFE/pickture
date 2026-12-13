@@ -5,12 +5,19 @@ import ImageIO
 nonisolated enum ExifHeaderExtractor {
     /// Extracts ExifMetadata for a MediaItem by reading headers only (CGImageSourceCopyPropertiesAtIndex),
     /// preferring the smaller raster file in a MediaPair before falling back to RAW header bytes.
-    nonisolated static func extractHeaderExif(for item: MediaItem) -> ExifMetadata {
+    /// On `.networkShare`, skips opening 40-80 MB paired RAW files whenever the paired raster already yields EXIF metadata.
+    nonisolated static func extractHeaderExif(
+        for item: MediaItem,
+        volumeProfile: StorageVolumeProfile = .internalSSD
+    ) -> ExifMetadata {
         guard item.kind != .video else {
             return ExifMetadata()
         }
         if let pair = item.mediaPair {
             let rasterExif = extract(from: pair.rasterFile.url)
+            if volumeProfile == .networkShare && !rasterExif.isEmpty {
+                return rasterExif
+            }
             let isRasterComplete = rasterExif.cameraModel != nil
                 && rasterExif.lensModel != nil
                 && rasterExif.focalLength != nil
@@ -30,27 +37,37 @@ nonisolated enum ExifHeaderExtractor {
         }
     }
 
-    /// Asynchronously extracts ExifMetadata in batch off the caller's actor context,
-    /// using a bounded TaskGroup worker pool that dynamically scales based on StorageVolumeProfile,
-    /// while supporting pause/resume checks during active culling navigation and streaming progress.
+    /// Asynchronously extracts ExifMetadata in batch off `@MainActor` and off Swift's cooperative
+    /// thread pool (via `BlockingIOExecutor`), using a bounded TaskGroup worker pool that dynamically
+    /// scales based on StorageVolumeProfile while supporting pause/resume checks during active culling
+    /// navigation and streaming progress.
+    @concurrent
     nonisolated static func extractBatch(
         for items: [MediaItem],
         volumeProfile: StorageVolumeProfile = .internalSSD,
+        isHighSpeedLAN: Bool = false,
         isPaused: @escaping @Sendable () async -> Bool = { false },
         onProgress: (@Sendable (Int, String, ExifMetadata) async -> Void)? = nil
     ) async -> [(String, ExifMetadata)] {
         await extractBatchInternal(
             for: items,
             volumeProfile: volumeProfile,
+            isHighSpeedLAN: isHighSpeedLAN,
             isPaused: isPaused,
-            extractItem: { extractHeaderExif(for: $0) },
+            extractItem: { item in
+                await BlockingIOExecutor.run(qos: .utility) {
+                    extractHeaderExif(for: item, volumeProfile: volumeProfile)
+                }
+            },
             onProgress: onProgress
         )
     }
 
+    @concurrent
     internal nonisolated static func extractBatchInternal(
         for items: [MediaItem],
         volumeProfile: StorageVolumeProfile = .internalSSD,
+        isHighSpeedLAN: Bool = false,
         isPaused: @escaping @Sendable () async -> Bool = { false },
         extractItem: @escaping @Sendable (MediaItem) async -> ExifMetadata,
         onProgress: (@Sendable (Int, String, ExifMetadata) async -> Void)? = nil
@@ -58,9 +75,22 @@ nonisolated enum ExifHeaderExtractor {
         guard !items.isEmpty else { return [] }
 
         var results: [(String, ExifMetadata)?] = Array(repeating: nil, count: items.count)
-        let maxWorkers = max(1, volumeProfile.defaultExifPreloadWorkers)
+        let maxWorkers = max(1, volumeProfile.effectiveExifPreloadWorkers(isHighSpeedLAN: isHighSpeedLAN))
         var nextIndex = 0
         var processed = 0
+
+        // Single coordinator-level pause wait with progressive backoff (25ms -> 150ms)
+        // avoids N workers independently polling @MainActor every 50ms.
+        @Sendable func waitWhilePaused() async {
+            var sleepNs: UInt64 = 25_000_000
+            let maxSleepNs: UInt64 = 150_000_000
+            while !Task.isCancelled {
+                let paused = await isPaused()
+                guard paused else { break }
+                try? await Task.sleep(nanoseconds: sleepNs)
+                sleepNs = min(maxSleepNs, sleepNs * 2)
+            }
+        }
 
         await withTaskGroup(of: (Int, String, ExifMetadata)?.self) { group in
             func enqueueNextWorker(into group: inout TaskGroup<(Int, String, ExifMetadata)?>) {
@@ -69,17 +99,15 @@ nonisolated enum ExifHeaderExtractor {
                 let item = items[index]
                 nextIndex += 1
                 group.addTask {
-                    while await isPaused() && !Task.isCancelled {
-                        try? await Task.sleep(nanoseconds: 50_000_000)
-                    }
                     if Task.isCancelled { return nil }
                     let exif = await extractItem(item)
                     return (index, item.id, exif)
                 }
             }
 
+            await waitWhilePaused()
             let initialCount = min(maxWorkers, items.count)
-            while nextIndex < initialCount {
+            while nextIndex < initialCount && !Task.isCancelled {
                 enqueueNextWorker(into: &group)
             }
 
@@ -93,7 +121,12 @@ nonisolated enum ExifHeaderExtractor {
                     processed += 1
                     await onProgress?(processed, itemID, exif)
                 }
-                enqueueNextWorker(into: &group)
+                if nextIndex < items.count && !Task.isCancelled {
+                    await waitWhilePaused()
+                    if !Task.isCancelled {
+                        enqueueNextWorker(into: &group)
+                    }
+                }
             }
         }
 
