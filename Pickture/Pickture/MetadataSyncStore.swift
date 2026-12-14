@@ -1,10 +1,6 @@
-import Dispatch
 import Foundation
 import OSLog
 import SQLite3
-#if canImport(UIKit)
-import UIKit
-#endif
 
 nonisolated private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
@@ -46,19 +42,10 @@ nonisolated struct MetadataSyncRecord: Codable, Hashable, Sendable {
 /// - Unsynced records (`.pendingWrite`, `.conflicted`, `.syncError`) are never evicted until
 ///   resolved/synced or explicitly cleared, preserving durability visibility across sessions.
 nonisolated private final class RecordCache: @unchecked Sendable {
-    private final class LRUNode {
-        let key: String
-        weak var prev: LRUNode?
-        var next: LRUNode?
-        init(key: String) { self.key = key }
-    }
-
     private let lock = NSLock()
     private let maxSyncedEntries: Int
     private var records: [String: MetadataSyncRecord] = [:]
-    private var syncedNodes: [String: LRUNode] = [:]
-    private var head: LRUNode?
-    private var tail: LRUNode?
+    private var syncedOrder = LRUKeyList<String>()
 
     init(maxSyncedEntries: Int) {
         self.maxSyncedEntries = max(0, maxSyncedEntries)
@@ -66,77 +53,15 @@ nonisolated private final class RecordCache: @unchecked Sendable {
 
     deinit {
         lock.withLock {
-            clearSyncedLRUNodesLocked()
+            syncedOrder.removeAll()
             records.removeAll()
         }
     }
 
-    private func insertAtHeadLocked(_ node: LRUNode) {
-        node.prev = nil
-        node.next = head
-        head?.prev = node
-        head = node
-        if tail == nil {
-            tail = node
-        }
-    }
-
-    private func unlinkLocked(_ node: LRUNode) {
-        let prev = node.prev
-        let next = node.next
-        if let prev {
-            prev.next = next
-        } else {
-            head = next
-        }
-        if let next {
-            next.prev = prev
-        } else {
-            tail = prev
-        }
-        node.prev = nil
-        node.next = nil
-    }
-
-    private func touchSyncedLocked(_ id: String) {
-        if let existing = syncedNodes[id] {
-            guard head !== existing else { return }
-            unlinkLocked(existing)
-            insertAtHeadLocked(existing)
-        } else {
-            let node = LRUNode(key: id)
-            syncedNodes[id] = node
-            insertAtHeadLocked(node)
-        }
-    }
-
-    private func removeSyncedNodeLocked(_ id: String) {
-        guard let node = syncedNodes.removeValue(forKey: id) else { return }
-        unlinkLocked(node)
-    }
-
-    private func clearSyncedLRUNodesLocked() {
-        var cursor = head
-        while let node = cursor {
-            let next = node.next
-            node.prev = nil
-            node.next = nil
-            cursor = next
-        }
-        head = nil
-        tail = nil
-        syncedNodes.removeAll()
-    }
-
     private func evictSyncedOverflowLocked(preserving preservedID: String? = nil) {
-        while syncedNodes.count > maxSyncedEntries {
-            var candidate = tail
-            while let node = candidate, node.key == preservedID {
-                candidate = node.prev
-            }
-            guard let victim = candidate else { break }
-            removeSyncedNodeLocked(victim.key)
-            records.removeValue(forKey: victim.key)
+        while syncedOrder.count > maxSyncedEntries {
+            guard let victimKey = syncedOrder.popLRU(preserving: preservedID) else { break }
+            records.removeValue(forKey: victimKey)
         }
     }
 
@@ -144,14 +69,14 @@ nonisolated private final class RecordCache: @unchecked Sendable {
         records[id] = record
         if record.syncState == .synced {
             if maxSyncedEntries == 0 {
-                removeSyncedNodeLocked(id)
+                syncedOrder.remove(id)
                 records.removeValue(forKey: id)
             } else {
-                touchSyncedLocked(id)
+                syncedOrder.touch(id)
                 evictSyncedOverflowLocked(preserving: id)
             }
         } else {
-            removeSyncedNodeLocked(id)
+            syncedOrder.remove(id)
         }
     }
 
@@ -160,14 +85,14 @@ nonisolated private final class RecordCache: @unchecked Sendable {
     }
 
     var syncedCount: Int {
-        lock.withLock { syncedNodes.count }
+        lock.withLock { syncedOrder.count }
     }
 
     func get(_ id: String) -> MetadataSyncRecord? {
         lock.withLock {
             guard let rec = records[id] else { return nil }
             if rec.syncState == .synced {
-                touchSyncedLocked(id)
+                syncedOrder.touch(id)
             }
             return rec
         }
@@ -182,7 +107,7 @@ nonisolated private final class RecordCache: @unchecked Sendable {
                 if let rec = records[id] {
                     found[id] = rec
                     if rec.syncState == .synced {
-                        touchSyncedLocked(id)
+                        syncedOrder.touch(id)
                     }
                 } else {
                     missing.append(id)
@@ -213,13 +138,13 @@ nonisolated private final class RecordCache: @unchecked Sendable {
 
     func setAll(_ newRecords: [String: MetadataSyncRecord]) {
         lock.withLock {
-            clearSyncedLRUNodesLocked()
+            syncedOrder.removeAll()
             records = newRecords
             for (id, rec) in newRecords where rec.syncState == .synced {
                 if maxSyncedEntries == 0 {
                     records.removeValue(forKey: id)
                 } else {
-                    touchSyncedLocked(id)
+                    syncedOrder.touch(id)
                 }
             }
             evictSyncedOverflowLocked()
@@ -238,16 +163,16 @@ nonisolated private final class RecordCache: @unchecked Sendable {
 
     func evictSynced() {
         lock.withLock {
-            for key in syncedNodes.keys {
+            for key in syncedOrder.keys {
                 records.removeValue(forKey: key)
             }
-            clearSyncedLRUNodesLocked()
+            syncedOrder.removeAll()
         }
     }
 
     func removeAll() {
         lock.withLock {
-            clearSyncedLRUNodesLocked()
+            syncedOrder.removeAll()
             records.removeAll()
         }
     }
@@ -267,16 +192,14 @@ actor MetadataSyncStore {
     let storeDirectoryURL: URL
     let databaseURL: URL
     /// **Concurrency Safety Invariant**:
-    /// - Protected by `dbLock` for all SQLite C API calls (including `deinit` close and `nonisolated` scoped reads).
-    /// - `dbLock` is never nested with `RecordCache.lock` and is never held across `await`.
-    private nonisolated let dbLock = NSLock()
+    /// - `db` is accessed exclusively on `MetadataSyncStore`'s actor executor after `init`
+    ///   and closed solely in `deinit`.
     private nonisolated(unsafe) var db: OpaquePointer?
     private let jsonEncoder = JSONEncoder()
     private let jsonDecoder = JSONDecoder()
 
     nonisolated private let cache: RecordCache
-    private nonisolated(unsafe) var memoryWarningObserver: (any NSObjectProtocol)?
-    private nonisolated(unsafe) var memoryPressureSource: (any DispatchSourceMemoryPressure)?
+    private nonisolated let memoryPressureObserver: MemoryPressureObserver
 
     init(
         storeDirectoryURL: URL,
@@ -314,39 +237,15 @@ actor MetadataSyncStore {
         recordCache.setAll(initialUnsynced)
 
         self.db = rawDB
-
-        #if canImport(UIKit)
-        self.memoryWarningObserver = NotificationCenter.default.addObserver(
-            forName: UIApplication.didReceiveMemoryWarningNotification,
-            object: nil,
-            queue: nil
-        ) { [weak recordCache] _ in
+        self.memoryPressureObserver = MemoryPressureObserver { [weak recordCache] in
             recordCache?.evictSynced()
         }
-        #endif
-
-        let source = DispatchSource.makeMemoryPressureSource(
-            eventMask: [.warning, .critical],
-            queue: .global(qos: .utility)
-        )
-        source.setEventHandler { [weak recordCache] in
-            recordCache?.evictSynced()
-        }
-        source.resume()
-        self.memoryPressureSource = source
     }
 
     deinit {
-        if let memoryWarningObserver {
-            NotificationCenter.default.removeObserver(memoryWarningObserver)
-        }
-        memoryPressureSource?.cancel()
-        memoryPressureSource = nil
-        dbLock.withLock {
-            if let db {
-                sqlite3_close_v2(db)
-                self.db = nil
-            }
+        if let db {
+            sqlite3_close_v2(db)
+            self.db = nil
         }
     }
 
@@ -382,9 +281,7 @@ actor MetadataSyncStore {
     }
 
     private func execute(_ sql: String) {
-        dbLock.withLock {
-            Self.execute(sql: sql, on: db)
-        }
+        Self.execute(sql: sql, on: db)
     }
 
     private enum SQLParam {
@@ -394,32 +291,30 @@ actor MetadataSyncStore {
     }
 
     private func executeStatement(_ sql: String, params: [SQLParam]) {
-        dbLock.withLock {
-            guard let db else { return }
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-                let errorMsg = String(cString: sqlite3_errmsg(db))
-                Self.logger.error("SQLite prepare error: \(errorMsg, privacy: .public) for sql: \(sql, privacy: .public)")
-                return
-            }
-            defer { sqlite3_finalize(stmt) }
+        guard let db else { return }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            let errorMsg = String(cString: sqlite3_errmsg(db))
+            Self.logger.error("SQLite prepare error: \(errorMsg, privacy: .public) for sql: \(sql, privacy: .public)")
+            return
+        }
+        defer { sqlite3_finalize(stmt) }
 
-            for (index, param) in params.enumerated() {
-                let col = Int32(index + 1)
-                switch param {
-                case .text(let str):
-                    sqlite3_bind_text(stmt, col, (str as NSString).utf8String, -1, SQLITE_TRANSIENT)
-                case .real(let val):
-                    sqlite3_bind_double(stmt, col, val)
-                case .null:
-                    sqlite3_bind_null(stmt, col)
-                }
+        for (index, param) in params.enumerated() {
+            let col = Int32(index + 1)
+            switch param {
+            case .text(let str):
+                sqlite3_bind_text(stmt, col, (str as NSString).utf8String, -1, SQLITE_TRANSIENT)
+            case .real(let val):
+                sqlite3_bind_double(stmt, col, val)
+            case .null:
+                sqlite3_bind_null(stmt, col)
             }
+        }
 
-            if sqlite3_step(stmt) != SQLITE_DONE {
-                let errorMsg = String(cString: sqlite3_errmsg(db))
-                Self.logger.error("SQLite step error: \(errorMsg, privacy: .public) for sql: \(sql, privacy: .public)")
-            }
+        if sqlite3_step(stmt) != SQLITE_DONE {
+            let errorMsg = String(cString: sqlite3_errmsg(db))
+            Self.logger.error("SQLite step error: \(errorMsg, privacy: .public) for sql: \(sql, privacy: .public)")
         }
     }
 
@@ -496,7 +391,7 @@ actor MetadataSyncStore {
         return loaded
     }
 
-    private nonisolated func queryRecordLocked(for itemID: String, decoder: JSONDecoder) -> MetadataSyncRecord? {
+    private func queryRecordLocked(for itemID: String, decoder: JSONDecoder) -> MetadataSyncRecord? {
         guard let db else { return nil }
         let sql = "SELECT item_id, metadata, base_snapshot, exif, sync_state, conflict, updated_at FROM sync_records WHERE item_id = ? LIMIT 1;"
         var stmt: OpaquePointer?
@@ -509,7 +404,7 @@ actor MetadataSyncStore {
         return Self.parseRecord(from: stmt, decoder: decoder)
     }
 
-    private nonisolated func queryRecordsLocked(for itemIDs: [String], decoder: JSONDecoder) -> [String: MetadataSyncRecord] {
+    private func queryRecordsLocked(for itemIDs: [String], decoder: JSONDecoder) -> [String: MetadataSyncRecord] {
         guard let db, !itemIDs.isEmpty else { return [:] }
         var loaded: [String: MetadataSyncRecord] = [:]
         let chunkSize = 500
@@ -540,19 +435,13 @@ actor MetadataSyncStore {
         return loaded
     }
 
-    private nonisolated func loadRecordsFromSQLite(for itemIDs: [String]) -> [String: MetadataSyncRecord] {
+    private func loadRecordsFromSQLite(for itemIDs: [String]) -> [String: MetadataSyncRecord] {
         guard !itemIDs.isEmpty else { return [:] }
-        let decoder = JSONDecoder()
-        return dbLock.withLock {
-            queryRecordsLocked(for: itemIDs, decoder: decoder)
-        }
+        return queryRecordsLocked(for: itemIDs, decoder: jsonDecoder)
     }
 
-    private nonisolated func loadRecordFromSQLite(for itemID: String) -> MetadataSyncRecord? {
-        let decoder = JSONDecoder()
-        return dbLock.withLock {
-            queryRecordLocked(for: itemID, decoder: decoder)
-        }
+    private func loadRecordFromSQLite(for itemID: String) -> MetadataSyncRecord? {
+        queryRecordLocked(for: itemID, decoder: jsonDecoder)
     }
 
     private func encodeJSON<T: Encodable>(_ value: T) -> String? {
@@ -560,7 +449,7 @@ actor MetadataSyncStore {
         return String(data: data, encoding: .utf8)
     }
 
-    // MARK: - Synchronous In-Memory Zero-I/O & Scoped Cache Mirrors
+    // MARK: - Synchronous In-Memory Zero-I/O & Actor-Isolated Scoped SQLite Queries
 
     nonisolated var cachedRecordCount: Int {
         cache.totalCount
@@ -574,13 +463,18 @@ actor MetadataSyncStore {
         cache.get(itemID)
     }
 
+    nonisolated func cachedRecords(for itemIDs: [String]) -> [String: MetadataSyncRecord] {
+        guard !itemIDs.isEmpty else { return [:] }
+        return cache.getBatch(itemIDs).found
+    }
+
     nonisolated func allCachedRecords() -> [String: MetadataSyncRecord] {
         cache.getAll()
     }
 
     /// Returns cached records for `itemIDs`, fetching only cache-missed IDs from SQLite
-    /// and caching them in `RecordCache` (bounded by `maxCachedSyncedEntries`).
-    nonisolated func cachedOrLoadedRecords(for itemIDs: [String]) -> [String: MetadataSyncRecord] {
+    /// on the `MetadataSyncStore` actor and caching them in `RecordCache`.
+    func cachedOrLoadedRecords(for itemIDs: [String]) -> [String: MetadataSyncRecord] {
         guard !itemIDs.isEmpty else { return [:] }
         var (found, missing) = cache.getBatch(itemIDs)
         guard !missing.isEmpty else { return found }
@@ -595,8 +489,10 @@ actor MetadataSyncStore {
         return found
     }
 
-    /// Loads and caches all SQLite records whose `item_id` resides under `folderURL`.
-    nonisolated func loadActiveFolderRecords(under folderURL: URL) -> [String: MetadataSyncRecord] {
+    /// Loads and caches all SQLite records whose `item_id` resides under `folderURL`
+    /// off `@MainActor` on the `MetadataSyncStore` actor.
+    @discardableResult
+    func loadActiveFolderRecords(under folderURL: URL) -> [String: MetadataSyncRecord] {
         let rawPath = folderURL.standardizedFileURL.path
         let folderPath = (rawPath.count > 1 && rawPath.hasSuffix("/")) ? String(rawPath.dropLast()) : rawPath
         let escapedPrefix = (folderPath == "/" ? "/" : (folderPath + "/"))
@@ -604,8 +500,7 @@ actor MetadataSyncStore {
             .replacingOccurrences(of: "%", with: "\\%")
             .replacingOccurrences(of: "_", with: "\\_") + "%"
 
-        let decoder = JSONDecoder()
-        let loaded: [String: MetadataSyncRecord] = dbLock.withLock {
+        let loaded: [String: MetadataSyncRecord] = {
             guard let db else { return [:] }
             let sql = """
             SELECT item_id, metadata, base_snapshot, exif, sync_state, conflict, updated_at
@@ -622,12 +517,12 @@ actor MetadataSyncStore {
 
             var result: [String: MetadataSyncRecord] = [:]
             while sqlite3_step(stmt) == SQLITE_ROW {
-                if let record = Self.parseRecord(from: stmt, decoder: decoder) {
+                if let record = Self.parseRecord(from: stmt, decoder: jsonDecoder) {
                     result[record.itemID] = record
                 }
             }
             return result
-        }
+        }()
 
         if !loaded.isEmpty {
             cache.setLoadedBatch(loaded)
@@ -642,31 +537,25 @@ actor MetadataSyncStore {
     // MARK: - Actor-Isolated SQLite Queries
 
     func record(for itemID: String) -> MetadataSyncRecord? {
-        let queried: (hasDB: Bool, record: MetadataSyncRecord?) = dbLock.withLock {
-            guard db != nil else { return (false, nil) }
-            return (true, queryRecordLocked(for: itemID, decoder: jsonDecoder))
-        }
-        return queried.hasDB ? queried.record : cache.get(itemID)
+        guard db != nil else { return cache.get(itemID) }
+        return queryRecordLocked(for: itemID, decoder: jsonDecoder)
     }
 
     func allRecords() -> [String: MetadataSyncRecord] {
-        let queried: [String: MetadataSyncRecord]? = dbLock.withLock {
-            guard let db else { return nil }
-            let sql = "SELECT item_id, metadata, base_snapshot, exif, sync_state, conflict, updated_at FROM sync_records;"
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
-                return nil
-            }
-            defer { sqlite3_finalize(stmt) }
-            var result: [String: MetadataSyncRecord] = [:]
-            while sqlite3_step(stmt) == SQLITE_ROW {
-                if let record = Self.parseRecord(from: stmt, decoder: jsonDecoder) {
-                    result[record.itemID] = record
-                }
-            }
-            return result
+        guard let db else { return cache.getAll() }
+        let sql = "SELECT item_id, metadata, base_snapshot, exif, sync_state, conflict, updated_at FROM sync_records;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            return cache.getAll()
         }
-        return queried ?? cache.getAll()
+        defer { sqlite3_finalize(stmt) }
+        var result: [String: MetadataSyncRecord] = [:]
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let record = Self.parseRecord(from: stmt, decoder: jsonDecoder) {
+                result[record.itemID] = record
+            }
+        }
+        return result
     }
 
     private func existingRecordForMerge(itemID: String) -> MetadataSyncRecord? {
@@ -980,8 +869,7 @@ actor MetadataSyncStore {
             encodedRows.append((entry.itemID, metaJSON, baseJSON, exifJSON, updated))
         }
 
-        dbLock.withLock {
-            guard let db else { return }
+        if let db {
             let sql = """
             INSERT INTO sync_records (item_id, metadata, base_snapshot, exif, sync_state, conflict, updated_at)
             VALUES (?1, ?2, ?3, ?4, 'synced', NULL, ?5)
@@ -1056,8 +944,7 @@ actor MetadataSyncStore {
             encodedRows.append((entry.itemID, exifJSON, updated))
         }
 
-        dbLock.withLock {
-            guard let db else { return }
+        if let db {
             let sql = """
             INSERT INTO sync_records (item_id, metadata, base_snapshot, exif, sync_state, conflict, updated_at)
             VALUES (?1, ?2, NULL, ?3, 'synced', NULL, ?4)
@@ -1100,8 +987,7 @@ actor MetadataSyncStore {
             (entry.itemID, entry.syncState, entry.conflict, entry.conflict.flatMap { encodeJSON($0) })
         }
 
-        dbLock.withLock {
-            guard let db else { return }
+        if let db {
             let sql = "UPDATE sync_records SET sync_state = ?1, conflict = ?2, updated_at = ?3 WHERE item_id = ?4;"
             var stmt: OpaquePointer?
             Self.execute(sql: "BEGIN IMMEDIATE TRANSACTION;", on: db)

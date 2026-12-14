@@ -232,7 +232,7 @@ struct CullingSessionFilterAndSortTests {
 
         // Session 2: Simulated restart with fresh instance pointing to same store
         let session2 = CullingSession(storageRootURL: storeURL)
-        try session2.openFolder(at: root)
+        try await session2.openFolderAsync(at: root)
         let item2 = try #require(session2.items.first)
 
         // Read without extracting again — verified from persistent store

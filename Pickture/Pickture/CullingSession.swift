@@ -1,10 +1,8 @@
 import CoreGraphics
 import Foundation
 import Observation
+import os
 import OSLog
-#if canImport(UIKit)
-import UIKit
-#endif
 
 private actor ExifProgressBatcher {
     private var pending: [(itemID: String, exif: ExifMetadata)] = []
@@ -43,74 +41,98 @@ private actor ExifProgressBatcher {
     }
 }
 
-private nonisolated final class SessionTeardownBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var tasks: [String: Task<Void, Never>] = [:]
-    private var exclusiveOpenTask: Task<Void, Error>?
-    private var trackedFolderURLs: [URL] = []
-    private var memoryWarningObserver: NSObjectProtocol?
-    private weak var prefetchCoordinator: PrefetchCoordinator?
+private nonisolated enum TeardownTaskKey: Hashable, Sendable {
+    case navigationIdle
+    case prefetchDispatch
+    case backgroundExif
+    case exifSortDebounce
+    case aspectRatioWarmup
+}
 
-    func setPrefetchCoordinator(_ coordinator: PrefetchCoordinator) {
-        lock.lock()
-        prefetchCoordinator = coordinator
-        lock.unlock()
+/// Thread-safe teardown coordinator invoked from `CullingSession.deinit`.
+///
+/// - Note: Concurrency Safety Invariant: Marked `@unchecked Sendable` because `State` holds
+///   weak reference `prefetchCoordinator` alongside Sendable handles, all serialized by
+///   `OSAllocatedUnfairLock`.
+private nonisolated final class SessionTeardownBox: @unchecked Sendable {
+    private struct State: @unchecked Sendable {
+        var tasks: [TeardownTaskKey: Task<Void, Never>] = [:]
+        var exclusiveOpenTask: Task<Void, Error>?
+        var trackedFolderURLs: [URL] = []
+        var memoryPressureObserver: MemoryPressureObserver?
+        var fullRAWEvictionObserverID: UUID?
+        weak var prefetchCoordinator: PrefetchCoordinator?
     }
 
-    func setTask(_ task: Task<Void, Never>?, forKey key: String) {
-        lock.lock()
-        if let task {
-            tasks[key] = task
-        } else {
-            tasks.removeValue(forKey: key)
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    func setPrefetchCoordinator(_ coordinator: PrefetchCoordinator) {
+        state.withLock { $0.prefetchCoordinator = coordinator }
+    }
+
+    func setTask(_ task: Task<Void, Never>?, forKey key: TeardownTaskKey) {
+        state.withLock { state in
+            if let task {
+                state.tasks[key] = task
+            } else {
+                state.tasks.removeValue(forKey: key)
+            }
         }
-        lock.unlock()
     }
 
     func setExclusiveOpenTask(_ task: Task<Void, Error>?) {
-        lock.lock()
-        exclusiveOpenTask = task
-        lock.unlock()
+        state.withLock { $0.exclusiveOpenTask = task }
     }
 
     func setTrackedFolderURLs(_ urls: [URL?]) {
         let nonNil = urls.compactMap { $0 }
-        lock.lock()
-        trackedFolderURLs = nonNil
-        lock.unlock()
+        state.withLock { $0.trackedFolderURLs = nonNil }
     }
 
-    func setMemoryWarningObserver(_ observer: NSObjectProtocol?) {
-        lock.lock()
-        memoryWarningObserver = observer
-        lock.unlock()
+    func setMemoryPressureObserver(_ observer: MemoryPressureObserver?) {
+        state.withLock { $0.memoryPressureObserver = observer }
+    }
+
+    func setFullRAWEvictionObserverID(_ id: UUID?) {
+        state.withLock { $0.fullRAWEvictionObserverID = id }
     }
 
     func teardown() {
-        lock.lock()
-        let tasksToCancel = Array(tasks.values)
-        tasks.removeAll()
-        let openTask = exclusiveOpenTask
-        exclusiveOpenTask = nil
-        let urlsToClear = trackedFolderURLs
-        trackedFolderURLs.removeAll()
-        let observer = memoryWarningObserver
-        memoryWarningObserver = nil
-        let coordinator = prefetchCoordinator
-        prefetchCoordinator = nil
-        lock.unlock()
+        let snapshot = state.withLock { state -> (
+            tasks: [Task<Void, Never>],
+            openTask: Task<Void, Error>?,
+            urls: [URL],
+            memoryObserver: MemoryPressureObserver?,
+            evictionObserverID: UUID?,
+            coordinator: PrefetchCoordinator?
+        ) in
+            let tasksToCancel = Array(state.tasks.values)
+            state.tasks.removeAll()
+            let openTask = state.exclusiveOpenTask
+            state.exclusiveOpenTask = nil
+            let urlsToClear = state.trackedFolderURLs
+            state.trackedFolderURLs.removeAll()
+            let memoryObserver = state.memoryPressureObserver
+            state.memoryPressureObserver = nil
+            let evictionObserverID = state.fullRAWEvictionObserverID
+            state.fullRAWEvictionObserverID = nil
+            let coordinator = state.prefetchCoordinator
+            state.prefetchCoordinator = nil
+            return (tasksToCancel, openTask, urlsToClear, memoryObserver, evictionObserverID, coordinator)
+        }
 
-        openTask?.cancel()
-        for task in tasksToCancel {
+        snapshot.openTask?.cancel()
+        for task in snapshot.tasks {
             task.cancel()
         }
-        if let observer {
-            NotificationCenter.default.removeObserver(observer)
+        _ = snapshot.memoryObserver
+        if let evictionObserverID = snapshot.evictionObserverID {
+            DecodedImageCache.shared.removeFullRAWEvictionObserver(evictionObserverID)
         }
-        for url in urlsToClear {
+        for url in snapshot.urls {
             DirectoryListingCache.shared.clear(under: url)
         }
-        if let coordinator {
+        if let coordinator = snapshot.coordinator {
             Task {
                 await coordinator.cancelAll()
             }
@@ -574,7 +596,7 @@ final class CullingSession: CullingInteractionTarget {
             await MainActor.run { [weak self] in
                 guard let self, !Task.isCancelled, self.folderOpenGeneration == generation else { return }
                 self.aspectRatioWarmupTask = nil
-                self.teardownBox.setTask(nil, forKey: "aspectRatioWarmup")
+                self.teardownBox.setTask(nil, forKey: .aspectRatioWarmup)
                 guard !cachedRatios.isEmpty else { return }
                 for mapping in itemSourceToKey {
                     if let ratio = cachedRatios[mapping.cacheKey] {
@@ -588,7 +610,7 @@ final class CullingSession: CullingInteractionTarget {
             }
         }
         aspectRatioWarmupTask = task
-        teardownBox.setTask(task, forKey: "aspectRatioWarmup")
+        teardownBox.setTask(task, forKey: .aspectRatioWarmup)
         return task
     }
 
@@ -819,18 +841,18 @@ final class CullingSession: CullingInteractionTarget {
         self.setupMetadataSyncEngineBindings()
         self.interactionController.target = self
         self.teardownBox.setPrefetchCoordinator(self.prefetchCoordinator)
-        #if canImport(UIKit)
-        let observer = NotificationCenter.default.addObserver(
-            forName: UIApplication.didReceiveMemoryWarningNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
+        let evictionObserverID = DecodedImageCache.shared.addFullRAWEvictionObserver { [weak self] evictedKey in
+            Task { @MainActor [weak self] in
+                self?.handleFullRAWCacheEviction(forKey: evictedKey)
+            }
+        }
+        self.teardownBox.setFullRAWEvictionObserverID(evictionObserverID)
+        let pressureObserver = MemoryPressureObserver { [weak self] in
             Task { @MainActor [weak self] in
                 self?.purgeTransientMemory()
             }
         }
-        self.teardownBox.setMemoryWarningObserver(observer)
-        #endif
+        self.teardownBox.setMemoryPressureObserver(pressureObserver)
     }
 
     deinit {
@@ -872,16 +894,16 @@ final class CullingSession: CullingInteractionTarget {
             guard !Task.isCancelled else { return }
             self?.isCullingNavigating = false
             self?.navigationIdleTask = nil
-            self?.teardownBox.setTask(nil, forKey: "navigationIdle")
+            self?.teardownBox.setTask(nil, forKey: .navigationIdle)
         }
         navigationIdleTask = task
-        teardownBox.setTask(task, forKey: "navigationIdle")
+        teardownBox.setTask(task, forKey: .navigationIdle)
     }
 
     private func cancelPendingPrefetch() {
         prefetchDispatchTask?.cancel()
         prefetchDispatchTask = nil
-        teardownBox.setTask(nil, forKey: "prefetchDispatch")
+        teardownBox.setTask(nil, forKey: .prefetchDispatch)
         let coordinator = prefetchCoordinator
         Task {
             await coordinator.cancelAll()
@@ -915,7 +937,7 @@ final class CullingSession: CullingInteractionTarget {
             )
         }
         prefetchDispatchTask = task
-        teardownBox.setTask(task, forKey: "prefetchDispatch")
+        teardownBox.setTask(task, forKey: .prefetchDispatch)
     }
 
     func toggleHighSpeedLANOverride() {
@@ -1194,7 +1216,7 @@ final class CullingSession: CullingInteractionTarget {
                 }
                 self.exifSortDebounceTask?.cancel()
                 self.exifSortDebounceTask = nil
-                self.teardownBox.setTask(nil, forKey: "exifSortDebounce")
+                self.teardownBox.setTask(nil, forKey: .exifSortDebounce)
                 if self.hasPendingExifSequenceRecompute {
                     self.hasPendingExifSequenceRecompute = false
                     self.recomputeCullingSequence(force: true)
@@ -1202,11 +1224,11 @@ final class CullingSession: CullingInteractionTarget {
                 }
                 self.isExifPreloading = false
                 self.backgroundExifTask = nil
-                self.teardownBox.setTask(nil, forKey: "backgroundExif")
+                self.teardownBox.setTask(nil, forKey: .backgroundExif)
             }
         }
         backgroundExifTask = exifTask
-        teardownBox.setTask(exifTask, forKey: "backgroundExif")
+        teardownBox.setTask(exifTask, forKey: .backgroundExif)
     }
 
     private func applyExifPreloadBatch(
@@ -1264,7 +1286,7 @@ final class CullingSession: CullingInteractionTarget {
                         try? await Task.sleep(nanoseconds: 500_000_000)
                         guard let self, !Task.isCancelled, self.folderOpenGeneration == generation else { return }
                         self.exifSortDebounceTask = nil
-                        self.teardownBox.setTask(nil, forKey: "exifSortDebounce")
+                        self.teardownBox.setTask(nil, forKey: .exifSortDebounce)
                         if self.hasPendingExifSequenceRecompute {
                             self.hasPendingExifSequenceRecompute = false
                             self.recomputeCullingSequence(force: true)
@@ -1272,7 +1294,7 @@ final class CullingSession: CullingInteractionTarget {
                         }
                     }
                     exifSortDebounceTask = debounceTask
-                    teardownBox.setTask(debounceTask, forKey: "exifSortDebounce")
+                    teardownBox.setTask(debounceTask, forKey: .exifSortDebounce)
                 }
             }
         }
@@ -1538,21 +1560,21 @@ final class CullingSession: CullingInteractionTarget {
         interactionController.clearSwipeHistory()
         backgroundExifTask?.cancel()
         backgroundExifTask = nil
-        teardownBox.setTask(nil, forKey: "backgroundExif")
+        teardownBox.setTask(nil, forKey: .backgroundExif)
         exifSortDebounceTask?.cancel()
         exifSortDebounceTask = nil
-        teardownBox.setTask(nil, forKey: "exifSortDebounce")
+        teardownBox.setTask(nil, forKey: .exifSortDebounce)
         hasPendingExifSequenceRecompute = false
         aspectRatioWarmupTask?.cancel()
         aspectRatioWarmupTask = nil
-        teardownBox.setTask(nil, forKey: "aspectRatioWarmup")
+        teardownBox.setTask(nil, forKey: .aspectRatioWarmup)
         isExifPreloading = false
         indexedExifCount = 0
         totalExifTargetCount = 0
         isCullingNavigating = false
         navigationIdleTask?.cancel()
         navigationIdleTask = nil
-        teardownBox.setTask(nil, forKey: "navigationIdle")
+        teardownBox.setTask(nil, forKey: .navigationIdle)
         if clearDirectoryCache {
             if let outgoingFolderURL = currentFolderURL {
                 DirectoryListingCache.shared.clear(under: outgoingFolderURL)
@@ -1674,11 +1696,12 @@ final class CullingSession: CullingInteractionTarget {
             self.cancelPendingPrefetch()
             self.backgroundExifTask?.cancel()
             self.backgroundExifTask = nil
-            self.teardownBox.setTask(nil, forKey: "backgroundExif")
+            self.teardownBox.setTask(nil, forKey: .backgroundExif)
             self.isExifPreloading = false
             DirectoryListingCache.shared.clear(under: rootURL)
 
             do {
+                _ = await self.metadataSyncStore.loadActiveFolderRecords(under: rootURL)
                 let discoveredItems = try await MediaDiscovery.discoverItemsAsync(
                     in: rootURL,
                     mode: mode,
@@ -1767,6 +1790,8 @@ final class CullingSession: CullingInteractionTarget {
     }
 
     func isFullRAWLoaded(for item: MediaItem) -> Bool {
+        // Register @Observable dependency on `loadedFullRAWItemIDs` so SwiftUI views
+        // (e.g. `FullRAWActionButton`) invalidate when full-RAW state changes or evicts.
         _ = loadedFullRAWItemIDs.contains(item.id)
         return inMemoryFullRAWImage(for: item) != nil
     }
@@ -1776,6 +1801,17 @@ final class CullingSession: CullingInteractionTarget {
             return .raster
         }
         return isFullRAWLoaded(for: item) ? .fullRAW : .rawPreview
+    }
+
+    private func handleFullRAWCacheEviction(forKey key: String) {
+        guard DecodedImageCache.shared.image(forKey: key) == nil else { return }
+        let matchingIDs = loadedFullRAWCacheKeys.compactMap { entry in
+            entry.value == key ? entry.key : nil
+        }
+        for id in matchingIDs {
+            loadedFullRAWItemIDs.remove(id)
+            loadedFullRAWCacheKeys.removeValue(forKey: id)
+        }
     }
 
     private func pruneEvictedFullRAWIDs() {
@@ -1869,21 +1905,12 @@ final class CullingSession: CullingInteractionTarget {
         try await runExclusiveFolderOperation { [weak self] opGeneration in
             guard let self else { return }
             let (resolvedURL, updatedRecents) = try await self.folderAccessService.resolveAndAccessAsync(recentFolder: recentFolder)
-            do {
-                try Task.checkCancellation()
-                try await self.openResolvedFolderAsync(
-                    resolvedURL: resolvedURL,
-                    updatedRecents: updatedRecents,
-                    lazySidecars: lazySidecars,
-                    opGeneration: opGeneration
-                )
-            } catch is CancellationError {
-                self.cleanupCancelledOrFailedOpen(resolvedURL: resolvedURL, opGeneration: opGeneration)
-                return
-            } catch {
-                self.cleanupCancelledOrFailedOpen(resolvedURL: resolvedURL, opGeneration: opGeneration)
-                throw error
-            }
+            try await self.openResolvedFolderWithCleanup(
+                resolvedURL: resolvedURL,
+                updatedRecents: updatedRecents,
+                lazySidecars: lazySidecars,
+                opGeneration: opGeneration
+            )
         }
     }
 
@@ -1891,21 +1918,34 @@ final class CullingSession: CullingInteractionTarget {
         try await runExclusiveFolderOperation { [weak self] opGeneration in
             guard let self else { return }
             let (resolvedURL, updatedRecents) = try await self.folderAccessService.beginAccessingAndRecordFolderAsync(at: url)
-            do {
-                try Task.checkCancellation()
-                try await self.openResolvedFolderAsync(
-                    resolvedURL: resolvedURL,
-                    updatedRecents: updatedRecents,
-                    lazySidecars: lazySidecars,
-                    opGeneration: opGeneration
-                )
-            } catch is CancellationError {
-                self.cleanupCancelledOrFailedOpen(resolvedURL: resolvedURL, opGeneration: opGeneration)
-                return
-            } catch {
-                self.cleanupCancelledOrFailedOpen(resolvedURL: resolvedURL, opGeneration: opGeneration)
-                throw error
-            }
+            try await self.openResolvedFolderWithCleanup(
+                resolvedURL: resolvedURL,
+                updatedRecents: updatedRecents,
+                lazySidecars: lazySidecars,
+                opGeneration: opGeneration
+            )
+        }
+    }
+
+    private func openResolvedFolderWithCleanup(
+        resolvedURL: URL,
+        updatedRecents: [RecentFolder],
+        lazySidecars: Bool,
+        opGeneration: UInt64
+    ) async throws {
+        do {
+            try Task.checkCancellation()
+            try await openResolvedFolderAsync(
+                resolvedURL: resolvedURL,
+                updatedRecents: updatedRecents,
+                lazySidecars: lazySidecars,
+                opGeneration: opGeneration
+            )
+        } catch is CancellationError {
+            cleanupCancelledOrFailedOpen(resolvedURL: resolvedURL, opGeneration: opGeneration)
+        } catch {
+            cleanupCancelledOrFailedOpen(resolvedURL: resolvedURL, opGeneration: opGeneration)
+            throw error
         }
     }
 
@@ -1945,6 +1985,10 @@ final class CullingSession: CullingInteractionTarget {
         let generation = resetStateForFolderTransition(clearDirectoryCache: true, clearSelection: true, clearItems: true)
         pendingOpeningFolderURL = resolvedURL
         DirectoryListingCache.shared.clear(under: resolvedURL)
+        _ = await metadataSyncStore.loadActiveFolderRecords(under: resolvedURL)
+        guard exclusiveOperationGeneration == opGeneration, !Task.isCancelled else {
+            throw CancellationError()
+        }
         self.isLazySidecarHydrationEnabled = lazySidecars
         self.isDiscovering = true
         self.openFolderProgress = 0.0
@@ -2115,7 +2159,7 @@ final class CullingSession: CullingInteractionTarget {
             self.cancelPendingPrefetch()
             self.backgroundExifTask?.cancel()
             self.backgroundExifTask = nil
-            self.teardownBox.setTask(nil, forKey: "backgroundExif")
+            self.teardownBox.setTask(nil, forKey: .backgroundExif)
             self.isExifPreloading = false
             DirectoryListingCache.shared.clear(under: rootURL)
 
@@ -2126,6 +2170,7 @@ final class CullingSession: CullingInteractionTarget {
                 }
             }
             do {
+                _ = await self.metadataSyncStore.loadActiveFolderRecords(under: rootURL)
                 let discoveredItems = try await MediaDiscovery.discoverItemsAsync(
                     in: rootURL,
                     mode: mode,

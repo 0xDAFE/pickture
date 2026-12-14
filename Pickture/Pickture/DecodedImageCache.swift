@@ -1,15 +1,45 @@
 import CoreGraphics
-import Dispatch
 import Foundation
-#if canImport(UIKit)
-import UIKit
-#endif
+import os
 
 nonisolated private final class CGImageBox: NSObject {
+    let key: String
     let image: CGImage
 
-    init(image: CGImage) {
+    init(key: String, image: CGImage) {
+        self.key = key
         self.image = image
+    }
+}
+
+/// Relays `NSCache` evictions for `#fullraw#` preview keys without holding locks across callbacks.
+///
+/// - Note: Concurrency Safety Invariant: Marked `@unchecked Sendable` because mutable observer
+///   storage is protected solely by `observersLock` (`OSAllocatedUnfairLock`) and handlers are copied
+///   out before invocation.
+nonisolated private final class PreviewCacheEvictionDelegate: NSObject, NSCacheDelegate, @unchecked Sendable {
+    private let observersLock = OSAllocatedUnfairLock<[UUID: @Sendable (String) -> Void]>(initialState: [:])
+
+    func addObserver(_ handler: @escaping @Sendable (String) -> Void) -> UUID {
+        let id = UUID()
+        observersLock.withLock { state in
+            state[id] = handler
+        }
+        return id
+    }
+
+    func removeObserver(_ id: UUID) {
+        observersLock.withLock { state in
+            _ = state.removeValue(forKey: id)
+        }
+    }
+
+    func cache(_ cache: NSCache<AnyObject, AnyObject>, willEvictObject obj: Any) {
+        guard let box = obj as? CGImageBox, box.key.contains("#fullraw#") else { return }
+        let handlers = observersLock.withLock { Array($0.values) }
+        for handler in handlers {
+            handler(box.key)
+        }
     }
 }
 
@@ -51,11 +81,11 @@ public nonisolated final class DecodedImageCache: @unchecked Sendable {
 
     private let thumbnailCache = NSCache<NSString, CGImageBox>()
     private let previewCache = NSCache<NSString, CGImageBox>()
+    private let previewCacheDelegate = PreviewCacheEvictionDelegate()
     private let configLock = NSLock()
     private var _totalCostLimitBytes: Int
     private var _countLimit: Int
-    private nonisolated(unsafe) var memoryWarningObserver: (any NSObjectProtocol)?
-    private nonisolated(unsafe) var memoryPressureSource: (any DispatchSourceMemoryPressure)?
+    private var memoryPressureObserver: MemoryPressureObserver?
 
     public var totalCostLimitBytes: Int {
         get { configLock.withLock { _totalCostLimitBytes } }
@@ -85,37 +115,19 @@ public nonisolated final class DecodedImageCache: @unchecked Sendable {
         self._countLimit = countLimit
         thumbnailCache.name = "com.pickture.DecodedImageCache.thumbnails"
         previewCache.name = "com.pickture.DecodedImageCache.previews"
+        previewCache.delegate = previewCacheDelegate
         applyLimitsLocked()
-        setupMemoryPressureObservers()
-    }
-
-    deinit {
-        if let observer = memoryWarningObserver {
-            NotificationCenter.default.removeObserver(observer)
-        }
-        memoryPressureSource?.cancel()
-    }
-
-    private func setupMemoryPressureObservers() {
-        #if canImport(UIKit)
-        memoryWarningObserver = NotificationCenter.default.addObserver(
-            forName: UIApplication.didReceiveMemoryWarningNotification,
-            object: nil,
-            queue: nil
-        ) { [weak self] _ in
+        self.memoryPressureObserver = MemoryPressureObserver { [weak self] in
             self?.handleMemoryPressure()
         }
-        #endif
+    }
 
-        let source = DispatchSource.makeMemoryPressureSource(
-            eventMask: [.warning, .critical],
-            queue: DispatchQueue.global(qos: .utility)
-        )
-        source.setEventHandler { [weak self] in
-            self?.handleMemoryPressure()
-        }
-        source.resume()
-        memoryPressureSource = source
+    public func addFullRAWEvictionObserver(_ handler: @escaping @Sendable (String) -> Void) -> UUID {
+        previewCacheDelegate.addObserver(handler)
+    }
+
+    public func removeFullRAWEvictionObserver(_ id: UUID) {
+        previewCacheDelegate.removeObserver(id)
     }
 
     internal func handleMemoryPressure() {
@@ -157,7 +169,7 @@ public nonisolated final class DecodedImageCache: @unchecked Sendable {
     public func setImage(_ image: CGImage, forKey key: String) {
         let cost = self.cost(for: image)
         let nsKey = key as NSString
-        let box = CGImageBox(image: image)
+        let box = CGImageBox(key: key, image: image)
         let isHighRes = Self.isHighResolutionKey(key) || max(image.width, image.height) > Self.highResDimensionThreshold
         if isHighRes {
             thumbnailCache.removeObject(forKey: nsKey)

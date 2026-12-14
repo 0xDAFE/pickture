@@ -977,7 +977,7 @@ final class MetadataSyncEngine {
             baseSnapshotByItemID.reserveCapacity(items.count)
         }
 
-        let persistedRecords = syncStore.cachedOrLoadedRecords(for: items.map(\.id))
+        let persistedRecords = syncStore.cachedRecords(for: items.map(\.id))
         var dirIndexCache: [URL: [String: URL]?] = [:]
         var deletedSidecarUpdates: [(itemID: String, snapshot: BaseSnapshot, exif: ExifMetadata?)] = []
         let defaultMetadata = CurationMetadata()

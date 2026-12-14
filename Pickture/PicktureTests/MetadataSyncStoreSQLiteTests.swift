@@ -253,7 +253,7 @@ struct MetadataSyncStoreSQLiteTests {
         #expect(store2.cachedSyncedRecordCount == 0)
 
         // Scoped folder load brings in only ShootA
-        let loadedA = store2.loadActiveFolderRecords(under: folderA)
+        let loadedA = await store2.loadActiveFolderRecords(under: folderA)
         #expect(loadedA.count == 1)
         #expect(store2.cachedRecord(for: itemA)?.exif?.cameraModel == "Nikon Z8")
         #expect(store2.cachedRecord(for: itemB) == nil)
@@ -264,7 +264,7 @@ struct MetadataSyncStoreSQLiteTests {
         #expect(store2.cachedRecord(for: itemPending)?.syncState == .pendingWrite)
         #expect(store2.cachedSyncedRecordCount == 0)
 
-        let reloadedFromSQLite = store2.cachedOrLoadedRecords(for: [itemA, itemB])
+        let reloadedFromSQLite = await store2.cachedOrLoadedRecords(for: [itemA, itemB])
         #expect(reloadedFromSQLite[itemA]?.exif?.cameraModel == "Nikon Z8")
         #expect(reloadedFromSQLite[itemB]?.metadata.starRating == 2)
     }

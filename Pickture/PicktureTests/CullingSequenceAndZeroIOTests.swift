@@ -366,7 +366,7 @@ struct CullingSequenceAndZeroIOTests {
     }
 
     @Test("isFullRAWLoaded tracks actual DecodedImageCache eviction and purgeTransientMemory")
-    func fullRAWLoadedSyncsWithCacheEviction() throws {
+    func fullRAWLoadedSyncsWithCacheEviction() async throws {
         let root = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
 
@@ -397,6 +397,25 @@ struct CullingSequenceAndZeroIOTests {
         DecodedImageCache.shared.setImage(cgImage, forKey: cacheKey)
         #expect(session.isFullRAWLoaded(for: item) == true)
         session.purgeTransientMemory()
+        #expect(session.isFullRAWLoaded(for: item) == false)
+
+        // Automatic NSCache eviction observer reactively invalidates @Observable isFullRAWLoaded
+        DecodedImageCache.shared.setImage(cgImage, forKey: cacheKey)
+        _ = await session.loadFullRAW(for: item)
+        #expect(session.isFullRAWLoaded(for: item) == true)
+
+        let invalidationFired = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            _ = session.isFullRAWLoaded(for: item)
+        } onChange: {
+            invalidationFired.withLock { $0 = true }
+        }
+
+        DecodedImageCache.shared.removeImage(forKey: cacheKey)
+        for _ in 0..<20 where !invalidationFired.withLock({ $0 }) {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(invalidationFired.withLock { $0 } == true)
         #expect(session.isFullRAWLoaded(for: item) == false)
     }
 }

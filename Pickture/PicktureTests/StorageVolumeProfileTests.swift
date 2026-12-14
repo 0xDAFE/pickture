@@ -67,11 +67,7 @@ struct StorageVolumeProfileTests {
     @Test("High-Speed LAN override expands network share limits while leaving local SSD unchanged")
     func highSpeedLANOverrides() {
         let network = StorageVolumeProfile.networkShare
-        #if os(iOS)
-        #expect(network.effectiveThumbnailWorkers(isHighSpeedLAN: true) == 3)
-        #else
         #expect(network.effectiveThumbnailWorkers(isHighSpeedLAN: true) == 4)
-        #endif
         #expect(network.effectiveHeavyDecodes(isHighSpeedLAN: true) == 2)
         #expect(network.effectivePrefetchMinWorkers(isHighSpeedLAN: true) == 2)
         #expect(network.effectivePrefetchMaxWorkers(isHighSpeedLAN: true) == 4)
@@ -241,11 +237,7 @@ struct StorageVolumeProfileTests {
         await pipeline.applyStorageVolumeProfile(.networkShare, isHighSpeedLAN: true)
         let lanWorkers = await pipeline.thumbnailQueue.currentMaxWorkers
         let lanPermits = await pipeline.heavyDecodeLimiter.currentPermits
-        #if os(iOS)
-        #expect(lanWorkers == 3)
-        #else
         #expect(lanWorkers == 4)
-        #endif
         #expect(lanPermits == 2)
 
         // Apply internal SSD

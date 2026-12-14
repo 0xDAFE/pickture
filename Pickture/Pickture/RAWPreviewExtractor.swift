@@ -275,6 +275,25 @@ public nonisolated enum RAWPreviewExtractor {
             case next
         }
 
+        func processCandidate(
+            _ cand: (offset: UInt32, length: UInt32),
+            onPayload: (Data) -> CandidateStep
+        ) -> CandidateStep {
+            autoreleasepool {
+                guard !isCancelled() else { return .cancelled }
+                guard let data = readValidatedJPEGPayload(
+                    offset: UInt64(cand.offset),
+                    length: UInt64(cand.length),
+                    fileSize: size,
+                    reader: reader
+                ) else {
+                    return .next
+                }
+                guard !isCancelled() else { return .cancelled }
+                return onPayload(data)
+            }
+        }
+
         if preferSmallestSufficient {
             // For grid/filmstrip thumbnails (< 1024px), scan candidates ascending by byte length
             // and pick the smallest embedded JPEG whose dimensions satisfy maxPixelSize,
@@ -283,16 +302,7 @@ public nonisolated enum RAWPreviewExtractor {
             var bestSubTargetData: Data? = nil
 
             for cand in ascendingCandidates {
-                let step: CandidateStep = autoreleasepool {
-                    guard !isCancelled() else { return .cancelled }
-                    guard UInt64(cand.length) <= UInt64(maxEmbeddedPreviewByteLength),
-                          UInt64(cand.offset) <= size,
-                          UInt64(cand.length) <= size - UInt64(cand.offset) else { return .next }
-                    guard let data = reader.readPayload(at: UInt64(cand.offset), length: Int(cand.length)),
-                          data.count >= 4 else { return .next }
-                    guard data[0] == 0xFF && data[1] == 0xD8 else { return .next }
-                    guard !isCancelled() else { return .cancelled }
-
+                let step = processCandidate(cand) { data in
                     let maxDim = jpegPixelMaxDimension(data: data) ?? 0
                     if maxDim >= maxPixelSize {
                         if let result = decodeJPEG(data: data, maxPixelSize: maxPixelSize, fallbackOrientation: parseResult.orientation) {
@@ -318,16 +328,7 @@ public nonisolated enum RAWPreviewExtractor {
             // For full-size previews (>= 1024px), sort descending by byte length (largest preview first)
             let descendingCandidates = parseResult.candidates.sorted { $0.length > $1.length }
             for cand in descendingCandidates {
-                let step: CandidateStep = autoreleasepool {
-                    guard !isCancelled() else { return .cancelled }
-                    guard UInt64(cand.length) <= UInt64(maxEmbeddedPreviewByteLength),
-                          UInt64(cand.offset) <= size,
-                          UInt64(cand.length) <= size - UInt64(cand.offset) else { return .next }
-                    guard let data = reader.readPayload(at: UInt64(cand.offset), length: Int(cand.length)),
-                          data.count >= 4 else { return .next }
-                    guard data[0] == 0xFF && data[1] == 0xD8 else { return .next }
-                    guard !isCancelled() else { return .cancelled }
-
+                let step = processCandidate(cand) { data in
                     if let result = decodeJPEG(data: data, maxPixelSize: maxPixelSize, fallbackOrientation: parseResult.orientation) {
                         return .extracted(RAWPreviewExtraction(cgImage: result.cgImage, jpegData: result.jpegData))
                     }
@@ -342,6 +343,26 @@ public nonisolated enum RAWPreviewExtractor {
         }
 
         return .matchedFormatNoPreview
+    }
+
+    private static func readValidatedJPEGPayload(
+        offset: UInt64,
+        length: UInt64,
+        fileSize: UInt64,
+        reader: TIFFStreamReader
+    ) -> Data? {
+        guard length <= UInt64(maxEmbeddedPreviewByteLength),
+              offset <= fileSize,
+              length <= fileSize - offset else {
+            return nil
+        }
+        guard let data = reader.readPayload(at: offset, length: Int(length)),
+              data.count >= 4,
+              data[0] == 0xFF,
+              data[1] == 0xD8 else {
+            return nil
+        }
+        return data
     }
 
     internal static func parseTIFFHeader(

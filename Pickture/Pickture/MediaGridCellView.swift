@@ -1,9 +1,6 @@
 import CoreGraphics
 import Foundation
 import SwiftUI
-#if canImport(UIKit)
-import UIKit
-#endif
 
 struct MediaGridCellView: View, Equatable {
     let item: MediaItem
@@ -33,7 +30,6 @@ struct MediaGridCellView: View, Equatable {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @Environment(\.scenePhase) private var scenePhase
     @ScaledMetric(relativeTo: .caption) private var scaledDeckReference: CGFloat = 48.0
 
     var thumbnailTaskKey: String {
@@ -142,21 +138,15 @@ struct MediaGridCellView: View, Equatable {
                 isCellVisible = false
                 thumbnailImage = nil
             }
-            .onChange(of: scenePhase) { _, newPhase in
-                if newPhase == .background {
-                    thumbnailImage = nil
-                } else if newPhase == .active && isCellVisible && thumbnailImage == nil && !isLoadingThumbnail {
-                    memoryPurgeGeneration &+= 1
-                }
-            }
-            #if canImport(UIKit)
-            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
-                thumbnailImage = nil
-                if isCellVisible && scenePhase == .active {
-                    memoryPurgeGeneration &+= 1
-                }
-            }
-            #endif
+            .modifier(
+                TransientImageLifecycleModifier(
+                    isVisible: isCellVisible,
+                    isLoading: isLoadingThumbnail,
+                    hasImage: thumbnailImage != nil,
+                    onClear: { thumbnailImage = nil },
+                    onReload: { memoryPurgeGeneration &+= 1 }
+                )
+            )
     }
 
     private func handlePrimarySelection() {

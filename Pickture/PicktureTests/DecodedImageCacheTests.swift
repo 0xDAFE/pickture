@@ -1,4 +1,5 @@
 import CoreGraphics
+import os
 import Testing
 @testable import Pickture
 
@@ -105,5 +106,24 @@ struct DecodedImageCacheTests {
 
         #expect(cache.image(forKey: "item1#preferRaster#360") == nil)
         #expect(cache.image(forKey: "item1#preview#preferRaster#2048") == nil)
+    }
+
+    @Test("Full-RAW eviction observer fires when a #fullraw# preview is evicted")
+    func fullRAWEvictionObserverFiresOnRemoval() async throws {
+        let cache = DecodedImageCache(totalCostLimitBytes: 128 * 1024 * 1024, countLimit: 50)
+        let image = makeTestCGImage(width: 600, height: 600)
+        let fullRAWKey = "item-fullraw#fullraw#preferRAW"
+
+        let evictedKeys = OSAllocatedUnfairLock<[String]>(initialState: [])
+        let token = cache.addFullRAWEvictionObserver { key in
+            evictedKeys.withLock { $0.append(key) }
+        }
+        defer { cache.removeFullRAWEvictionObserver(token) }
+
+        cache.setImage(image, forKey: fullRAWKey)
+        cache.removeImage(forKey: fullRAWKey)
+
+        let recorded = evictedKeys.withLock { $0 }
+        #expect(recorded == [fullRAWKey])
     }
 }

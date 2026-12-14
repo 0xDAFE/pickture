@@ -1236,7 +1236,6 @@ struct FilmstripImageCanvasView: View {
     let session: CullingSession
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.scenePhase) private var scenePhase
 
     @State private var previewImage: CGImage?
     @State private var zoomScale: CGFloat
@@ -1427,21 +1426,15 @@ struct FilmstripImageCanvasView: View {
                     isCanvasVisible = false
                     previewImage = nil
                 }
-                .onChange(of: scenePhase) { _, newPhase in
-                    if newPhase == .background {
-                        previewImage = nil
-                    } else if newPhase == .active && isCanvasVisible && previewImage == nil && !isLoading {
-                        memoryPurgeGeneration &+= 1
-                    }
-                }
-                #if canImport(UIKit)
-                .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
-                    previewImage = nil
-                    if isCanvasVisible && scenePhase == .active {
-                        memoryPurgeGeneration &+= 1
-                    }
-                }
-                #endif
+                .modifier(
+                    TransientImageLifecycleModifier(
+                        isVisible: isCanvasVisible,
+                        isLoading: isLoading,
+                        hasImage: previewImage != nil,
+                        onClear: { previewImage = nil },
+                        onReload: { memoryPurgeGeneration &+= 1 }
+                    )
+                )
                 .task(id: "\(item.id)-\(session.previewSource.rawValue)-\(session.cacheGeneration)-\(memoryPurgeGeneration)") {
                     await loadPreviewTask(in: geo.size)
                 }
@@ -1704,7 +1697,6 @@ struct FilmstripThumbnailCell: View, Equatable {
     @State private var memoryPurgeGeneration = 0
     @State private var isCellVisible = false
     @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
-    @Environment(\.scenePhase) private var scenePhase
 
     var thumbnailTaskKey: String {
         "\(item.id)-\(previewSource.rawValue)-\(cacheGeneration)"
@@ -1920,21 +1912,15 @@ struct FilmstripThumbnailCell: View, Equatable {
             isCellVisible = false
             thumbnail = nil
         }
-        .onChange(of: scenePhase) { _, newPhase in
-            if newPhase == .background {
-                thumbnail = nil
-            } else if newPhase == .active && isCellVisible && thumbnail == nil {
-                memoryPurgeGeneration &+= 1
-            }
-        }
-        #if canImport(UIKit)
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
-            thumbnail = nil
-            if isCellVisible && scenePhase == .active {
-                memoryPurgeGeneration &+= 1
-            }
-        }
-        #endif
+        .modifier(
+            TransientImageLifecycleModifier(
+                isVisible: isCellVisible,
+                isLoading: false,
+                hasImage: thumbnail != nil,
+                onClear: { thumbnail = nil },
+                onReload: { memoryPurgeGeneration &+= 1 }
+            )
+        )
     }
 
     @ViewBuilder

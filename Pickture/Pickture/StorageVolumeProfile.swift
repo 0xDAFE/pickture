@@ -1,8 +1,4 @@
-import Dispatch
 import Foundation
-#if canImport(UIKit)
-import UIKit
-#endif
 
 /// Storage medium profile governing decoder concurrency, worker limits, and prefetch depth.
 public nonisolated enum StorageVolumeProfile: String, CaseIterable, Codable, Sendable {
@@ -135,7 +131,7 @@ public nonisolated enum StorageVolumeProfile: String, CaseIterable, Codable, Sen
 
     public func effectiveThumbnailWorkers(isHighSpeedLAN: Bool) -> Int {
         if self == .networkShare && isHighSpeedLAN {
-            return Self.isUnifiedMemoryConstrainedPlatform ? 3 : 4
+            return 4
         }
         return defaultThumbnailWorkers
     }
@@ -351,17 +347,9 @@ public nonisolated final class DirectoryListingCache: @unchecked Sendable {
         #endif
     }
 
-    private final class LRUNode {
-        let key: URL
-        weak var prev: LRUNode?
-        var next: LRUNode?
-        init(key: URL) { self.key = key }
-    }
-
     private struct CacheEntry {
         var contents: [URL]
         var lowercasedIndex: [String: URL]
-        let node: LRUNode
     }
 
     private let lock = NSLock()
@@ -369,11 +357,8 @@ public nonisolated final class DirectoryListingCache: @unchecked Sendable {
     private let maxTotalURLs: Int
     private var entries: [URL: CacheEntry] = [:]
     private var totalURLCount: Int = 0
-    private var head: LRUNode?
-    private var tail: LRUNode?
-
-    private nonisolated(unsafe) var memoryWarningObserver: (any NSObjectProtocol)?
-    private nonisolated(unsafe) var memoryPressureSource: (any DispatchSourceMemoryPressure)?
+    private let lruOrder = LRUKeyList<URL>()
+    private var memoryPressureObserver: MemoryPressureObserver?
 
     public init(
         maxDirectories: Int = DirectoryListingCache.defaultMaxDirectories,
@@ -381,34 +366,12 @@ public nonisolated final class DirectoryListingCache: @unchecked Sendable {
     ) {
         self.maxDirectories = max(1, maxDirectories)
         self.maxTotalURLs = max(1, maxTotalURLs)
-
-        #if canImport(UIKit)
-        memoryWarningObserver = NotificationCenter.default.addObserver(
-            forName: UIApplication.didReceiveMemoryWarningNotification,
-            object: nil,
-            queue: nil
-        ) { [weak self] _ in
+        self.memoryPressureObserver = MemoryPressureObserver { [weak self] in
             self?.clear()
         }
-        #endif
-
-        let source = DispatchSource.makeMemoryPressureSource(
-            eventMask: [.warning, .critical],
-            queue: .global(qos: .utility)
-        )
-        source.setEventHandler { [weak self] in
-            self?.clear()
-        }
-        source.resume()
-        self.memoryPressureSource = source
     }
 
     deinit {
-        if let memoryWarningObserver {
-            NotificationCenter.default.removeObserver(memoryWarningObserver)
-        }
-        memoryPressureSource?.cancel()
-        memoryPressureSource = nil
         clear()
     }
 
@@ -424,54 +387,19 @@ public nonisolated final class DirectoryListingCache: @unchecked Sendable {
         return totalURLCount
     }
 
-    private func insertAtHeadLocked(_ node: LRUNode) {
-        node.prev = nil
-        node.next = head
-        head?.prev = node
-        head = node
-        if tail == nil {
-            tail = node
-        }
-    }
-
-    private func moveToHeadLocked(_ node: LRUNode) {
-        guard head !== node else { return }
-        unlinkLocked(node)
-        insertAtHeadLocked(node)
-    }
-
-    private func unlinkLocked(_ node: LRUNode) {
-        let prev = node.prev
-        let next = node.next
-        if let prev {
-            prev.next = next
-        } else {
-            head = next
-        }
-        if let next {
-            next.prev = prev
-        } else {
-            tail = prev
-        }
-        node.prev = nil
-        node.next = nil
-    }
-
     private func removeEntryLocked(for key: URL) {
         guard let removed = entries.removeValue(forKey: key) else { return }
         totalURLCount = max(0, totalURLCount - removed.contents.count)
-        unlinkLocked(removed.node)
+        lruOrder.remove(key)
     }
 
     private func evictLRULocked(preserving preservedKey: URL? = nil, targetMaxTotalURLs: Int? = nil) {
         let urlLimit = targetMaxTotalURLs ?? maxTotalURLs
         while entries.count > maxDirectories || totalURLCount > urlLimit {
-            var candidate = tail
-            while let node = candidate, node.key == preservedKey {
-                candidate = node.prev
+            guard let victimKey = lruOrder.popLRU(preserving: preservedKey) else { break }
+            if let removed = entries.removeValue(forKey: victimKey) {
+                totalURLCount = max(0, totalURLCount - removed.contents.count)
             }
-            guard let victim = candidate else { break }
-            removeEntryLocked(for: victim.key)
         }
     }
 
@@ -497,11 +425,10 @@ public nonisolated final class DirectoryListingCache: @unchecked Sendable {
             existing.lowercasedIndex = index
             totalURLCount += contents.count
             entries[key] = existing
-            moveToHeadLocked(existing.node)
+            lruOrder.touch(key)
         } else {
-            let node = LRUNode(key: key)
-            insertAtHeadLocked(node)
-            entries[key] = CacheEntry(contents: contents, lowercasedIndex: index, node: node)
+            lruOrder.touch(key)
+            entries[key] = CacheEntry(contents: contents, lowercasedIndex: index)
             totalURLCount += contents.count
         }
         evictLRULocked(preserving: key)
@@ -520,7 +447,7 @@ public nonisolated final class DirectoryListingCache: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard let entry = entries[key] else { return nil }
-        moveToHeadLocked(entry.node)
+        lruOrder.touch(key)
         return entry.contents
     }
 
@@ -546,7 +473,7 @@ public nonisolated final class DirectoryListingCache: @unchecked Sendable {
             existing.lowercasedIndex[lowerName] = standardizedURL
             totalURLCount += 1
             entries[key] = existing
-            moveToHeadLocked(existing.node)
+            lruOrder.touch(key)
         }
     }
 
@@ -558,7 +485,7 @@ public nonisolated final class DirectoryListingCache: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard let entry = entries[key] else { return nil }
-        moveToHeadLocked(entry.node)
+        lruOrder.touch(key)
         return entry.lowercasedIndex
     }
 
@@ -568,7 +495,7 @@ public nonisolated final class DirectoryListingCache: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard let entry = entries[key] else { return nil }
-        moveToHeadLocked(entry.node)
+        lruOrder.touch(key)
         return entry.lowercasedIndex[lowercasedName]
     }
 
@@ -608,15 +535,7 @@ public nonisolated final class DirectoryListingCache: @unchecked Sendable {
     public func clear() {
         lock.lock()
         defer { lock.unlock() }
-        var cursor = head
-        while let node = cursor {
-            let next = node.next
-            node.prev = nil
-            node.next = nil
-            cursor = next
-        }
-        head = nil
-        tail = nil
+        lruOrder.removeAll()
         entries.removeAll()
         totalURLCount = 0
     }

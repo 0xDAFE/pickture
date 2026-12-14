@@ -48,12 +48,29 @@ struct ConflictResolutionSheetView: View {
         NavigationStack {
             VStack(spacing: 0) {
                 if items.isEmpty {
-                    allResolvedView
+                    ConflictAllResolvedView(onDone: { dismiss() })
                 } else {
-                    mainConflictContentView(
+                    ConflictMainContentView(
                         items: items,
                         activeItem: activeItem,
-                        activeConflict: activeConflict
+                        activeConflict: activeConflict,
+                        isCompact: isCompact,
+                        isResolving: isResolving,
+                        cherryPickedMetadata: $cherryPickedMetadata,
+                        onSelectBulkTarget: { pendingBulkResolution = $0 },
+                        onSelectItem: { item in
+                            selectedItemID = item.id
+                            initializeCherryPick(for: item)
+                        },
+                        onResolve: { item, strategy in
+                            resolveCurrentItem(item, strategy: strategy)
+                        },
+                        comparisonSection: { conflict in
+                            comparisonSection(conflict: conflict)
+                        },
+                        cherryPickingSection: { conflict in
+                            cherryPickingSection(conflict: conflict)
+                        }
                     )
                 }
             }
@@ -131,213 +148,6 @@ struct ConflictResolutionSheetView: View {
             newCount < oldCount
         }
         .sensoryFeedback(.error, trigger: resolutionErrorCounter)
-    }
-
-    private var allResolvedView: some View {
-        ContentUnavailableView {
-            Label("All Conflicts Resolved", systemImage: "checkmark.seal.fill")
-                .foregroundStyle(.green)
-        } description: {
-            Text("All sidecars on disk have been synchronized with your curation decisions.")
-        } actions: {
-            Button("Done") {
-                dismiss()
-            }
-            .buttonStyle(.borderedProminent)
-        }
-        .padding()
-    }
-
-    private func mainConflictContentView(
-        items: [MediaItem],
-        activeItem: MediaItem?,
-        activeConflict: MetadataConflict?
-    ) -> some View {
-        VStack(spacing: 0) {
-            // Batch Actions Bar (when multiple items are conflicted)
-            if items.count > 1 {
-                batchActionsBar(count: items.count)
-                Divider()
-            }
-
-            // Conflicted items selector tab bar if > 1
-            if items.count > 1 {
-                ScrollView(.horizontal) {
-                    LazyHStack(spacing: 8) {
-                        ForEach(items) { item in
-                            let isSelected = item.id == activeItem?.id
-                            Button {
-                                selectedItemID = item.id
-                                initializeCherryPick(for: item)
-                            } label: {
-                                HStack(spacing: 6) {
-                                    Image(systemName: "exclamationmark.circle.fill")
-                                        .foregroundStyle(.orange)
-                                        .accessibilityHidden(true)
-                                    Text(item.displayFileName)
-                                        .font(.caption.weight(.medium))
-                                }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                #if os(iOS)
-                                .frame(minHeight: 36)
-                                #endif
-                                .background(
-                                    RoundedRectangle(cornerRadius: 8)
-                                        .fill(isSelected ? Color.accentColor.opacity(0.2) : Color.secondary.opacity(0.1))
-                                )
-                            }
-                            .buttonStyle(.plain)
-                            #if os(iOS)
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
-                            #endif
-                            .accessibilityLabel(item.displayFileName)
-                            .accessibilityAddTraits(isSelected ? .isSelected : [])
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
-                }
-                .scrollIndicators(.hidden)
-                Divider()
-            }
-
-            if let item = activeItem, let conflict = activeConflict {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 20) {
-                        // Header info
-                        HStack(alignment: .top, spacing: 12) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(item.displayFileName)
-                                    .font(.title3.weight(.bold))
-                                if !item.relativeDirectoryPath.isEmpty {
-                                    Text(item.relativeDirectoryPath)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                            Spacer()
-                            Text(item.badgeText)
-                                .font(.caption.weight(.bold))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(.black.opacity(0.75), in: Capsule())
-                                .foregroundStyle(.yellow)
-                                .fixedSize(horizontal: true, vertical: false)
-                                .accessibilityLabel("Format: \(item.badgeText)")
-                        }
-
-                        // Comparison Card
-                        comparisonSection(conflict: conflict)
-
-                        // Per-Field Selector
-                        cherryPickingSection(conflict: conflict)
-
-                        // Action Buttons for this item
-                        resolutionActionButtons(for: item)
-                            .disabled(isResolving)
-                    }
-                    .padding(isCompact ? 16 : 20)
-                }
-            } else {
-                ContentUnavailableView("No Conflict Selected", systemImage: "questionmark")
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func batchActionsBar(count: Int) -> some View {
-        let summaryLabel = Label(
-            "\(count) Conflicted Item\(count == 1 ? "" : "s")",
-            systemImage: "exclamationmark.triangle.fill"
-        )
-        .font(.subheadline.weight(.semibold))
-        .foregroundStyle(.orange)
-
-        Group {
-            if isCompact {
-                VStack(alignment: .leading, spacing: 10) {
-                    summaryLabel
-                    VStack(spacing: 8) {
-                        batchActionButtons(count: count, fullWidth: true)
-                    }
-                }
-            } else {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 12) {
-                        summaryLabel
-                        Spacer()
-                        batchActionButtons(count: count, fullWidth: false)
-                    }
-
-                    VStack(alignment: .leading, spacing: 10) {
-                        summaryLabel
-                        HStack(spacing: 10) {
-                            batchActionButtons(count: count, fullWidth: false)
-                        }
-                    }
-                }
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(.orange.opacity(0.1))
-    }
-
-    @ViewBuilder
-    private func batchActionButtons(count: Int, fullWidth: Bool) -> some View {
-        Button {
-            pendingBulkResolution = .local
-        } label: {
-            Text("Keep Pickture for All (\(count))")
-                .frame(maxWidth: fullWidth ? .infinity : nil)
-        }
-        .buttonStyle(.bordered)
-        .disabled(isResolving)
-
-        Button {
-            pendingBulkResolution = .remote
-        } label: {
-            Text("Keep File on Disk for All (\(count))")
-                .frame(maxWidth: fullWidth ? .infinity : nil)
-        }
-        .buttonStyle(.bordered)
-        .disabled(isResolving)
-    }
-
-    private func resolutionActionButtons(for item: MediaItem) -> some View {
-        let layout = isCompact
-            ? AnyLayout(VStackLayout(spacing: 10))
-            : AnyLayout(HStackLayout(spacing: 12))
-        return layout {
-            Button {
-                resolveCurrentItem(item, strategy: .useLocal)
-            } label: {
-                Label("Keep Pickture", systemImage: "arrow.left.circle.fill")
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.large)
-
-            Button {
-                resolveCurrentItem(item, strategy: .useRemote)
-            } label: {
-                Label("Keep File on Disk", systemImage: "arrow.right.circle.fill")
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.large)
-
-            Button {
-                resolveCurrentItem(item, strategy: .cherryPick(cherryPickedMetadata))
-            } label: {
-                Label("Apply Selected Fields", systemImage: "slider.horizontal.3")
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
-        }
     }
 
     private func comparisonSection(conflict: MetadataConflict) -> some View {
@@ -887,5 +697,273 @@ struct ConflictResolutionSheetView: View {
     private func handleResolutionError(_ error: Error) {
         resolutionErrorCounter += 1
         session.recordSyncError(error)
+    }
+}
+
+private struct ConflictAllResolvedView: View {
+    let onDone: () -> Void
+
+    var body: some View {
+        ContentUnavailableView {
+            Label("All Conflicts Resolved", systemImage: "checkmark.seal.fill")
+                .foregroundStyle(.green)
+        } description: {
+            Text("All sidecars on disk have been synchronized with your curation decisions.")
+        } actions: {
+            Button("Done", action: onDone)
+                .buttonStyle(.borderedProminent)
+        }
+        .padding()
+    }
+}
+
+private struct ConflictMainContentView<ComparisonContent: View, CherryPickingContent: View>: View {
+    let items: [MediaItem]
+    let activeItem: MediaItem?
+    let activeConflict: MetadataConflict?
+    let isCompact: Bool
+    let isResolving: Bool
+    @Binding var cherryPickedMetadata: CurationMetadata
+    let onSelectBulkTarget: (BulkResolutionTarget) -> Void
+    let onSelectItem: (MediaItem) -> Void
+    let onResolve: (MediaItem, ConflictResolutionStrategy) -> Void
+    @ViewBuilder let comparisonSection: (MetadataConflict) -> ComparisonContent
+    @ViewBuilder let cherryPickingSection: (MetadataConflict) -> CherryPickingContent
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if items.count > 1 {
+                ConflictBatchActionsBarView(
+                    count: items.count,
+                    isCompact: isCompact,
+                    isResolving: isResolving,
+                    onSelectBulkTarget: onSelectBulkTarget
+                )
+                Divider()
+                ConflictSelectorTabBarView(
+                    items: items,
+                    activeItemID: activeItem?.id,
+                    onSelectItem: onSelectItem
+                )
+                Divider()
+            }
+
+            if let item = activeItem, let conflict = activeConflict {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 20) {
+                        HStack(alignment: .top, spacing: 12) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(item.displayFileName)
+                                    .font(.title3.weight(.bold))
+                                if !item.relativeDirectoryPath.isEmpty {
+                                    Text(item.relativeDirectoryPath)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer()
+                            Text(item.badgeText)
+                                .font(.caption.weight(.bold))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(.black.opacity(0.75), in: Capsule())
+                                .foregroundStyle(.yellow)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .accessibilityLabel("Format: \(item.badgeText)")
+                        }
+
+                        comparisonSection(conflict)
+                        cherryPickingSection(conflict)
+
+                        ConflictResolutionActionButtonsView(
+                            item: item,
+                            isCompact: isCompact,
+                            cherryPickedMetadata: cherryPickedMetadata,
+                            onResolve: onResolve
+                        )
+                        .disabled(isResolving)
+                    }
+                    .padding(isCompact ? 16 : 20)
+                }
+            } else {
+                ContentUnavailableView("No Conflict Selected", systemImage: "questionmark")
+            }
+        }
+    }
+}
+
+private struct ConflictSelectorTabBarView: View {
+    let items: [MediaItem]
+    let activeItemID: String?
+    let onSelectItem: (MediaItem) -> Void
+
+    var body: some View {
+        ScrollView(.horizontal) {
+            LazyHStack(spacing: 8) {
+                ForEach(items) { item in
+                    let isSelected = item.id == activeItemID
+                    Button {
+                        onSelectItem(item)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "exclamationmark.circle.fill")
+                                .foregroundStyle(.orange)
+                                .accessibilityHidden(true)
+                            Text(item.displayFileName)
+                                .font(.caption.weight(.medium))
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        #if os(iOS)
+                        .frame(minHeight: 36)
+                        #endif
+                        .background(
+                            RoundedRectangle(cornerRadius: 8)
+                                .fill(isSelected ? Color.accentColor.opacity(0.2) : Color.secondary.opacity(0.1))
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    #if os(iOS)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                    #endif
+                    .accessibilityLabel(item.displayFileName)
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+        }
+        .scrollIndicators(.hidden)
+    }
+}
+
+private struct ConflictBatchActionsBarView: View {
+    let count: Int
+    let isCompact: Bool
+    let isResolving: Bool
+    let onSelectBulkTarget: (BulkResolutionTarget) -> Void
+
+    private var summaryLabel: some View {
+        Label(
+            "\(count) Conflicted Item\(count == 1 ? "" : "s")",
+            systemImage: "exclamationmark.triangle.fill"
+        )
+        .font(.subheadline.weight(.semibold))
+        .foregroundStyle(.orange)
+    }
+
+    var body: some View {
+        Group {
+            if isCompact {
+                VStack(alignment: .leading, spacing: 10) {
+                    summaryLabel
+                    VStack(spacing: 8) {
+                        ConflictBulkActionButtonsView(
+                            count: count,
+                            fullWidth: true,
+                            isResolving: isResolving,
+                            onSelectBulkTarget: onSelectBulkTarget
+                        )
+                    }
+                }
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 12) {
+                        summaryLabel
+                        Spacer()
+                        ConflictBulkActionButtonsView(
+                            count: count,
+                            fullWidth: false,
+                            isResolving: isResolving,
+                            onSelectBulkTarget: onSelectBulkTarget
+                        )
+                    }
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        summaryLabel
+                        HStack(spacing: 10) {
+                            ConflictBulkActionButtonsView(
+                                count: count,
+                                fullWidth: false,
+                                isResolving: isResolving,
+                                onSelectBulkTarget: onSelectBulkTarget
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(.orange.opacity(0.1))
+    }
+}
+
+private struct ConflictBulkActionButtonsView: View {
+    let count: Int
+    let fullWidth: Bool
+    let isResolving: Bool
+    let onSelectBulkTarget: (BulkResolutionTarget) -> Void
+
+    var body: some View {
+        Button {
+            onSelectBulkTarget(.local)
+        } label: {
+            Text("Keep Pickture for All (\(count))")
+                .frame(maxWidth: fullWidth ? .infinity : nil)
+        }
+        .buttonStyle(.bordered)
+        .disabled(isResolving)
+
+        Button {
+            onSelectBulkTarget(.remote)
+        } label: {
+            Text("Keep File on Disk for All (\(count))")
+                .frame(maxWidth: fullWidth ? .infinity : nil)
+        }
+        .buttonStyle(.bordered)
+        .disabled(isResolving)
+    }
+}
+
+private struct ConflictResolutionActionButtonsView: View {
+    let item: MediaItem
+    let isCompact: Bool
+    let cherryPickedMetadata: CurationMetadata
+    let onResolve: (MediaItem, ConflictResolutionStrategy) -> Void
+
+    var body: some View {
+        let layout = isCompact
+            ? AnyLayout(VStackLayout(spacing: 10))
+            : AnyLayout(HStackLayout(spacing: 12))
+        layout {
+            Button {
+                onResolve(item, .useLocal)
+            } label: {
+                Label("Keep Pickture", systemImage: "arrow.left.circle.fill")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.large)
+
+            Button {
+                onResolve(item, .useRemote)
+            } label: {
+                Label("Keep File on Disk", systemImage: "arrow.right.circle.fill")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.large)
+
+            Button {
+                onResolve(item, .cherryPick(cherryPickedMetadata))
+            } label: {
+                Label("Apply Selected Fields", systemImage: "slider.horizontal.3")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+        }
     }
 }
