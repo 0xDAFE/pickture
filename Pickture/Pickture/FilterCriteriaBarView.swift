@@ -108,10 +108,10 @@ struct FilterCriteriaBarView: View {
                 systemImage: isActive ? "star.fill" : "star",
                 iconColor: isActive ? .yellow : .secondary,
                 title: ratingAndPickTitle,
-                isActive: isActive,
-                activeFillColor: .yellow.opacity(0.15)
+                isActive: isActive
             )
         }
+        .modifier(FilterMenuStyleModifier(isActive: isActive, activeTint: .yellow))
         .accessibilityLabel("Rating and Pick Filter")
         .accessibilityValue(isActive ? ratingAndPickTitle : "All")
         .accessibilityHint("Filters items by star rating or pick flag")
@@ -252,6 +252,7 @@ struct FilterCriteriaBarView: View {
                 isActive: isActive
             )
         }
+        .modifier(FilterMenuStyleModifier(isActive: isActive))
         .accessibilityLabel("Color Label Filter")
         .accessibilityValue(
             isActive
@@ -313,6 +314,7 @@ struct FilterCriteriaBarView: View {
                 isActive: isActive
             )
         }
+        .modifier(FilterMenuStyleModifier(isActive: isActive))
         .accessibilityLabel("Media Type Filter")
         .accessibilityValue(
             isActive
@@ -374,6 +376,7 @@ struct FilterCriteriaBarView: View {
                 isActive: isActive
             )
         }
+        .modifier(FilterMenuStyleModifier(isActive: isActive))
         .accessibilityLabel("Sync Status Filter")
         .accessibilityValue(
             isActive
@@ -471,6 +474,7 @@ struct FilterCriteriaBarView: View {
                 isActive: isActive
             )
         }
+        .modifier(FilterMenuStyleModifier(isActive: isActive))
         .accessibilityLabel("Metadata Filters")
         .accessibilityValue(isActive ? "\(activeCount) active" : "All")
         .accessibilityHint("Filters items by camera, lens, media type, or sync status")
@@ -528,12 +532,13 @@ struct FilterCriteriaBarView: View {
             }
         } label: {
             FilterPillLabel(
-                systemImage: "line.3.horizontal.decrease.circle",
+                systemImage: "line.3.horizontal.decrease",
                 iconColor: isActive ? Color.accentColor : .secondary,
                 title: isActive ? "Filters (\(session.filterCriteria.activeFilterCount))" : "Filters",
                 isActive: isActive
             )
         }
+        .modifier(FilterMenuStyleModifier(isActive: isActive))
         .accessibilityLabel("All Filters")
         .accessibilityValue(isActive ? "\(session.filterCriteria.activeFilterCount) active" : "None")
         .accessibilityHint("Opens all filter options")
@@ -562,18 +567,15 @@ struct FilterCriteriaBarView: View {
                 .font(.caption.weight(.medium))
                 .foregroundStyle(Color.accentColor)
             }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 4)
-            .background(
-                Capsule()
-                    .fill(Color.accentColor.opacity(0.12))
-            )
             #if os(iOS)
             .frame(minHeight: 44)
             .contentShape(Rectangle())
             #endif
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.bordered)
+        .buttonBorderShape(.capsule)
+        .tint(.accentColor)
+        .controlSize(.small)
         .accessibilityLabel("\(count) active \(count == 1 ? "filter" : "filters"), Reset Filters")
         .accessibilityHint("Clears all active filters")
         .help("Clear all active filters")
@@ -624,6 +626,7 @@ struct FilterCriteriaBarView: View {
                 isActive: false
             )
         }
+        .modifier(FilterMenuStyleModifier(isActive: false))
         .accessibilityLabel("Sort")
         .accessibilityValue("\(session.sortOption.field.displayName), \(session.sortOption.order.displayName)")
         .accessibilityHint("Changes item sort field and direction")
@@ -636,7 +639,7 @@ private struct FilterPillLabel: View {
     let iconColor: Color
     let title: String
     let isActive: Bool
-    var activeFillColor: Color = Color.accentColor.opacity(0.15)
+    var activeTextColor: Color = Color.accentColor
 
     var body: some View {
         HStack(spacing: 4) {
@@ -645,21 +648,36 @@ private struct FilterPillLabel: View {
                 .accessibilityHidden(true)
             Text(title)
                 .font(.caption.weight(isActive ? .semibold : .regular))
+                .foregroundStyle(isActive ? activeTextColor : Color.primary)
                 .lineLimit(1)
+            #if !os(macOS)
             Image(systemName: "chevron.down")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
                 .accessibilityHidden(true)
+            #endif
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
-        .background(
-            RoundedRectangle(cornerRadius: 6)
-                .fill(isActive ? activeFillColor : Color.secondary.opacity(0.1))
-        )
-        #if os(iOS)
-        .frame(minHeight: 44)
-        .contentShape(Rectangle())
+    }
+}
+
+private struct FilterMenuStyleModifier: ViewModifier {
+    let isActive: Bool
+    var activeTint: Color = .accentColor
+
+    func body(content: Content) -> some View {
+        #if os(macOS)
+        content
+            .menuStyle(.button)
+            .buttonStyle(.bordered)
+            .tint(isActive ? activeTint : nil)
+            .controlSize(.small)
+        #else
+        content
+            .buttonStyle(.bordered)
+            .buttonBorderShape(.capsule)
+            .tint(isActive ? activeTint : nil)
+            .controlSize(.small)
+            .frame(minHeight: 44)
         #endif
     }
 }
@@ -683,6 +701,7 @@ private struct CameraModelFilterMenu: View {
                 isActive: isActive
             )
         }
+        .modifier(FilterMenuStyleModifier(isActive: isActive))
         .accessibilityLabel("Camera Model Filter")
         .accessibilityValue(
             isActive
@@ -754,6 +773,7 @@ private struct LensModelFilterMenu: View {
                 isActive: isActive
             )
         }
+        .modifier(FilterMenuStyleModifier(isActive: isActive))
         .accessibilityLabel("Lens Model Filter")
         .accessibilityValue(
             isActive

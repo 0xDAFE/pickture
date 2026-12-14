@@ -279,6 +279,7 @@ struct ContentView: View {
             return .ignored
         }
         .navigationTitle(session.currentFolderURL?.lastPathComponent ?? "Pickture")
+        .modifier(AdaptiveNavigationSubtitleModifier(subtitle: navigationSubtitleText))
         .toolbar {
             PicktureToolbarContent(
                 session: session,
@@ -331,11 +332,53 @@ struct ContentView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
+
+    var navigationSubtitleText: String {
+        Self.navigationSubtitle(for: session)
+    }
+
+    static func navigationSubtitle(for session: CullingSession) -> String {
+        guard session.currentFolderURL != nil else {
+            return ""
+        }
+        if session.isDiscovering {
+            if let progress = session.openFolderProgress {
+                return "Discovering files… \(Int(progress * 100))%"
+            }
+            return "Discovering files…"
+        }
+        let itemWord = session.items.count == 1 ? "Item" : "Items"
+        let itemPart = session.filterCriteria.isActive
+            ? "\(session.visibleItems.count) of \(session.items.count) \(itemWord)"
+            : "\(session.items.count) \(itemWord)"
+        let syncPart = session.syncSummaryState == .loading
+            ? "Syncing…"
+            : session.syncSummaryBadgeText
+        return "\(itemPart) • \(syncPart)"
+    }
+}
+
+private struct AdaptiveNavigationSubtitleModifier: ViewModifier {
+    let subtitle: String
+
+    func body(content: Content) -> some View {
+        #if os(macOS)
+        content.navigationSubtitle(subtitle)
+        #else
+        if #available(iOS 26, *) {
+            content.navigationSubtitle(subtitle)
+        } else {
+            content
+        }
+        #endif
+    }
 }
 
 #Preview("Grid View (Sample Shoot)") {
     ContentView(session: SelfContainedPreviewData.makeSampleSession())
-        .frame(minWidth: 1040, minHeight: 640)
+        #if os(macOS)
+        .frame(minWidth: 1180, minHeight: 680)
+        #endif
 }
 
 @MainActor
@@ -386,8 +429,11 @@ private enum SelfContainedPreviewData {
     }
 
     private static func writePreviewImage(to url: URL, r: UInt8, g: UInt8, b: UInt8) {
-        let width = 320
-        let height = 240
+        if FileManager.default.fileExists(atPath: url.path) {
+            return
+        }
+        let width = 80
+        let height = 60
         var pixels = [UInt8](repeating: 255, count: width * height * 4)
         for y in 0..<height {
             for x in 0..<width {
