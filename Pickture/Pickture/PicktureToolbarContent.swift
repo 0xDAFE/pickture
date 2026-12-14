@@ -27,33 +27,76 @@ struct PicktureToolbarContent: ToolbarContent {
     }
 
     var body: some ToolbarContent {
-        ToolbarItemGroup(placement: .primaryAction) {
-            if effectiveHorizontalSizeClass == .compact {
-                if session.currentFolderURL != nil {
+        if session.currentFolderURL != nil {
+            ToolbarTitleMenu {
+                workspaceMenuItems
+            }
+        }
+
+        if effectiveHorizontalSizeClass == .compact {
+            if session.currentFolderURL != nil {
+                ToolbarItemGroup(placement: .primaryAction) {
                     if session.viewMode == .filmstrip && (session.isSwipeModeEnabled || session.canUndoSwipe) {
                         undoSwipeButton
                     }
                     viewModePicker
                 }
-                if session.currentFolderURL != nil || session.syncSummaryState != .synced {
+                .highVisibilityPriorityIfAvailable()
+
+                if #available(macOS 26, iOS 26, *) {
+                    ToolbarSpacer(.fixed, placement: .primaryAction)
+                }
+            }
+
+            if session.currentFolderURL != nil || session.syncSummaryState != .synced {
+                ToolbarItem(placement: .primaryAction) {
                     syncStateBadge
                 }
-                moreMenu
-            } else {
-                regularPrimaryToolbarItems
+                .highVisibilityPriorityIfAvailable()
             }
-        }
 
-        if effectiveHorizontalSizeClass != .compact {
-            #if os(macOS)
-            ToolbarItem(placement: .secondaryAction) {
-                workspaceMenu
+            ToolbarItem(placement: .primaryAction) {
+                moreMenu
             }
-            #else
-            ToolbarItemGroup(placement: .secondaryAction) {
-                workspaceMenuItems
+        } else {
+            if session.currentFolderURL != nil {
+                ToolbarItem(placement: .primaryAction) {
+                    viewModePicker
+                }
+                .highVisibilityPriorityIfAvailable()
+
+                if #available(macOS 26, iOS 26, *) {
+                    ToolbarSpacer(.fixed, placement: .primaryAction)
+                }
+
+                ToolbarItemGroup(placement: .primaryAction) {
+                    if session.viewMode == .filmstrip {
+                        filmstripControls
+                    }
+
+                    Button {
+                        session.togglePreviewSource()
+                    } label: {
+                        Label(session.previewSource.shortLabel, systemImage: "photo.stack")
+                    }
+                    .help("Switch between Raster (JPEG/HEIC) and RAW preview (J)")
+                }
+
+                if #available(macOS 26, iOS 26, *) {
+                    ToolbarSpacer(.fixed, placement: .primaryAction)
+                }
             }
-            #endif
+
+            if session.currentFolderURL != nil || session.syncSummaryState != .synced {
+                ToolbarItem(placement: .primaryAction) {
+                    syncStateBadge
+                }
+                .highVisibilityPriorityIfAvailable()
+            }
+
+            ToolbarItem(placement: .primaryAction) {
+                regularMoreMenu
+            }
         }
     }
 
@@ -61,7 +104,7 @@ struct PicktureToolbarContent: ToolbarContent {
 
     @ViewBuilder
     private var moreMenu: some View {
-        Menu("More", systemImage: "ellipsis.circle") {
+        Menu("More", systemImage: "ellipsis") {
             if session.currentFolderURL != nil {
                 if session.viewMode == .filmstrip {
                     Menu {
@@ -240,34 +283,13 @@ struct PicktureToolbarContent: ToolbarContent {
     // MARK: - Regular Toolbar Items
 
     @ViewBuilder
-    private var regularPrimaryToolbarItems: some View {
-        if session.currentFolderURL != nil {
-            viewModePicker
-
-            if session.viewMode == .filmstrip {
-                filmstripControls
-            }
-
-            Button {
-                session.togglePreviewSource()
-            } label: {
-                Label(session.previewSource.shortLabel, systemImage: "photo.stack")
-            }
-            .help("Switch between Raster (JPEG/HEIC) and RAW preview (J)")
-        }
-
-        if session.currentFolderURL != nil || session.syncSummaryState != .synced {
-            syncStateBadge
-        }
-    }
-
-    @ViewBuilder
-    private var workspaceMenu: some View {
-        Menu {
+    private var regularMoreMenu: some View {
+        Menu("More", systemImage: "ellipsis") {
             workspaceMenuItems
-        } label: {
-            Label("Workspace", systemImage: "folder.badge.gearshape")
         }
+        #if os(macOS)
+        .menuIndicator(.hidden)
+        #endif
         .help("Folder and workspace options")
     }
 
@@ -433,11 +455,52 @@ struct PicktureToolbarContent: ToolbarContent {
     }
 }
 
+private extension ToolbarContent {
+    @ToolbarContentBuilder
+    func highVisibilityPriorityIfAvailable() -> some ToolbarContent {
+        if #available(macOS 26.1, iOS 27, *) {
+            self.visibilityPriority(.high)
+        } else {
+            self
+        }
+    }
+}
+
 struct SyncStateBadgeView: View {
-    @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
     let session: CullingSession
-    var isCompact: Bool
-    @State private var isErrorPopoverPresented: Bool = false
+    var isCompact: Bool = false
+    @State private var isStatusPopoverPresented: Bool = false
+
+    static func symbolName(for summaryState: SyncState) -> String {
+        switch summaryState {
+        case .synced:
+            return "checkmark.circle"
+        case .loading, .pendingWrite:
+            return "arrow.triangle.2.circlepath"
+        case .conflicted:
+            return "exclamationmark.triangle.fill"
+        case .syncError:
+            return "exclamationmark.circle.fill"
+        }
+    }
+
+    static func badgeCount(
+        for summaryState: SyncState,
+        conflictsCount: Int,
+        syncErrorsCount: Int,
+        pendingCount: Int
+    ) -> Int {
+        switch summaryState {
+        case .conflicted:
+            return conflictsCount
+        case .syncError:
+            return syncErrorsCount
+        case .pendingWrite:
+            return pendingCount
+        case .loading, .synced:
+            return 0
+        }
+    }
 
     var body: some View {
         let summaryState = session.syncSummaryState
@@ -445,102 +508,31 @@ struct SyncStateBadgeView: View {
         let conflictsCount = session.conflictedItemsCount
         let syncErrorsCount = session.syncErrorItemsCount
         let pendingCount = session.pendingWritesCount
+        let badgeCount = Self.badgeCount(
+            for: summaryState,
+            conflictsCount: conflictsCount,
+            syncErrorsCount: syncErrorsCount,
+            pendingCount: pendingCount
+        )
 
         Button {
             if conflictsCount > 0 {
                 session.activeConflictItemID = nil
                 session.isConflictSheetPresented = true
-            } else if summaryState == .syncError {
-                isErrorPopoverPresented = true
-            } else if pendingCount > 0 {
-                Task { await session.flushPendingWrites() }
+            } else {
+                isStatusPopoverPresented.toggle()
             }
         } label: {
-            HStack(spacing: 4) {
-                switch summaryState {
-                case .synced:
-                    Image(systemName: "checkmark.circle.fill")
-                        .foregroundStyle(.green)
-                case .pendingWrite:
-                    Image(systemName: "arrow.triangle.2.circlepath")
-                        .foregroundStyle(.orange)
-                case .loading:
-                    ProgressView()
-                        .controlSize(.mini)
-                case .conflicted:
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                case .syncError:
-                    Image(systemName: "exclamationmark.circle.fill")
-                        .foregroundStyle(.red)
-                }
-                if !isCompact {
-                    Text(session.syncSummaryBadgeText)
-                        .font(.caption.weight(.medium))
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                } else if conflictsCount > 0 {
-                    Text("\(conflictsCount)")
-                        .font(.caption2.weight(.bold))
-                        .lineLimit(1)
-                } else if summaryState == .syncError {
-                    if syncErrorsCount > 0 {
-                        Text("\(syncErrorsCount)")
-                            .font(.caption2.weight(.bold))
-                            .lineLimit(1)
-                    }
-                } else if pendingCount > 0 {
-                    Text("\(pendingCount)")
-                        .font(.caption2.weight(.bold))
-                        .lineLimit(1)
-                }
-            }
-            .fixedSize()
-            .padding(.horizontal, isCompact ? 8 : 8)
-            .padding(.vertical, 4)
-            .background(
-                Capsule()
-                    .fill(badgeBackgroundColor(for: summaryState))
-            )
-            .overlay(
-                Capsule()
-                    .strokeBorder(badgeStrokeColor, lineWidth: differentiateWithoutColor ? 1.5 : 0)
-            )
-            #if os(iOS)
-            .frame(minWidth: 44, minHeight: 44)
-            .contentShape(Rectangle())
-            #endif
+            Label("Sync Status", systemImage: Self.symbolName(for: summaryState))
+                .labelStyle(.iconOnly)
+                .modifier(SyncIconStyleModifier(summaryState: summaryState))
         }
-        .buttonStyle(.plain)
+        .badge(badgeCount)
         .accessibilityLabel(syncBadgeAccessibilityLabel)
         .accessibilityHint(syncBadgeAccessibilityHint)
         .help(helpText)
-        .popover(isPresented: $isErrorPopoverPresented) {
-            syncErrorPopover
-        }
-    }
-
-    private func badgeBackgroundColor(for summaryState: SyncState) -> Color {
-        switch summaryState {
-        case .conflicted:
-            return Color.orange.opacity(0.2)
-        case .syncError:
-            return Color.red.opacity(0.15)
-        case .pendingWrite, .loading, .synced:
-            return Color.secondary.opacity(0.12)
-        }
-    }
-
-    private var badgeStrokeColor: Color {
-        switch session.syncSummaryState {
-        case .conflicted, .pendingWrite:
-            return Color.orange
-        case .syncError:
-            return Color.red
-        case .synced:
-            return Color.green
-        case .loading:
-            return Color.secondary
+        .popover(isPresented: $isStatusPopoverPresented) {
+            syncStatusPopover
         }
     }
 
@@ -571,9 +563,9 @@ struct SyncStateBadgeView: View {
         case .syncError:
             return "Shows error details and retry option"
         case .pendingWrite:
-            return "Flushes pending writes to disk"
+            return "Shows pending writes and flush option"
         case .loading, .synced:
-            return ""
+            return "Shows sync status details"
         }
     }
 
@@ -589,63 +581,199 @@ struct SyncStateBadgeView: View {
         case .syncError:
             return "Sync Error — \(verb) for details and retry"
         case .pendingWrite:
-            return "Pending Writes — \(verb) to flush pending writes"
+            return "Pending Writes — \(verb) for details or to flush now"
         case .loading:
-            return "Syncing…"
+            return "Syncing Metadata…"
         case .synced:
-            return "Sync Status — All changes saved"
+            return "Synced — All changes saved"
         }
     }
 
     @ViewBuilder
-    private var syncErrorPopover: some View {
+    private var syncStatusPopover: some View {
+        let summaryState = session.syncSummaryState
+        let pendingCount = session.pendingWritesCount
+
         VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                Image(systemName: "exclamationmark.circle.fill")
-                    .foregroundStyle(.red)
-                    .font(.title3)
-                    .accessibilityHidden(true)
-                Text("Sync Error")
-                    .font(.headline)
-            }
-
-            if let message = session.lastErrorMessage, !message.isEmpty {
-                Text(message)
-                    .font(.subheadline)
-                    .foregroundStyle(.primary)
-            } else {
-                Text("Failed to write metadata changes to storage.")
-                    .font(.subheadline)
-                    .foregroundStyle(.primary)
-            }
-
-            #if os(iOS)
-            Text("If using a network share, disconnecting and reconnecting the server in the Files app may help restore write access.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            #else
-            Text("If using a network share, disconnecting and reconnecting the server in Finder may help restore write access.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            #endif
-
-            HStack {
-                Spacer()
-                Button("Dismiss") {
-                    isErrorPopoverPresented = false
+            switch summaryState {
+            case .synced:
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                        .font(.title3)
+                        .accessibilityHidden(true)
+                    Text("All Changes Saved")
+                        .font(.headline)
                 }
-                .buttonStyle(.bordered)
 
-                Button("Retry Now") {
-                    isErrorPopoverPresented = false
-                    Task {
-                        await session.retryFailedWrites()
+                Text("All rating, flag, and color label changes are synced to XMP sidecars.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+
+                HStack {
+                    Spacer()
+                    Button("Dismiss") {
+                        isStatusPopoverPresented = false
                     }
+                    .buttonStyle(.bordered)
                 }
-                .buttonStyle(.borderedProminent)
+
+            case .loading:
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Syncing Metadata…")
+                        .font(.headline)
+                }
+
+                Text("Reading or writing XMP sidecars in the active workspace.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+
+                HStack {
+                    Spacer()
+                    Button("Dismiss") {
+                        isStatusPopoverPresented = false
+                    }
+                    .buttonStyle(.bordered)
+                }
+
+            case .pendingWrite:
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                        .foregroundStyle(.orange)
+                        .font(.title3)
+                        .accessibilityHidden(true)
+                    Text("\(pendingCount) Pending Write\(pendingCount == 1 ? "" : "s")")
+                        .font(.headline)
+                }
+
+                Text("Local curation edits are queued in the sync journal and will be written to XMP sidecars.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+
+                HStack {
+                    Spacer()
+                    Button("Dismiss") {
+                        isStatusPopoverPresented = false
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button("Flush Now") {
+                        isStatusPopoverPresented = false
+                        Task {
+                            await session.flushPendingWrites()
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+
+            case .conflicted:
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .font(.title3)
+                        .accessibilityHidden(true)
+                    Text("\(session.conflictedItemsCount) Sync Conflict\(session.conflictedItemsCount == 1 ? "" : "s")")
+                        .font(.headline)
+                }
+
+                Text("External XMP sidecar edits conflict with local changes.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+
+                HStack {
+                    Spacer()
+                    Button("Dismiss") {
+                        isStatusPopoverPresented = false
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button("Resolve Conflicts…") {
+                        isStatusPopoverPresented = false
+                        session.activeConflictItemID = nil
+                        session.isConflictSheetPresented = true
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                }
+
+            case .syncError:
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .foregroundStyle(.red)
+                        .font(.title3)
+                        .accessibilityHidden(true)
+                    Text("Sync Error")
+                        .font(.headline)
+                }
+
+                if let message = session.lastErrorMessage, !message.isEmpty {
+                    Text(message)
+                        .font(.subheadline)
+                        .foregroundStyle(.primary)
+                } else {
+                    Text("Failed to write metadata changes to storage.")
+                        .font(.subheadline)
+                        .foregroundStyle(.primary)
+                }
+
+                #if os(iOS)
+                Text("If using a network share, disconnecting and reconnecting the server in the Files app may help restore write access.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                #else
+                Text("If using a network share, disconnecting and reconnecting the server in Finder may help restore write access.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                #endif
+
+                HStack {
+                    Spacer()
+                    Button("Dismiss") {
+                        isStatusPopoverPresented = false
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button("Retry Now") {
+                        isStatusPopoverPresented = false
+                        Task {
+                            await session.retryFailedWrites()
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
             }
         }
         .padding()
         .frame(minWidth: 280, maxWidth: 360)
+    }
+}
+
+private struct SyncIconStyleModifier: ViewModifier {
+    let summaryState: SyncState
+
+    func body(content: Content) -> some View {
+        let styled = content
+            .foregroundStyle(foregroundColor)
+
+        if #available(macOS 15, iOS 18, *) {
+            styled
+                .symbolEffect(.rotate, isActive: summaryState == .loading)
+        } else {
+            styled
+                .symbolEffect(.pulse, isActive: summaryState == .loading)
+        }
+    }
+
+    private var foregroundColor: Color {
+        switch summaryState {
+        case .synced, .loading:
+            return .primary
+        case .pendingWrite, .conflicted:
+            return .orange
+        case .syncError:
+            return .red
+        }
     }
 }
