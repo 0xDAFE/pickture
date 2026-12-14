@@ -83,7 +83,7 @@ struct MediaGridCellView: View, Equatable {
     }
 
     var body: some View {
-        cellButton
+        cellContent
             .onHover { hovering in
                 if reduceMotion {
                     isHovered = hovering
@@ -107,13 +107,7 @@ struct MediaGridCellView: View, Equatable {
                     isSelected: isSelected,
                     isConflicted: syncState == .conflicted,
                     nextColorLabel: nextColorLabel,
-                    onPrimaryAction: {
-                        if syncState == .conflicted {
-                            onResolveConflict?()
-                        } else {
-                            onSelect?()
-                        }
-                    },
+                    onPrimaryAction: handlePrimarySelection,
                     onDoubleClick: onDoubleClick,
                     onResolveConflict: onResolveConflict,
                     onCurationAction: onCurationAction
@@ -132,33 +126,46 @@ struct MediaGridCellView: View, Equatable {
             }
     }
 
-    private var cellButton: some View {
-        Button {
-            if syncState == .conflicted {
-                onResolveConflict?()
-            } else {
-                onSelect?()
-            }
-        } label: {
-            VStack(alignment: .leading, spacing: 6) {
-                // Tier 1: Image Stage (upper zone with fixed maximum height & uniform baseline shelf)
-                imageStageView
-
-                // Tier 2: Metadata Deck (pinned minimum height with middle-truncated filename & toolbar)
-                metadataDeckView
-            }
-            .padding(6)
-            .background(
-                RoundedRectangle(cornerRadius: 10)
-                    .fill(
-                        isSelected
-                            ? Color.accentColor.opacity(0.12)
-                            : (isHovered ? hoverPlateFill : Color.clear)
-                    )
-            )
-            .contentShape(Rectangle())
+    private func handlePrimarySelection() {
+        if syncState == .conflicted {
+            onResolveConflict?()
+        } else {
+            onSelect?()
         }
-        .buttonStyle(.plain)
+    }
+
+    private var cellContent: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            // Primary selection Button: image stage + filename (no nested interactive controls)
+            Button {
+                handlePrimarySelection()
+            } label: {
+                VStack(alignment: .leading, spacing: 6) {
+                    // Tier 1: Image Stage (upper zone with fixed maximum height & uniform baseline shelf)
+                    imageStageView
+
+                    // Tier 2 (Row 1): Centered basename with middle truncation
+                    filenameRowView
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            // Tier 2 (Row 2): Sibling interactive curation toolbar
+            curationToolbarView
+                .padding(.horizontal, 2)
+                .frame(minHeight: max(28, effectiveMetadataDeckHeight - 20), alignment: .top)
+        }
+        .padding(6)
+        .background(
+            RoundedRectangle(cornerRadius: 10)
+                .fill(
+                    isSelected
+                        ? Color.accentColor.opacity(0.12)
+                        : (isHovered ? hoverPlateFill : Color.clear)
+                )
+        )
+        .contentShape(Rectangle())
     }
 
     private func runThumbnailLoadTask() async {
@@ -294,18 +301,13 @@ struct MediaGridCellView: View, Equatable {
     private var syncStateBadgeView: some View {
         switch syncState {
         case .conflicted:
-            Button {
-                onResolveConflict?()
-            } label: {
-                Label("Conflict", systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption2.weight(.bold))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
-                    .background(.orange, in: Capsule())
-                    .foregroundStyle(.white)
-            }
-            .buttonStyle(.plain)
-            .help("Resolve metadata conflict")
+            Label("Conflict", systemImage: "exclamationmark.triangle.fill")
+                .font(.caption2.weight(.bold))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .background(.orange, in: Capsule())
+                .foregroundStyle(.white)
+                .help("Resolve metadata conflict")
 
         case .pendingWrite:
             Label("Pending", systemImage: "arrow.triangle.2.circlepath")
@@ -334,33 +336,25 @@ struct MediaGridCellView: View, Equatable {
         }
     }
 
-    // MARK: - Tier 2: Metadata Deck
+    // MARK: - Tier 2: Filename Row & Metadata Deck
 
-    @ViewBuilder
-    private var metadataDeckView: some View {
-        VStack(alignment: .center, spacing: 4) {
-            // Row 1: Centered basename with middle truncation (and optional relative directory path in recursive SubfolderMode)
-            HStack(spacing: 4) {
-                Text(item.baseName)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.primary)
+    private var filenameRowView: some View {
+        HStack(spacing: 4) {
+            Text(item.baseName)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+
+            if isRecursiveMode && !item.relativeDirectoryPath.isEmpty {
+                Text("• \(item.relativeDirectoryPath)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
-                    .truncationMode(.middle)
-
-                if isRecursiveMode && !item.relativeDirectoryPath.isEmpty {
-                    Text("• \(item.relativeDirectoryPath)")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.head)
-                }
+                    .truncationMode(.head)
             }
-            .frame(maxWidth: .infinity, alignment: .center)
-
-            // Row 2: Interactive curation toolbar
-            curationToolbarView
         }
-        .frame(minHeight: effectiveMetadataDeckHeight, alignment: .top)
+        .frame(maxWidth: .infinity, alignment: .center)
         .padding(.horizontal, 2)
     }
 
