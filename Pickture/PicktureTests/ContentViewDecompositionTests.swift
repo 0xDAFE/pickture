@@ -1,3 +1,6 @@
+#if canImport(UIKit)
+import UIKit
+#endif
 import Foundation
 import SwiftUI
 import Testing
@@ -183,4 +186,58 @@ struct ContentViewDecompositionTests {
         }
         #expect(ContentView.navigationSubtitle(for: session) == "2 Items • 1 Pending")
     }
+
+    #if canImport(UIKit)
+    @Test("iPadOS GridContentView and ContentView lay out without AttributeGraph crash")
+    func ipadOSGridLayoutDoesNotCrash() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PicktureIPadGridRuntime-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 16, height: 16))
+        let jpegData = renderer.jpegData(withCompressionQuality: 0.7) { context in
+            UIColor.systemBlue.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 16, height: 16))
+        }
+        for idx in 1...4 {
+            try jpegData.write(to: root.appendingPathComponent("IMG_\(idx).JPG"))
+        }
+        try Data("raw".utf8).write(to: root.appendingPathComponent("IMG_1.ARW"))
+        try Data("mov".utf8).write(to: root.appendingPathComponent("CLIP_1.MOV"))
+
+        let storeRoot = root.appendingPathComponent(".store", isDirectory: true)
+        let session = CullingSession(storageRootURL: storeRoot, subfolderMode: .recursive)
+        try session.openFolder(at: root)
+        await session.waitForBackgroundHydration()
+        #expect(session.items.count == 5)
+
+        let scene = try #require(
+            UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .first
+        )
+        let window = UIWindow(windowScene: scene)
+        window.frame = scene.coordinateSpace.bounds
+
+        let contentVC = UIHostingController(rootView: ContentView(session: session))
+        window.rootViewController = contentVC
+        window.makeKeyAndVisible()
+        contentVC.view.setNeedsLayout()
+        contentVC.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(500))
+
+        let gridVC = UIHostingController(rootView: GridContentView(session: session))
+        window.rootViewController = gridVC
+        gridVC.view.setNeedsLayout()
+        gridVC.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(300))
+
+        window.isHidden = true
+        window.rootViewController = nil
+
+        #expect(contentVC.view.bounds.width > 0)
+        #expect(gridVC.view.bounds.width > 0)
+    }
+    #endif
 }
