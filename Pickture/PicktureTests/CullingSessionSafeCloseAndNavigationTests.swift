@@ -277,4 +277,80 @@ struct CullingSessionSafeCloseAndNavigationTests {
         #expect(session.currentFolderURL?.lastPathComponent == "FolderTwo")
         #expect(session.items.count == 1)
     }
+
+    @Test("Cancelled or failed openFolderAsync releases security-scoped access and clears DirectoryListingCache")
+    func cancelledOrFailedOpenAsyncCleansAccessAndDirectoryCache() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let largeFolder = root.appendingPathComponent("LargeShoot", isDirectory: true)
+        try FileManager.default.createDirectory(at: largeFolder, withIntermediateDirectories: true)
+        for sub in 0..<15 {
+            let subDir = largeFolder.appendingPathComponent("Sub_\(sub)", isDirectory: true)
+            try FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
+            try Data("jpg".utf8).write(to: subDir.appendingPathComponent("IMG_\(sub).JPG"))
+        }
+
+        let storeRoot = root.appendingPathComponent(".test-store", isDirectory: true)
+        let session = CullingSession(storageRootURL: storeRoot, subfolderMode: .recursive)
+        session.isSyncSuspended = true
+
+        let openTask = Task { @MainActor in
+            try await session.openFolderAsync(at: largeFolder, lazySidecars: true)
+        }
+        await Task.yield()
+        openTask.cancel()
+        _ = try? await openTask.value
+
+        #expect(session.isAccessingFolder == false)
+        #expect(DirectoryListingCache.shared.contents(for: largeFolder) == nil)
+
+        // Failing openFolderAsync on non-existent folder also cleans up access
+        let missingFolder = root.appendingPathComponent("MissingFolder", isDirectory: true)
+        await #expect(throws: Error.self) {
+            try await session.openFolderAsync(at: missingFolder, lazySidecars: true)
+        }
+        #expect(session.isAccessingFolder == false)
+        #expect(DirectoryListingCache.shared.contents(for: missingFolder) == nil)
+    }
+
+    @Test("CullingSession deinit clears DirectoryListingCache for an unclosed folder")
+    func sessionDeinitClearsDirectoryListingCache() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let shootFolder = root.appendingPathComponent("UnclosedShoot", isDirectory: true)
+        try FileManager.default.createDirectory(at: shootFolder, withIntermediateDirectories: true)
+        try Data("jpg".utf8).write(to: shootFolder.appendingPathComponent("IMG_001.JPG"))
+
+        let storeRoot = root.appendingPathComponent(".test-store", isDirectory: true)
+
+        do {
+            let scopedSession = CullingSession(storageRootURL: storeRoot)
+            scopedSession.isSyncSuspended = true
+            try scopedSession.openFolder(at: shootFolder)
+            #expect(DirectoryListingCache.shared.contents(for: shootFolder) != nil)
+        }
+
+        #expect(DirectoryListingCache.shared.contents(for: shootFolder) == nil)
+    }
+
+    @Test("purgeTransientMemory clears decoded image cache and transient aspect ratio state")
+    func purgeTransientMemoryClearsCaches() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        try Data("jpg".utf8).write(to: root.appendingPathComponent("IMG_001.JPG"))
+        let storeRoot = root.appendingPathComponent(".test-store", isDirectory: true)
+        let session = CullingSession(storageRootURL: storeRoot)
+        try session.openFolder(at: root)
+
+        let item = try #require(session.items.first)
+        session.recordThumbnailAspectRatio(1.777, for: item)
+        #expect(abs(session.thumbnailAspectRatio(for: item) - 1.777) < 0.001)
+
+        session.purgeTransientMemory()
+        // Falls back to default 3:2 after transient aspect ratio cache purge
+        #expect(abs(session.thumbnailAspectRatio(for: item) - 1.5) < 0.001)
+    }
 }

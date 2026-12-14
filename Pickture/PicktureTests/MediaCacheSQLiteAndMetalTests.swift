@@ -412,5 +412,63 @@ struct MediaCacheSQLiteAndMetalTests {
         #expect(max(downsampled.width, downsampled.height) == 1000)
         #expect(downsampled.width == 1000)
         #expect(downsampled.height == 750)
+        MetalDownsampler.clearCaches()
+    }
+
+    @Test("SQLiteMediaCacheIndex batchUpdateAccess and removeBatch reuse prepared statements inside transactions")
+    func sqliteBatchTransactionsPreserveStatements() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let dbURL = root.appendingPathComponent("cache-index.sqlite3")
+        let index = SQLiteMediaCacheIndex(databaseURL: dbURL)
+        let initialPointers = index.preparedStatementPointers
+
+        for i in 1...10 {
+            index.insertOrReplace(entry: MediaCacheEntry(
+                key: "batch_\(i)",
+                fileName: "batch_\(i).jpg",
+                byteSize: 100,
+                accessSequence: UInt64(i)
+            ))
+        }
+
+        let updates = (1...10).map { i in
+            (key: "batch_\(i)", lastAccessedAt: Date(timeIntervalSince1970: 5000), accessSequence: UInt64(100 + i))
+        }
+        index.batchUpdateAccess(updates)
+        #expect(index.entry(forKey: "batch_1")?.accessSequence == 101)
+
+        index.removeBatch(keys: (1...5).map { "batch_\($0)" })
+        #expect(index.stats().count == 5)
+        #expect(!index.contains(key: "batch_1"))
+        #expect(index.contains(key: "batch_6"))
+
+        let finalPointers = index.preparedStatementPointers
+        for (key, ptr) in initialPointers {
+            #expect(finalPointers[key] == ptr)
+        }
+    }
+
+    @Test("MediaCache flushes pending access updates under continuous reads beyond threshold")
+    func mediaCacheFlushesReadAccessUnderContinuousReads() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let cacheDir = root.appendingPathComponent("cache")
+        let cache = MediaCache(cacheDirectoryURL: cacheDir, initialLimitBytes: 1_000_000)
+
+        for i in 1...140 {
+            let data = Data(repeating: UInt8(i % 250), count: 64)
+            await cache.storeData(data, forKey: "read_\(i)")
+        }
+        for i in 1...140 {
+            _ = await cache.readData(forKey: "read_\(i)")
+        }
+
+        // Verify threshold flush persisted updated sequence metadata without waiting for idle debounce
+        let reopened = SQLiteMediaCacheIndex(databaseURL: cache.indexFileURL)
+        let entry1 = try #require(reopened.entry(forKey: "read_1"))
+        #expect(entry1.accessSequence > 140)
     }
 }

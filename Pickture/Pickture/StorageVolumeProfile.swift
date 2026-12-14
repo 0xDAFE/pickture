@@ -1,4 +1,8 @@
+import Dispatch
 import Foundation
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// Storage medium profile governing decoder concurrency, worker limits, and prefetch depth.
 public nonisolated enum StorageVolumeProfile: String, CaseIterable, Codable, Sendable {
@@ -14,20 +18,50 @@ public nonisolated enum StorageVolumeProfile: String, CaseIterable, Codable, Sen
         }
     }
 
-    public var defaultThumbnailWorkers: Int {
-        switch self {
+    static var isUnifiedMemoryConstrainedPlatform: Bool {
+        #if os(iOS)
+        return true
+        #else
+        return false
+        #endif
+    }
+
+    static func thumbnailWorkers(for profile: StorageVolumeProfile, isUnifiedMemoryConstrained: Bool) -> Int {
+        if isUnifiedMemoryConstrained {
+            switch profile {
+            case .internalSSD: return 3
+            case .removableMedia: return 2
+            case .networkShare: return 2
+            }
+        }
+        switch profile {
         case .internalSSD: return 6
         case .removableMedia: return 3
         case .networkShare: return 2
         }
     }
 
-    public var defaultHeavyDecodePermits: Int {
-        switch self {
+    static func heavyDecodePermits(for profile: StorageVolumeProfile, isUnifiedMemoryConstrained: Bool) -> Int {
+        if isUnifiedMemoryConstrained {
+            switch profile {
+            case .internalSSD: return 2
+            case .removableMedia: return 1
+            case .networkShare: return 1
+            }
+        }
+        switch profile {
         case .internalSSD: return 4
         case .removableMedia: return 2
         case .networkShare: return 1
         }
+    }
+
+    public var defaultThumbnailWorkers: Int {
+        Self.thumbnailWorkers(for: self, isUnifiedMemoryConstrained: Self.isUnifiedMemoryConstrainedPlatform)
+    }
+
+    public var defaultHeavyDecodePermits: Int {
+        Self.heavyDecodePermits(for: self, isUnifiedMemoryConstrained: Self.isUnifiedMemoryConstrainedPlatform)
     }
 
     public var defaultSidecarWriteWorkers: Int {
@@ -100,7 +134,9 @@ public nonisolated enum StorageVolumeProfile: String, CaseIterable, Codable, Sen
     }
 
     public func effectiveThumbnailWorkers(isHighSpeedLAN: Bool) -> Int {
-        if self == .networkShare && isHighSpeedLAN { return 4 }
+        if self == .networkShare && isHighSpeedLAN {
+            return Self.isUnifiedMemoryConstrainedPlatform ? 3 : 4
+        }
         return defaultThumbnailWorkers
     }
 
@@ -290,19 +326,154 @@ public nonisolated struct StorageVolumeDetector {
 }
 
 
-/// Thread-safe in-memory cache for session-duration directory file listings (ADR-0009).
-/// Avoids repetitive contentsOfDirectory round-trips over network shares during sidecar resolution.
+/// Thread-safe in-memory LRU cache for session-duration directory file listings (ADR-0009).
+/// Avoids repetitive contentsOfDirectory round-trips over network shares during sidecar resolution
+/// while bounding total cached directories/URLs and purging under memory pressure.
 ///
 /// - Note: Concurrency Safety Invariant: Marked `@unchecked Sendable` because all mutations, lookups,
-///   and clear operations on `listings` are protected by an internal `NSLock`.
+///   and clear operations on `entries` and LRU state are protected by an internal `NSLock`.
 public nonisolated final class DirectoryListingCache: @unchecked Sendable {
     public static let shared = DirectoryListingCache()
 
-    private let lock = NSLock()
-    private var listings: [URL: [URL]] = [:]
-    private var lowercasedIndex: [URL: [String: URL]] = [:]
+    public static var defaultMaxDirectories: Int {
+        #if os(iOS)
+        return 512
+        #else
+        return 2_048
+        #endif
+    }
 
-    public init() {}
+    public static var defaultMaxTotalURLs: Int {
+        #if os(iOS)
+        return 50_000
+        #else
+        return 200_000
+        #endif
+    }
+
+    private final class LRUNode {
+        let key: URL
+        weak var prev: LRUNode?
+        var next: LRUNode?
+        init(key: URL) { self.key = key }
+    }
+
+    private struct CacheEntry {
+        var contents: [URL]
+        var lowercasedIndex: [String: URL]
+        let node: LRUNode
+    }
+
+    private let lock = NSLock()
+    private let maxDirectories: Int
+    private let maxTotalURLs: Int
+    private var entries: [URL: CacheEntry] = [:]
+    private var totalURLCount: Int = 0
+    private var head: LRUNode?
+    private var tail: LRUNode?
+
+    private nonisolated(unsafe) var memoryWarningObserver: (any NSObjectProtocol)?
+    private nonisolated(unsafe) var memoryPressureSource: (any DispatchSourceMemoryPressure)?
+
+    public init(
+        maxDirectories: Int = DirectoryListingCache.defaultMaxDirectories,
+        maxTotalURLs: Int = DirectoryListingCache.defaultMaxTotalURLs
+    ) {
+        self.maxDirectories = max(1, maxDirectories)
+        self.maxTotalURLs = max(1, maxTotalURLs)
+
+        #if canImport(UIKit)
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.clear()
+        }
+        #endif
+
+        let source = DispatchSource.makeMemoryPressureSource(
+            eventMask: [.warning, .critical],
+            queue: .global(qos: .utility)
+        )
+        source.setEventHandler { [weak self] in
+            self?.clear()
+        }
+        source.resume()
+        self.memoryPressureSource = source
+    }
+
+    deinit {
+        if let memoryWarningObserver {
+            NotificationCenter.default.removeObserver(memoryWarningObserver)
+        }
+        memoryPressureSource?.cancel()
+        memoryPressureSource = nil
+        clear()
+    }
+
+    public var cachedDirectoryCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries.count
+    }
+
+    public var cachedTotalURLCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return totalURLCount
+    }
+
+    private func insertAtHeadLocked(_ node: LRUNode) {
+        node.prev = nil
+        node.next = head
+        head?.prev = node
+        head = node
+        if tail == nil {
+            tail = node
+        }
+    }
+
+    private func moveToHeadLocked(_ node: LRUNode) {
+        guard head !== node else { return }
+        unlinkLocked(node)
+        insertAtHeadLocked(node)
+    }
+
+    private func unlinkLocked(_ node: LRUNode) {
+        let prev = node.prev
+        let next = node.next
+        if let prev {
+            prev.next = next
+        } else {
+            head = next
+        }
+        if let next {
+            next.prev = prev
+        } else {
+            tail = prev
+        }
+        node.prev = nil
+        node.next = nil
+    }
+
+    private func removeEntryLocked(for key: URL) {
+        guard let removed = entries.removeValue(forKey: key) else { return }
+        totalURLCount = max(0, totalURLCount - removed.contents.count)
+        unlinkLocked(removed.node)
+    }
+
+    private func evictLRULocked(preserving preservedKey: URL? = nil, targetMaxTotalURLs: Int? = nil) {
+        let urlLimit = targetMaxTotalURLs ?? maxTotalURLs
+        while entries.count > maxDirectories || totalURLCount > urlLimit {
+            var candidate = tail
+            while let node = candidate, node.key == preservedKey {
+                candidate = node.prev
+            }
+            guard let victim = candidate else { break }
+            removeEntryLocked(for: victim.key)
+        }
+    }
 
     public func setContents(_ contents: [URL], for directoryURL: URL) {
         let key = directoryURL.standardizedFileURL
@@ -316,8 +487,24 @@ public nonisolated final class DirectoryListingCache: @unchecked Sendable {
         }
         lock.lock()
         defer { lock.unlock() }
-        listings[key] = contents
-        lowercasedIndex[key] = index
+        if contents.count > maxTotalURLs {
+            removeEntryLocked(for: key)
+            return
+        }
+        if var existing = entries[key] {
+            totalURLCount = max(0, totalURLCount - existing.contents.count)
+            existing.contents = contents
+            existing.lowercasedIndex = index
+            totalURLCount += contents.count
+            entries[key] = existing
+            moveToHeadLocked(existing.node)
+        } else {
+            let node = LRUNode(key: key)
+            insertAtHeadLocked(node)
+            entries[key] = CacheEntry(contents: contents, lowercasedIndex: index, node: node)
+            totalURLCount += contents.count
+        }
+        evictLRULocked(preserving: key)
     }
 
     public func record(directoryURL: URL, contents: [URL]) {
@@ -329,9 +516,12 @@ public nonisolated final class DirectoryListingCache: @unchecked Sendable {
     }
 
     public func contents(for directoryURL: URL) -> [URL]? {
+        let key = directoryURL.standardizedFileURL
         lock.lock()
         defer { lock.unlock() }
-        return listings[directoryURL.standardizedFileURL]
+        guard let entry = entries[key] else { return nil }
+        moveToHeadLocked(entry.node)
+        return entry.contents
     }
 
     /// Atomically inserts `url` into an already-cached directory listing and its
@@ -342,11 +532,21 @@ public nonisolated final class DirectoryListingCache: @unchecked Sendable {
         let lowerName = standardizedURL.lastPathComponent.lowercased()
         lock.lock()
         defer { lock.unlock() }
-        guard var existing = listings[key] else { return }
-        if lowercasedIndex[key]?[lowerName] == nil {
-            existing.append(standardizedURL)
-            listings[key] = existing
-            lowercasedIndex[key, default: [:]][lowerName] = standardizedURL
+        guard var existing = entries[key] else { return }
+        if existing.lowercasedIndex[lowerName] == nil {
+            if totalURLCount + 1 > maxTotalURLs {
+                evictLRULocked(preserving: key, targetMaxTotalURLs: maxTotalURLs - 1)
+                if totalURLCount + 1 > maxTotalURLs {
+                    return
+                }
+                guard let refreshed = entries[key] else { return }
+                existing = refreshed
+            }
+            existing.contents.append(standardizedURL)
+            existing.lowercasedIndex[lowerName] = standardizedURL
+            totalURLCount += 1
+            entries[key] = existing
+            moveToHeadLocked(existing.node)
         }
     }
 
@@ -357,7 +557,9 @@ public nonisolated final class DirectoryListingCache: @unchecked Sendable {
         let key = directoryURL.standardizedFileURL
         lock.lock()
         defer { lock.unlock() }
-        return lowercasedIndex[key]
+        guard let entry = entries[key] else { return nil }
+        moveToHeadLocked(entry.node)
+        return entry.lowercasedIndex
     }
 
     /// O(1) lookup by pre-lowercased filename within a cached directory listing.
@@ -365,7 +567,9 @@ public nonisolated final class DirectoryListingCache: @unchecked Sendable {
         let key = directoryURL.standardizedFileURL
         lock.lock()
         defer { lock.unlock() }
-        return lowercasedIndex[key]?[lowercasedName]
+        guard let entry = entries[key] else { return nil }
+        moveToHeadLocked(entry.node)
+        return entry.lowercasedIndex[lowercasedName]
     }
 
     public func findFile(named name: String, in directoryURL: URL) -> URL? {
@@ -376,8 +580,7 @@ public nonisolated final class DirectoryListingCache: @unchecked Sendable {
         let key = directoryURL.standardizedFileURL
         lock.lock()
         defer { lock.unlock() }
-        listings.removeValue(forKey: key)
-        lowercasedIndex.removeValue(forKey: key)
+        removeEntryLocked(for: key)
     }
 
     public func clear(for directoryURL: URL) {
@@ -393,20 +596,28 @@ public nonisolated final class DirectoryListingCache: @unchecked Sendable {
 
         lock.lock()
         defer { lock.unlock() }
-        let keysToRemove = listings.keys.filter { key in
+        let keysToRemove = entries.keys.filter { key in
             let path = key.path
             return path == rootPath || path.hasPrefix(rootPrefix)
         }
         for key in keysToRemove {
-            listings.removeValue(forKey: key)
-            lowercasedIndex.removeValue(forKey: key)
+            removeEntryLocked(for: key)
         }
     }
 
     public func clear() {
         lock.lock()
         defer { lock.unlock() }
-        listings.removeAll()
-        lowercasedIndex.removeAll()
+        var cursor = head
+        while let node = cursor {
+            let next = node.next
+            node.prev = nil
+            node.next = nil
+            cursor = next
+        }
+        head = nil
+        tail = nil
+        entries.removeAll()
+        totalURLCount = 0
     }
 }

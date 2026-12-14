@@ -763,6 +763,41 @@ struct CullingSessionFilterAndSortTests {
         #expect(session.subfolderMode == .recursive)
         #expect(session.isRecursiveSubfolderMode == true)
     }
+
+    @Test("Recursive openFolderAsync publishes canonically sorted filename-ascending order without per-batch MainActor sort churn")
+    func recursiveOpenAsyncCanonicalFilenameSortAndFastPathFilter() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let subA = root.appendingPathComponent("SubA", isDirectory: true)
+        let subB = root.appendingPathComponent("SubB", isDirectory: true)
+        try FileManager.default.createDirectory(at: subA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: subB, withIntermediateDirectories: true)
+
+        try Data("a".utf8).write(to: subA.appendingPathComponent("DSC_0003.JPG"))
+        try Data("b".utf8).write(to: subB.appendingPathComponent("DSC_0001.JPG"))
+        try Data("c".utf8).write(to: subA.appendingPathComponent("DSC_0002.JPG"))
+        try Data("d".utf8).write(to: subB.appendingPathComponent("IMG_0004.JPG"))
+
+        let session = CullingSession(storageRootURL: root.appendingPathComponent(".store", isDirectory: true), subfolderMode: .recursive)
+        session.isSyncSuspended = true
+        try await session.openFolderAsync(at: root, lazySidecars: true)
+
+        #expect(session.visibleItems.map(\.primaryFile.fileName) == [
+            "DSC_0001.JPG",
+            "DSC_0002.JPG",
+            "DSC_0003.JPG",
+            "IMG_0004.JPG"
+        ])
+
+        // Filtering under default filename-ascending sort preserves canonical order
+        session.filterCriteria.searchQuery = "DSC"
+        #expect(session.visibleItems.map(\.primaryFile.fileName) == [
+            "DSC_0001.JPG",
+            "DSC_0002.JPG",
+            "DSC_0003.JPG"
+        ])
+    }
 }
 
 

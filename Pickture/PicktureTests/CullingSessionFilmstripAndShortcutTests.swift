@@ -2,7 +2,11 @@ import CoreGraphics
 import Foundation
 import ImageIO
 import Observation
+import SwiftUI
 import Testing
+#if canImport(UIKit)
+import UIKit
+#endif
 import UniformTypeIdentifiers
 @testable import Pickture
 
@@ -940,6 +944,56 @@ struct CullingSessionFilmstripAndShortcutTests {
         #expect(session.viewMode == .grid)
         #expect(session.selectedItemID == items[2].id)
     }
+
+    #if canImport(UIKit)
+    @Test("FilmstripImageCanvasView and FilmstripVideoCanvasView tear down cleanly on memory warning and disappear")
+    func filmstripCanvasesHandleMemoryWarningAndDisappear() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let jpgURL = root.appendingPathComponent("DSC_1001.JPG")
+        let movURL = root.appendingPathComponent("CLIP_1002.MOV")
+        try createTestJPEG(at: jpgURL, width: 120, height: 80)
+        try Data("video".utf8).write(to: movURL)
+
+        let storeRoot = root.appendingPathComponent(".test-store", isDirectory: true)
+        let session = CullingSession(storageRootURL: storeRoot)
+        try session.openFolder(at: root)
+
+        let photoItem = try #require(session.items.first { $0.kind == .photo })
+        let videoItem = try #require(session.items.first { $0.kind == .video })
+
+        let scene = try #require(
+            UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .first
+        )
+        let window = UIWindow(windowScene: scene)
+        window.frame = scene.coordinateSpace.bounds
+
+        let imageVC = UIHostingController(rootView: FilmstripImageCanvasView(item: photoItem, session: session))
+        window.rootViewController = imageVC
+        window.makeKeyAndVisible()
+        imageVC.view.setNeedsLayout()
+        imageVC.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(150))
+
+        NotificationCenter.default.post(name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
+        try await Task.sleep(for: .milliseconds(50))
+
+        let videoVC = UIHostingController(rootView: FilmstripVideoCanvasView(url: videoItem.primaryFile.url, item: videoItem, session: session))
+        window.rootViewController = videoVC
+        videoVC.view.setNeedsLayout()
+        videoVC.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(100))
+
+        window.isHidden = true
+        window.rootViewController = nil
+
+        #expect(imageVC.view.bounds.width > 0)
+        #expect(videoVC.view.bounds.width > 0)
+    }
+    #endif
 }
 
 

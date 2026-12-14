@@ -216,4 +216,85 @@ struct MetadataSyncStoreSQLiteTests {
         let sidecarURL = root.appendingPathComponent("PHOTO_01.xmp")
         #expect(!FileManager.default.fileExists(atPath: sidecarURL.path))
     }
+
+    @Test("MetadataSyncStore startup loads only unsynced records into RecordCache and supports scoped folder/ID reloads")
+    func scopedRecordCacheStartupEvictionAndReload() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let storeRoot = root.appendingPathComponent("SyncStore", isDirectory: true)
+        let folderA = root.appendingPathComponent("ShootA", isDirectory: true)
+        let folderB = root.appendingPathComponent("ShootB", isDirectory: true)
+        let itemA = folderA.appendingPathComponent("IMG_A1.JPG").path
+        let itemB = folderB.appendingPathComponent("IMG_B1.JPG").path
+        let itemPending = folderB.appendingPathComponent("IMG_B2.JPG").path
+
+        let store1 = MetadataSyncStore(storeDirectoryURL: storeRoot)
+        await store1.recordBaseSnapshot(
+            BaseSnapshot(metadata: CurationMetadata(starRating: 4), fileDigest: "dig-a"),
+            exif: ExifMetadata(cameraModel: "Nikon Z8"),
+            for: itemA
+        )
+        await store1.recordBaseSnapshot(
+            BaseSnapshot(metadata: CurationMetadata(starRating: 2), fileDigest: "dig-b"),
+            for: itemB
+        )
+        await store1.stagePendingWrite(
+            CurationMetadata(starRating: 5, pickFlag: .picked),
+            baseSnapshot: BaseSnapshot(metadata: CurationMetadata(starRating: 1), fileDigest: "dig-p"),
+            for: itemPending
+        )
+
+        // Cold restart: RecordCache must preload ONLY the unsynced record, not .synced shoots
+        let store2 = MetadataSyncStore(storeDirectoryURL: storeRoot)
+        #expect(store2.cachedRecord(for: itemPending)?.syncState == .pendingWrite)
+        #expect(store2.cachedRecord(for: itemA) == nil)
+        #expect(store2.cachedRecord(for: itemB) == nil)
+        #expect(store2.cachedSyncedRecordCount == 0)
+
+        // Scoped folder load brings in only ShootA
+        let loadedA = store2.loadActiveFolderRecords(under: folderA)
+        #expect(loadedA.count == 1)
+        #expect(store2.cachedRecord(for: itemA)?.exif?.cameraModel == "Nikon Z8")
+        #expect(store2.cachedRecord(for: itemB) == nil)
+
+        // Evicting synced records clears ShootA from RecordCache while preserving unsynced & SQLite durability
+        store2.evictSyncedRecords()
+        #expect(store2.cachedRecord(for: itemA) == nil)
+        #expect(store2.cachedRecord(for: itemPending)?.syncState == .pendingWrite)
+        #expect(store2.cachedSyncedRecordCount == 0)
+
+        let reloadedFromSQLite = store2.cachedOrLoadedRecords(for: [itemA, itemB])
+        #expect(reloadedFromSQLite[itemA]?.exif?.cameraModel == "Nikon Z8")
+        #expect(reloadedFromSQLite[itemB]?.metadata.starRating == 2)
+    }
+
+    @Test("RecordCache enforces LRU cap on synced entries without evicting unsynced records")
+    func recordCacheLRUCapPreservesUnsyncedRecords() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let storeRoot = root.appendingPathComponent("SyncStore", isDirectory: true)
+        let store = MetadataSyncStore(storeDirectoryURL: storeRoot, maxCachedSyncedEntries: 2)
+
+        await store.stagePendingWrite(CurationMetadata(starRating: 5), for: "UNSYNCED")
+        for i in 1...4 {
+            await store.recordBaseSnapshot(
+                BaseSnapshot(metadata: CurationMetadata(starRating: StarRating(i)), fileDigest: "d\(i)"),
+                for: "SYNCED_\(i)"
+            )
+        }
+
+        // Touch SYNCED_3 so SYNCED_4 stays MRU and SYNCED_1/2 were evicted
+        #expect(store.cachedSyncedRecordCount == 2)
+        #expect(store.cachedRecord(for: "UNSYNCED")?.syncState == .pendingWrite)
+        #expect(store.cachedRecord(for: "SYNCED_1") == nil)
+        #expect(store.cachedRecord(for: "SYNCED_2") == nil)
+        #expect(store.cachedRecord(for: "SYNCED_3") != nil)
+        #expect(store.cachedRecord(for: "SYNCED_4") != nil)
+
+        // SQLite still retains evicted entries
+        let evictedFromSQLite = await store.record(for: "SYNCED_1")
+        #expect(evictedFromSQLite?.metadata.starRating == 1)
+    }
 }

@@ -316,4 +316,26 @@ struct MediaDiscoveryTests {
         #expect(items.count == 1)
         #expect(items[0].sidecarURL?.lastPathComponent == "IMG_500.xmp")
     }
+
+    @Test("BlockingIOExecutor run and runCancellable return results and honor cancellation")
+    func blockingIOExecutorRunAndCancellation() async throws {
+        let value = try await BlockingIOExecutor.run(qos: .userInitiated) {
+            return 42
+        }
+        #expect(value == 42)
+
+        let nonThrowing = await BlockingIOExecutor.run(qos: .utility) {
+            return "ok"
+        }
+        #expect(nonThrowing == "ok")
+
+        let cancelledTask = Task {
+            await BlockingIOExecutor.runCancellable(qos: .utility) { isCancelled in
+                isCancelled() ? nil : "should-not-complete"
+            }
+        }
+        cancelledTask.cancel()
+        let result = await cancelledTask.value
+        #expect(result == nil)
+    }
 }

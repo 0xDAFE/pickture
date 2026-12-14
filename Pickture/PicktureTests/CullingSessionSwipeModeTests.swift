@@ -1,6 +1,8 @@
 import CoreGraphics
 import Foundation
 import ImageIO
+import Observation
+import os
 import Testing
 import UniformTypeIdentifiers
 @testable import Pickture
@@ -314,5 +316,55 @@ struct CullingSessionSwipeModeTests {
         #expect(session.selectedItemID == item1.id)
         #expect(session.canUndoSwipe == true)
         #expect(session.swipeHistory.count == 1)
+    }
+
+    @Test("Swipe history is capped at maxSwipeHistoryCount and avoids redundant canUndoSwipe invalidations")
+    func swipeHistoryCapAndCanUndoObservationIsolation() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        try createTestJPEG(at: root.appendingPathComponent("IMG001.JPG"), width: 64, height: 64)
+        let storeRoot = root.appendingPathComponent(".test-store", isDirectory: true)
+        let session = CullingSession(storageRootURL: storeRoot)
+        session.isSyncSuspended = true
+        try session.openFolder(at: root)
+
+        let item = try #require(session.items.first)
+        let cap = CullingInteractionController.maxSwipeHistoryCount
+        #expect(cap == 200)
+
+        let canUndoInvalidationCount = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = session.canUndoSwipe
+        } onChange: {
+            canUndoInvalidationCount.withLock { $0 += 1 }
+        }
+
+        // First swipe flips canUndoSwipe false -> true (1 invalidation)
+        #expect(session.executeSwipe(.right, for: item) == true)
+        #expect(session.canUndoSwipe == true)
+        #expect(canUndoInvalidationCount.withLock { $0 } == 1)
+
+        // Subsequent swipes keep canUndoSwipe == true and must NOT re-invalidate canUndoSwipe observers
+        let subsequentInvalidationCount = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = session.canUndoSwipe
+        } onChange: {
+            subsequentInvalidationCount.withLock { $0 += 1 }
+        }
+
+        for _ in 1..<(cap + 50) {
+            #expect(session.executeSwipe(.left, for: item) == true)
+        }
+        #expect(subsequentInvalidationCount.withLock { $0 } == 0)
+        #expect(session.swipeHistory.count == cap)
+
+        // Undoing all capped entries eventually flips canUndoSwipe back to false
+        for _ in 0..<cap {
+            #expect(session.undoLastSwipe() == true)
+        }
+        #expect(session.canUndoSwipe == false)
+        #expect(session.swipeHistory.isEmpty)
+        #expect(subsequentInvalidationCount.withLock { $0 } == 1)
     }
 }

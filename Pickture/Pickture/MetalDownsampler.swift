@@ -19,15 +19,23 @@ public nonisolated enum MetalDownsampler {
         if let device = metalDevice {
             return CIContext(mtlDevice: device, options: [
                 .useSoftwareRenderer: false,
-                .priorityRequestLow: false
+                .priorityRequestLow: false,
+                .cacheIntermediates: false
             ])
         } else {
-            return CIContext(options: nil)
+            return CIContext(options: [
+                .cacheIntermediates: false
+            ])
         }
     }()
 
     public static var isMetalAvailable: Bool {
         metalDevice != nil
+    }
+
+    /// Purges any internal CoreImage GPU/IOSurface caches held by `ciContext`.
+    public static func clearCaches() {
+        ciContext.clearCaches()
     }
 
     /// Downsamples a CGImage to fit within `maxPixelSize` along its longest dimension using
@@ -45,39 +53,41 @@ public nonisolated enum MetalDownsampler {
         let targetWidth = max(1, Int((Double(cgImage.width) * scale).rounded()))
         let targetHeight = max(1, Int((Double(cgImage.height) * scale).rounded()))
 
-        let ciImage = CIImage(cgImage: cgImage)
+        return autoreleasepool {
+            let ciImage = CIImage(cgImage: cgImage)
 
-        switch algorithm {
-        case .lanczos:
-            if let filter = CIFilter(name: "CILanczosScaleTransform") {
-                filter.setValue(ciImage, forKey: kCIInputImageKey)
-                filter.setValue(scale, forKey: kCIInputScaleKey)
-                filter.setValue(1.0, forKey: kCIInputAspectRatioKey)
-                if let output = filter.outputImage {
-                    let extent = CGRect(origin: output.extent.origin, size: CGSize(width: CGFloat(targetWidth), height: CGFloat(targetHeight)))
-                    if let rendered = ciContext.createCGImage(output, from: extent) {
-                        return rendered
+            switch algorithm {
+            case .lanczos:
+                if let filter = CIFilter(name: "CILanczosScaleTransform") {
+                    filter.setValue(ciImage, forKey: kCIInputImageKey)
+                    filter.setValue(scale, forKey: kCIInputScaleKey)
+                    filter.setValue(1.0, forKey: kCIInputAspectRatioKey)
+                    if let output = filter.outputImage {
+                        let extent = CGRect(origin: output.extent.origin, size: CGSize(width: CGFloat(targetWidth), height: CGFloat(targetHeight)))
+                        if let rendered = ciContext.createCGImage(output, from: extent) {
+                            return rendered
+                        }
+                    }
+                }
+            case .bicubic(let b, let c):
+                if let filter = CIFilter(name: "CIBicubicScaleTransform") {
+                    filter.setValue(ciImage, forKey: kCIInputImageKey)
+                    filter.setValue(scale, forKey: kCIInputScaleKey)
+                    filter.setValue(1.0, forKey: kCIInputAspectRatioKey)
+                    filter.setValue(b, forKey: "inputB")
+                    filter.setValue(c, forKey: "inputC")
+                    if let output = filter.outputImage {
+                        let extent = CGRect(origin: output.extent.origin, size: CGSize(width: CGFloat(targetWidth), height: CGFloat(targetHeight)))
+                        if let rendered = ciContext.createCGImage(output, from: extent) {
+                            return rendered
+                        }
                     }
                 }
             }
-        case .bicubic(let b, let c):
-            if let filter = CIFilter(name: "CIBicubicScaleTransform") {
-                filter.setValue(ciImage, forKey: kCIInputImageKey)
-                filter.setValue(scale, forKey: kCIInputScaleKey)
-                filter.setValue(1.0, forKey: kCIInputAspectRatioKey)
-                filter.setValue(b, forKey: "inputB")
-                filter.setValue(c, forKey: "inputC")
-                if let output = filter.outputImage {
-                    let extent = CGRect(origin: output.extent.origin, size: CGSize(width: CGFloat(targetWidth), height: CGFloat(targetHeight)))
-                    if let rendered = ciContext.createCGImage(output, from: extent) {
-                        return rendered
-                    }
-                }
-            }
+
+            // Fallback: CPU CGContext
+            return cpuDownsample(cgImage: cgImage, targetWidth: targetWidth, targetHeight: targetHeight)
         }
-
-        // Fallback: CPU CGContext
-        return cpuDownsample(cgImage: cgImage, targetWidth: targetWidth, targetHeight: targetHeight)
     }
 
     private static func cpuDownsample(cgImage: CGImage, targetWidth: Int, targetHeight: Int) -> CGImage {

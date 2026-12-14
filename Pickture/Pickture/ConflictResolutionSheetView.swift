@@ -21,20 +21,11 @@ struct ConflictResolutionSheetView: View {
         horizontalSizeClass == .compact
     }
 
-    private var conflictedItems: [MediaItem] {
-        session.conflictedItems
-    }
-
-    private var currentItem: MediaItem? {
-        if let selectedItemID, let item = conflictedItems.first(where: { $0.id == selectedItemID }) {
+    static func resolveActiveItem(selectedItemID: String?, in items: [MediaItem]) -> MediaItem? {
+        if let selectedItemID, let item = items.first(where: { $0.id == selectedItemID }) {
             return item
         }
-        return conflictedItems.first
-    }
-
-    private var currentConflict: MetadataConflict? {
-        guard let item = currentItem else { return nil }
-        return session.conflict(for: item)
+        return items.first
     }
 
     private var isBulkConfirmationPresented: Binding<Bool> {
@@ -49,12 +40,21 @@ struct ConflictResolutionSheetView: View {
     }
 
     var body: some View {
+        let items = session.conflictedItems
+        let conflictCount = items.count
+        let activeItem = Self.resolveActiveItem(selectedItemID: selectedItemID, in: items)
+        let activeConflict = activeItem.flatMap { session.conflict(for: $0) }
+
         NavigationStack {
             VStack(spacing: 0) {
-                if conflictedItems.isEmpty {
+                if items.isEmpty {
                     allResolvedView
                 } else {
-                    mainConflictContentView
+                    mainConflictContentView(
+                        items: items,
+                        activeItem: activeItem,
+                        activeConflict: activeConflict
+                    )
                 }
             }
             .navigationTitle("Resolve Metadata Conflicts")
@@ -71,38 +71,47 @@ struct ConflictResolutionSheetView: View {
         .frame(minWidth: 720, minHeight: 520)
         #endif
         .onAppear {
-            initializeSelection()
+            initializeSelection(from: items)
         }
         .onChange(of: session.activeConflictItemID) { _, newID in
+            let currentItems = session.conflictedItems
             if let newID {
                 selectedItemID = newID
             }
-            initializeCherryPick()
+            let targetItem = Self.resolveActiveItem(selectedItemID: selectedItemID, in: currentItems)
+            initializeCherryPick(for: targetItem)
         }
-        .onChange(of: conflictedItems.count) { _, newCount in
+        .onChange(of: conflictCount) { _, newCount in
             if newCount == 0 {
                 session.activeConflictItemID = nil
-            } else if currentItem == nil {
-                selectedItemID = conflictedItems.first?.id
-                initializeCherryPick()
+            } else {
+                let currentItems = session.conflictedItems
+                if let selectedItemID,
+                   currentItems.contains(where: { $0.id == selectedItemID }) {
+                    return
+                }
+                if let first = currentItems.first {
+                    selectedItemID = first.id
+                    initializeCherryPick(for: first)
+                }
             }
         }
         .confirmationDialog(
             pendingBulkResolution == .local
-                ? "Keep Pickture for All \(conflictedItems.count) Items?"
-                : "Keep File on Disk for All \(conflictedItems.count) Items?",
+                ? "Keep Pickture for All \(conflictCount) Items?"
+                : "Keep File on Disk for All \(conflictCount) Items?",
             isPresented: isBulkConfirmationPresented,
             titleVisibility: .visible,
             presenting: pendingBulkResolution
         ) { target in
             switch target {
             case .local:
-                Button("Keep Pickture for All (\(conflictedItems.count))", role: .destructive) {
+                Button("Keep Pickture for All (\(conflictCount))", role: .destructive) {
                     pendingBulkResolution = nil
                     resolveAllWithLocal()
                 }
             case .remote:
-                Button("Keep File on Disk for All (\(conflictedItems.count))", role: .destructive) {
+                Button("Keep File on Disk for All (\(conflictCount))", role: .destructive) {
                     pendingBulkResolution = nil
                     resolveAllWithRemote()
                 }
@@ -113,12 +122,12 @@ struct ConflictResolutionSheetView: View {
         } message: { target in
             switch target {
             case .local:
-                Text("This will overwrite metadata in .xmp sidecars on disk for all \(conflictedItems.count) conflicted items with Pickture's values.")
+                Text("This will overwrite metadata in .xmp sidecars on disk for all \(conflictCount) conflicted items with Pickture's values.")
             case .remote:
-                Text("This will replace Pickture's ratings, flags, and color labels for all \(conflictedItems.count) conflicted items with the values from the .xmp files on disk.")
+                Text("This will replace Pickture's ratings, flags, and color labels for all \(conflictCount) conflicted items with the values from the .xmp files on disk.")
             }
         }
-        .sensoryFeedback(.success, trigger: conflictedItems.count) { oldCount, newCount in
+        .sensoryFeedback(.success, trigger: conflictCount) { oldCount, newCount in
             newCount < oldCount
         }
         .sensoryFeedback(.error, trigger: resolutionErrorCounter)
@@ -139,23 +148,27 @@ struct ConflictResolutionSheetView: View {
         .padding()
     }
 
-    private var mainConflictContentView: some View {
+    private func mainConflictContentView(
+        items: [MediaItem],
+        activeItem: MediaItem?,
+        activeConflict: MetadataConflict?
+    ) -> some View {
         VStack(spacing: 0) {
             // Batch Actions Bar (when multiple items are conflicted)
-            if conflictedItems.count > 1 {
-                batchActionsBar
+            if items.count > 1 {
+                batchActionsBar(count: items.count)
                 Divider()
             }
 
             // Conflicted items selector tab bar if > 1
-            if conflictedItems.count > 1 {
+            if items.count > 1 {
                 ScrollView(.horizontal) {
-                    HStack(spacing: 8) {
-                        ForEach(conflictedItems) { item in
-                            let isSelected = item.id == currentItem?.id
+                    LazyHStack(spacing: 8) {
+                        ForEach(items) { item in
+                            let isSelected = item.id == activeItem?.id
                             Button {
                                 selectedItemID = item.id
-                                initializeCherryPick()
+                                initializeCherryPick(for: item)
                             } label: {
                                 HStack(spacing: 6) {
                                     Image(systemName: "exclamationmark.circle.fill")
@@ -190,7 +203,7 @@ struct ConflictResolutionSheetView: View {
                 Divider()
             }
 
-            if let item = currentItem, let conflict = currentConflict {
+            if let item = activeItem, let conflict = activeConflict {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 20) {
                         // Header info
@@ -222,7 +235,7 @@ struct ConflictResolutionSheetView: View {
                         cherryPickingSection(conflict: conflict)
 
                         // Action Buttons for this item
-                        resolutionActionButtons
+                        resolutionActionButtons(for: item)
                             .disabled(isResolving)
                     }
                     .padding(isCompact ? 16 : 20)
@@ -234,8 +247,7 @@ struct ConflictResolutionSheetView: View {
     }
 
     @ViewBuilder
-    private var batchActionsBar: some View {
-        let count = conflictedItems.count
+    private func batchActionsBar(count: Int) -> some View {
         let summaryLabel = Label(
             "\(count) Conflicted Item\(count == 1 ? "" : "s")",
             systemImage: "exclamationmark.triangle.fill"
@@ -294,13 +306,13 @@ struct ConflictResolutionSheetView: View {
         .disabled(isResolving)
     }
 
-    private var resolutionActionButtons: some View {
+    private func resolutionActionButtons(for item: MediaItem) -> some View {
         let layout = isCompact
             ? AnyLayout(VStackLayout(spacing: 10))
             : AnyLayout(HStackLayout(spacing: 12))
         return layout {
             Button {
-                resolveCurrentItem(strategy: .useLocal)
+                resolveCurrentItem(item, strategy: .useLocal)
             } label: {
                 Label("Keep Pickture", systemImage: "arrow.left.circle.fill")
                     .frame(maxWidth: .infinity)
@@ -309,7 +321,7 @@ struct ConflictResolutionSheetView: View {
             .controlSize(.large)
 
             Button {
-                resolveCurrentItem(strategy: .useRemote)
+                resolveCurrentItem(item, strategy: .useRemote)
             } label: {
                 Label("Keep File on Disk", systemImage: "arrow.right.circle.fill")
                     .frame(maxWidth: .infinity)
@@ -318,7 +330,7 @@ struct ConflictResolutionSheetView: View {
             .controlSize(.large)
 
             Button {
-                resolveCurrentItem(strategy: .cherryPick(cherryPickedMetadata))
+                resolveCurrentItem(item, strategy: .cherryPick(cherryPickedMetadata))
             } label: {
                 Label("Apply Selected Fields", systemImage: "slider.horizontal.3")
                     .frame(maxWidth: .infinity)
@@ -810,33 +822,33 @@ struct ConflictResolutionSheetView: View {
         }
     }
 
-    private func initializeSelection() {
+    private func initializeSelection(from items: [MediaItem]) {
         if let activeID = session.activeConflictItemID,
-           conflictedItems.contains(where: { $0.id == activeID }) {
+           items.contains(where: { $0.id == activeID }) {
             selectedItemID = activeID
         } else {
-            selectedItemID = conflictedItems.first?.id
+            selectedItemID = items.first?.id
         }
-        initializeCherryPick()
+        let targetItem = Self.resolveActiveItem(selectedItemID: selectedItemID, in: items)
+        initializeCherryPick(for: targetItem)
     }
 
-    private func initializeCherryPick() {
-        if let conflict = currentConflict {
+    private func initializeCherryPick(for item: MediaItem?) {
+        if let item, let conflict = session.conflict(for: item) {
             // Default cherry-pick starts from Pickture's current local curation values.
             self.cherryPickedMetadata = conflict.local
         }
     }
 
-    private func resolveCurrentItem(strategy: ConflictResolutionStrategy) {
-        guard let item = currentItem else { return }
+    private func resolveCurrentItem(_ item: MediaItem, strategy: ConflictResolutionStrategy) {
         isResolving = true
         Task {
             defer { isResolving = false }
             do {
                 try await session.resolveConflict(for: item, strategy: strategy)
-                if let next = conflictedItems.first {
+                if let next = session.conflictedItems.first {
                     selectedItemID = next.id
-                    initializeCherryPick()
+                    initializeCherryPick(for: next)
                 } else {
                     session.isConflictSheetPresented = false
                 }

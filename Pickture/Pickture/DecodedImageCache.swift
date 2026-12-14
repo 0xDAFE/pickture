@@ -1,5 +1,9 @@
 import CoreGraphics
+import Dispatch
 import Foundation
+#if canImport(UIKit)
+import UIKit
+#endif
 
 nonisolated private final class CGImageBox: NSObject {
     let image: CGImage
@@ -24,11 +28,34 @@ public nonisolated final class DecodedImageCache: @unchecked Sendable {
     private static let highResDimensionThreshold = 512
     private static let tierSplitBudgetThresholdBytes = 64 * 1024 * 1024
 
+    public static let defaultTotalCostLimitBytes: Int = recommendedMemoryBudgetBytes()
+
+    /// Computes a safe default pixel cache budget scaled to physical device RAM.
+    /// On iOS/iPadOS, caps between 96 MB and 192 MB to stay well below jetsam OOM limits
+    /// while leaving headroom for SwiftUI/CoreAnimation textures and transient decode buffers.
+    public static func recommendedMemoryBudgetBytes(
+        physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
+    ) -> Int {
+        #if os(iOS)
+        let minBudget: UInt64 = 96 * 1024 * 1024
+        let maxBudget: UInt64 = 192 * 1024 * 1024
+        let scaled = physicalMemoryBytes / 40
+        return Int(min(maxBudget, max(minBudget, scaled)))
+        #else
+        let minBudget: UInt64 = 128 * 1024 * 1024
+        let maxBudget: UInt64 = 512 * 1024 * 1024
+        let scaled = physicalMemoryBytes / 32
+        return Int(min(maxBudget, max(minBudget, scaled)))
+        #endif
+    }
+
     private let thumbnailCache = NSCache<NSString, CGImageBox>()
     private let previewCache = NSCache<NSString, CGImageBox>()
     private let configLock = NSLock()
     private var _totalCostLimitBytes: Int
     private var _countLimit: Int
+    private nonisolated(unsafe) var memoryWarningObserver: (any NSObjectProtocol)?
+    private nonisolated(unsafe) var memoryPressureSource: (any DispatchSourceMemoryPressure)?
 
     public var totalCostLimitBytes: Int {
         get { configLock.withLock { _totalCostLimitBytes } }
@@ -50,12 +77,52 @@ public nonisolated final class DecodedImageCache: @unchecked Sendable {
         }
     }
 
-    public init(totalCostLimitBytes: Int = 512 * 1024 * 1024, countLimit: Int = 50) {
+    public init(
+        totalCostLimitBytes: Int = DecodedImageCache.defaultTotalCostLimitBytes,
+        countLimit: Int = 50
+    ) {
         self._totalCostLimitBytes = totalCostLimitBytes
         self._countLimit = countLimit
         thumbnailCache.name = "com.pickture.DecodedImageCache.thumbnails"
         previewCache.name = "com.pickture.DecodedImageCache.previews"
         applyLimitsLocked()
+        setupMemoryPressureObservers()
+    }
+
+    deinit {
+        if let observer = memoryWarningObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        memoryPressureSource?.cancel()
+    }
+
+    private func setupMemoryPressureObservers() {
+        #if canImport(UIKit)
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.handleMemoryPressure()
+        }
+        #endif
+
+        let source = DispatchSource.makeMemoryPressureSource(
+            eventMask: [.warning, .critical],
+            queue: DispatchQueue.global(qos: .utility)
+        )
+        source.setEventHandler { [weak self] in
+            self?.handleMemoryPressure()
+        }
+        source.resume()
+        memoryPressureSource = source
+    }
+
+    internal func handleMemoryPressure() {
+        clear()
+        if self === Self.shared {
+            MetalDownsampler.clearCaches()
+        }
     }
 
     private func applyLimitsLocked() {

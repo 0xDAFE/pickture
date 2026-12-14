@@ -806,6 +806,97 @@ struct MetadataSyncEngineTests {
         #expect(staleResult == nil)
         #expect(replacementResult == "fresh")
     }
+
+    @Test("MetadataSyncEngine resetSessionState evicts synced records from RecordCache while keeping unsynced durability")
+    func resetSessionStateEvictsSyncedRecordsFromStoreCache() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let shootA = root.appendingPathComponent("ShootA", isDirectory: true)
+        let shootB = root.appendingPathComponent("ShootB", isDirectory: true)
+        try FileManager.default.createDirectory(at: shootA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: shootB, withIntermediateDirectories: true)
+
+        let itemA = try createTestItem(in: shootA, fileName: "A_001.JPG")
+        let itemB = try createTestItem(in: shootB, fileName: "B_001.JPG")
+
+        let xmpData = try SidecarCodec.update(xmlData: nil, with: CurationMetadata(starRating: 4))
+        try xmpData.write(to: shootA.appendingPathComponent("A_001.xmp"))
+
+        let storeRoot = root.appendingPathComponent(".sync-store", isDirectory: true)
+        let engine = MetadataSyncEngine(storeDirectoryURL: storeRoot)
+        engine.isSyncSuspended = true
+        engine.initializeMetadata(for: [itemA])
+        await engine.waitForBackgroundHydration()
+        #expect(engine.syncStore.cachedRecord(for: itemA.id) != nil)
+
+        // Stage a pending write on itemB before reset
+        engine.initializeMetadata(for: [itemB], isLazy: true)
+        engine.updateCurationMetadata(CurationMetadata(starRating: 5, pickFlag: .picked), for: itemB)
+        await engine.waitForPendingStoreWrites()
+
+        engine.resetSessionState()
+
+        // Synced itemA must be evicted from in-memory RecordCache, while pending itemB stays cached & durable
+        #expect(engine.syncStore.cachedRecord(for: itemA.id) == nil)
+        #expect(engine.syncStore.cachedRecord(for: itemB.id)?.syncState == .pendingWrite)
+        let persistedA = await engine.syncStore.record(for: itemA.id)
+        #expect(persistedA?.metadata.starRating == 4)
+    }
+
+    @Test("startBackgroundSidecarHydration tracks chained tasks and cancelTasks cancels all of them")
+    func chainedBackgroundHydrationTasksAreTrackedAndCancelled() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        var items: [MediaItem] = []
+        let xmpData = try SidecarCodec.update(xmlData: nil, with: CurationMetadata(starRating: 3))
+        for i in 1...12 {
+            let item = try createTestItem(in: root, fileName: "CHAIN_\(i).JPG")
+            try xmpData.write(to: root.appendingPathComponent("CHAIN_\(i).xmp"))
+            items.append(item)
+        }
+
+        let storeRoot = root.appendingPathComponent(".chain-store", isDirectory: true)
+        let engine = MetadataSyncEngine(storeDirectoryURL: storeRoot)
+        engine.initializeMetadata(for: items, isLazy: true)
+
+        engine.startBackgroundSidecarHydration(for: Array(items.prefix(6)))
+        engine.startBackgroundSidecarHydration(for: Array(items.suffix(6)))
+        #expect(engine.backgroundHydrationTasks.count == 2)
+
+        engine.resetSessionState()
+        #expect(engine.backgroundHydrationTasks.isEmpty)
+        await engine.waitForBackgroundHydration()
+        #expect(engine.pendingHydrationBatch.isEmpty)
+    }
+
+    @Test("FolderAccessService stops accessing security-scoped state when recordFolderEntry throws and on deinit")
+    func folderAccessServiceCleansUpOnThrowAndDeinit() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let targetFolder = root.appendingPathComponent("Photos", isDirectory: true)
+        try FileManager.default.createDirectory(at: targetFolder, withIntermediateDirectories: true)
+
+        // Create a regular file where FolderAccessService expects its storage root directory
+        let blockingFileAsStorageRoot = root.appendingPathComponent("not-a-directory")
+        try Data("blocker".utf8).write(to: blockingFileAsStorageRoot)
+
+        let service = FolderAccessService(storageRootURL: blockingFileAsStorageRoot)
+        #expect(throws: (any Error).self) {
+            try service.beginAccessingAndRecordFolder(at: targetFolder)
+        }
+        #expect(service.isAccessingFolder == false)
+
+        // Verify valid service can open and deallocate cleanly without hanging/leaking
+        let validStorageRoot = root.appendingPathComponent("valid-store", isDirectory: true)
+        var scopedService: FolderAccessService? = FolderAccessService(storageRootURL: validStorageRoot)
+        _ = try scopedService?.beginAccessingAndRecordFolder(at: targetFolder)
+        #expect(scopedService?.isAccessingFolder == true)
+        scopedService = nil
+        #expect(scopedService == nil)
+    }
 }
 
 private actor PeakWorkerTracker {

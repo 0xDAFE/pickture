@@ -168,7 +168,6 @@ private struct GridItemsScrollView: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @State private var curationFeedbackCounter = 0
 
     private var effectiveGridColumns: [GridItem] {
         if usesCustomGridColumns {
@@ -189,48 +188,7 @@ private struct GridItemsScrollView: View {
             ScrollView {
                 LazyVGrid(columns: effectiveGridColumns, spacing: gridPaddingAndSpacing) {
                     ForEach(session.visibleItems) { item in
-                        MediaGridCellView(
-                            item: item,
-                            curation: session.curationMetadata(for: item),
-                            syncState: session.syncState(for: item),
-                            isSelected: session.selectedItemID == item.id,
-                            isRecursiveMode: session.subfolderMode == .recursive,
-                            previewSource: session.previewSource,
-                            cacheGeneration: session.cacheGeneration,
-                            cachedThumbnail: session.inMemoryThumbnailImage(for: item, maxPixelSize: 360),
-                            aspectRatio: session.thumbnailAspectRatio(for: item),
-                            metadataDeckHeight: CullingLayoutCalculator.defaultGridMetadataDeckHeight,
-                            needsHydration: session.needsHydration(for: item),
-                            onSelect: {
-                                if session.selectedItemID != item.id {
-                                    curationFeedbackCounter &+= 1
-                                }
-                                session.selectedItemID = item.id
-                            },
-                            onDoubleClick: {
-                                session.selectedItemID = item.id
-                                session.setViewMode(.filmstrip)
-                            },
-                            onResolveConflict: {
-                                session.activeConflictItemID = item.id
-                                session.isConflictSheetPresented = true
-                            },
-                            onCurationAction: { action in
-                                session.applyCurationAction(action, to: item)
-                                curationFeedbackCounter &+= 1
-                            },
-                            loadThumbnail: { [session, item] in
-                                await session.loadThumbnailImage(for: item, maxPixelSize: 360)
-                            },
-                            onThumbnailLoaded: { [session, item] image in
-                                session.recordThumbnailAspectRatio(image.aspectRatio, for: item.id)
-                            },
-                            hydrateMetadata: { [session, item] in
-                                await session.hydrateMetadata(for: item)
-                            }
-                        )
-                        .equatable()
-                        .id(item.id)
+                        GridCellContainerView(item: item, session: session)
                     }
                 }
                 .padding(horizontalSizeClass == .compact ? 12 : 16)
@@ -238,6 +196,74 @@ private struct GridItemsScrollView: View {
             .modifier(GridScrollActivityModifier(onScrollActivity: {
                 session.notifyGridScrollingActivity()
             }))
+            .background {
+                GridScrollSyncView(session: session, proxy: proxy, reduceMotion: reduceMotion)
+            }
+        }
+    }
+}
+
+private struct GridCellContainerView: View {
+    let item: MediaItem
+    let session: CullingSession
+
+    @State private var curationFeedbackCounter = 0
+
+    var body: some View {
+        MediaGridCellView(
+            item: item,
+            curation: session.curationMetadata(for: item),
+            syncState: session.syncState(for: item),
+            isSelected: session.selectedItemID == item.id,
+            isRecursiveMode: session.subfolderMode == .recursive,
+            previewSource: session.previewSource,
+            cacheGeneration: session.cacheGeneration,
+            aspectRatio: session.thumbnailAspectRatio(for: item),
+            metadataDeckHeight: CullingLayoutCalculator.defaultGridMetadataDeckHeight,
+            needsHydration: session.needsHydration(for: item),
+            onSelect: {
+                if session.selectedItemID != item.id {
+                    curationFeedbackCounter &+= 1
+                }
+                session.selectedItemID = item.id
+            },
+            onDoubleClick: {
+                session.selectedItemID = item.id
+                session.setViewMode(.filmstrip)
+            },
+            onResolveConflict: {
+                session.activeConflictItemID = item.id
+                session.isConflictSheetPresented = true
+            },
+            onCurationAction: { action in
+                session.applyCurationAction(action, to: item)
+                curationFeedbackCounter &+= 1
+            },
+            cachedThumbnailProvider: { [session, item] in
+                session.inMemoryThumbnailImage(for: item, maxPixelSize: 360)
+            },
+            loadThumbnail: { [session, item] in
+                await session.loadThumbnailImage(for: item, maxPixelSize: 360)
+            },
+            onThumbnailLoaded: { [session, item] image in
+                session.recordThumbnailAspectRatio(image.aspectRatio, for: item.id)
+            },
+            hydrateMetadata: { [session, item] in
+                await session.hydrateMetadata(for: item)
+            }
+        )
+        .equatable()
+        .sensoryFeedback(.selection, trigger: curationFeedbackCounter)
+    }
+}
+
+private struct GridScrollSyncView: View {
+    let session: CullingSession
+    let proxy: ScrollViewProxy
+    let reduceMotion: Bool
+
+    var body: some View {
+        Color.clear
             .onChange(of: session.selectedItemID) { _, newID in
                 if let newID, session.viewMode == .grid {
                     scrollToItem(newID, using: proxy)
@@ -253,8 +279,6 @@ private struct GridItemsScrollView: View {
                     proxy.scrollTo(currentID, anchor: .center)
                 }
             }
-        }
-        .sensoryFeedback(.selection, trigger: curationFeedbackCounter)
     }
 
     private func scrollToItem(_ id: String, anchor: UnitPoint? = nil, using proxy: ScrollViewProxy) {

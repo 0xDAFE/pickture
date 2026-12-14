@@ -179,42 +179,60 @@ nonisolated enum PreviewLoader {
         from source: CGImageSource?,
         url: URL,
         isRaw: Bool,
-        maxPixelSize: Int
+        maxPixelSize: Int,
+        isCancelled: () -> Bool = { false }
     ) -> PreviewExtractionResult? {
+        guard !isCancelled() else { return nil }
         if isRaw {
-            if let headerJPEG = extractEmbeddedJPEGFromHeaderPrefix(containerSource: source, at: url, maxPixelSize: maxPixelSize) {
+            if let headerJPEG = extractEmbeddedJPEGFromHeaderPrefix(
+                containerSource: source,
+                at: url,
+                maxPixelSize: maxPixelSize,
+                isCancelled: isCancelled
+            ) {
+                guard !isCancelled() else { return nil }
                 let decoded = decodeCGImage(from: headerJPEG)
                 return PreviewExtractionResult(image: decoded, jpegData: headerJPEG, strategy: .embeddedPreview)
             }
         }
-        guard let source, CGImageSourceGetCount(source) > 0 else { return nil }
+        guard !isCancelled(), let source, CGImageSourceGetCount(source) > 0 else { return nil }
 
-        let sizedEmbeddedOptions: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageIfAbsent: false,
-            kCGImageSourceCreateThumbnailFromImageAlways: false,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
-        ]
-        if let embeddedCGImage = CGImageSourceCreateThumbnailAtIndex(source, 0, sizedEmbeddedOptions as CFDictionary) {
-            let scaled = downsampleIfNeeded(cgImage: embeddedCGImage, maxPixelSize: maxPixelSize)
-            if let jpegData = encodeToJPEG(cgImage: scaled) {
-                return PreviewExtractionResult(image: scaled, jpegData: jpegData, strategy: .embeddedPreview)
+        return autoreleasepool {
+            let sizedEmbeddedOptions: [CFString: Any] = [
+                kCGImageSourceShouldCache: false,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceCreateThumbnailFromImageIfAbsent: false,
+                kCGImageSourceCreateThumbnailFromImageAlways: false,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+            ]
+            if let embeddedCGImage = CGImageSourceCreateThumbnailAtIndex(source, 0, sizedEmbeddedOptions as CFDictionary) {
+                guard !isCancelled() else { return nil }
+                let scaled = downsampleIfNeeded(cgImage: embeddedCGImage, maxPixelSize: maxPixelSize)
+                if let jpegData = encodeToJPEG(cgImage: scaled) {
+                    return PreviewExtractionResult(image: scaled, jpegData: jpegData, strategy: .embeddedPreview)
+                }
             }
-        }
 
-        let unsizedEmbeddedOptions: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageIfAbsent: false,
-            kCGImageSourceCreateThumbnailFromImageAlways: false,
-            kCGImageSourceCreateThumbnailWithTransform: true
-        ]
-        if let embeddedCGImage = CGImageSourceCreateThumbnailAtIndex(source, 0, unsizedEmbeddedOptions as CFDictionary) {
-            let scaled = downsampleIfNeeded(cgImage: embeddedCGImage, maxPixelSize: maxPixelSize)
-            if let jpegData = encodeToJPEG(cgImage: scaled) {
-                return PreviewExtractionResult(image: scaled, jpegData: jpegData, strategy: .embeddedPreview)
+            guard !isCancelled() else { return nil }
+
+            let unsizedEmbeddedOptions: [CFString: Any] = [
+                kCGImageSourceShouldCache: false,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceCreateThumbnailFromImageIfAbsent: false,
+                kCGImageSourceCreateThumbnailFromImageAlways: false,
+                kCGImageSourceCreateThumbnailWithTransform: true
+            ]
+            if let embeddedCGImage = CGImageSourceCreateThumbnailAtIndex(source, 0, unsizedEmbeddedOptions as CFDictionary) {
+                guard !isCancelled() else { return nil }
+                let scaled = downsampleIfNeeded(cgImage: embeddedCGImage, maxPixelSize: maxPixelSize)
+                if let jpegData = encodeToJPEG(cgImage: scaled) {
+                    return PreviewExtractionResult(image: scaled, jpegData: jpegData, strategy: .embeddedPreview)
+                }
             }
-        }
 
-        return nil
+            return nil
+        }
     }
 
     static func extractImageThumbnail(from url: URL, maxPixelSize: Int = 360) -> PreviewExtractionResult? {
@@ -253,12 +271,33 @@ nonisolated enum PreviewLoader {
             guard !Task.isCancelled else { return nil }
         }
 
-        let embedded: PreviewExtractionResult? = await BlockingIOExecutor.runCancellable(qos: .userInitiated) { isCancelled in
-            guard !isCancelled() else { return nil }
-            let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
-            let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary)
-            guard !isCancelled() else { return nil }
-            return extractEmbeddedPreview(from: source, url: url, isRaw: isRaw, maxPixelSize: maxPixelSize)
+        let runEmbedded: @Sendable () async -> PreviewExtractionResult? = {
+            guard !Task.isCancelled else { return nil }
+            return await BlockingIOExecutor.runCancellable(qos: .userInitiated) { isCancelled in
+                guard !isCancelled() else { return nil }
+                return autoreleasepool {
+                    let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+                    let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary)
+                    guard !isCancelled() else { return nil }
+                    return extractEmbeddedPreview(
+                        from: source,
+                        url: url,
+                        isRaw: isRaw,
+                        maxPixelSize: maxPixelSize,
+                        isCancelled: isCancelled
+                    )
+                }
+            }
+        }
+
+        // Throttle heavy RAW header-prefix scanning through HeavyDecodeLimiter when not already holding a permit.
+        let embedded: PreviewExtractionResult?
+        if isRaw && useHeavyDecodeLimiter {
+            embedded = await HeavyDecodeLimiter.shared.withPermitIfNotCancelled {
+                await runEmbedded()
+            }
+        } else {
+            embedded = await runEmbedded()
         }
         if let embedded {
             return embedded
@@ -276,7 +315,12 @@ nonisolated enum PreviewLoader {
             guard !Task.isCancelled else { return nil }
             return await BlockingIOExecutor.runCancellable(qos: .userInitiated) { isCancelled in
                 guard !isCancelled() else { return nil }
-                return extractFullDecodeFallback(from: url, isRaw: isRaw, maxPixelSize: maxPixelSize)
+                return extractFullDecodeFallback(
+                    from: url,
+                    isRaw: isRaw,
+                    maxPixelSize: maxPixelSize,
+                    isCancelled: isCancelled
+                )
             }
         }
 
@@ -292,52 +336,87 @@ nonisolated enum PreviewLoader {
     private static func extractFullDecodeFallback(
         from url: URL,
         isRaw: Bool,
-        maxPixelSize: Int
+        maxPixelSize: Int,
+        isCancelled: () -> Bool = { false }
     ) -> PreviewExtractionResult? {
+        guard !isCancelled() else { return nil }
         let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary),
-              CGImageSourceGetCount(source) > 0 else {
-            if isRaw, let tiffFallbackJPEG = extractTIFFHintFullDecode(from: url, maxPixelSize: maxPixelSize) {
-                let decoded = decodeCGImage(from: tiffFallbackJPEG)
-                return PreviewExtractionResult(image: decoded, jpegData: tiffFallbackJPEG, strategy: .fullDecodeFallback)
+        let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary)
+        guard let source, CGImageSourceGetCount(source) > 0 else {
+            if isRaw, !isCancelled(),
+               let tiffResult = extractTIFFHintFullDecode(from: url, maxPixelSize: maxPixelSize, isCancelled: isCancelled) {
+                return PreviewExtractionResult(image: tiffResult.image, jpegData: tiffResult.jpegData, strategy: .fullDecodeFallback)
             }
             return nil
         }
 
-        let fallbackOptions: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
-        ]
-        if let fallbackCGImage = CGImageSourceCreateThumbnailAtIndex(source, 0, fallbackOptions as CFDictionary),
-           let jpegData = encodeToJPEG(cgImage: fallbackCGImage) {
-            return PreviewExtractionResult(image: fallbackCGImage, jpegData: jpegData, strategy: .fullDecodeFallback)
-        }
-
-        if let fullCGImage = CGImageSourceCreateImageAtIndex(source, 0, nil) {
-            let containerOrientation = extractContainerOrientation(from: source, url: url)
-            if let jpegData = orientAndEncodeJPEG(
-                cgImage: fullCGImage,
-                hasOwnOrientation: false,
-                containerOrientation: containerOrientation,
-                maxPixelSize: maxPixelSize
-            ) {
-                let decoded = decodeCGImage(from: jpegData)
-                return PreviewExtractionResult(image: decoded, jpegData: jpegData, strategy: .fullDecodeFallback)
+        if let thumbResult: PreviewExtractionResult = autoreleasepool(invoking: {
+            guard !isCancelled() else { return nil }
+            let fallbackOptions: [CFString: Any] = [
+                kCGImageSourceShouldCache: false,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+            ]
+            if let fallbackCGImage = CGImageSourceCreateThumbnailAtIndex(source, 0, fallbackOptions as CFDictionary),
+               let jpegData = encodeToJPEG(cgImage: fallbackCGImage) {
+                return PreviewExtractionResult(image: fallbackCGImage, jpegData: jpegData, strategy: .fullDecodeFallback)
             }
+            return nil
+        }) {
+            return thumbResult
         }
 
-        if isRaw, let tiffFallbackJPEG = extractTIFFHintFullDecode(from: url, maxPixelSize: maxPixelSize) {
-            let decoded = decodeCGImage(from: tiffFallbackJPEG)
-            return PreviewExtractionResult(image: decoded, jpegData: tiffFallbackJPEG, strategy: .fullDecodeFallback)
+        guard !isCancelled() else { return nil }
+
+        if let downsampled = decodeFullImageAndDownsample(source: source, url: url, maxPixelSize: maxPixelSize, isCancelled: isCancelled),
+           let jpegData = encodeToJPEG(cgImage: downsampled) {
+            return PreviewExtractionResult(image: downsampled, jpegData: jpegData, strategy: .fullDecodeFallback)
+        }
+
+        if isRaw, !isCancelled(),
+           let tiffResult = extractTIFFHintFullDecode(from: url, maxPixelSize: maxPixelSize, isCancelled: isCancelled) {
+            return PreviewExtractionResult(image: tiffResult.image, jpegData: tiffResult.jpegData, strategy: .fullDecodeFallback)
         }
 
         return nil
     }
 
+    private static func decodeFullImageAndDownsample(
+        source: CGImageSource,
+        url: URL,
+        maxPixelSize: Int,
+        isCancelled: () -> Bool
+    ) -> CGImage? {
+        // Scope fullCGImage inside autoreleasepool so the full-resolution bitmap is released
+        // immediately after downsampling/orientation and never stays alive during JPEG encoding.
+        autoreleasepool {
+            guard !isCancelled() else { return nil }
+            let fullOptions: [CFString: Any] = [
+                kCGImageSourceShouldCache: false,
+                kCGImageSourceShouldCacheImmediately: true
+            ]
+            guard let fullCGImage = CGImageSourceCreateImageAtIndex(source, 0, fullOptions as CFDictionary) else {
+                return nil
+            }
+            guard !isCancelled() else { return nil }
+            let containerOrientation = extractContainerOrientation(from: source, url: url)
+            let scaled = downsampleIfNeeded(cgImage: fullCGImage, maxPixelSize: maxPixelSize)
+            if let containerOrientation, containerOrientation != .up {
+                return applyOrientation(cgImage: scaled, orientation: containerOrientation)
+            }
+            return scaled
+        }
+    }
 
-    private static func extractTIFFHintFullDecode(from url: URL, maxPixelSize: Int) -> Data? {
+    private static func extractTIFFHintFullDecode(
+        from url: URL,
+        maxPixelSize: Int,
+        isCancelled: () -> Bool = { false }
+    ) -> (image: CGImage, jpegData: Data)? {
+        guard !isCancelled() else { return nil }
         let tiffHintOptions: [CFString: Any] = [
             kCGImageSourceShouldCache: false,
             kCGImageSourceTypeIdentifierHint: UTType.tiff.identifier
@@ -346,24 +425,28 @@ nonisolated enum PreviewLoader {
               CGImageSourceGetCount(tiffSource) > 0 else {
             return nil
         }
-        let fallbackOptions: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
-        ]
-        if let cgImage = CGImageSourceCreateThumbnailAtIndex(tiffSource, 0, fallbackOptions as CFDictionary),
-           let jpegData = encodeToJPEG(cgImage: cgImage) {
-            return jpegData
+        if let thumbResult: (image: CGImage, jpegData: Data) = autoreleasepool(invoking: {
+            guard !isCancelled() else { return nil }
+            let fallbackOptions: [CFString: Any] = [
+                kCGImageSourceShouldCache: false,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+            ]
+            if let cgImage = CGImageSourceCreateThumbnailAtIndex(tiffSource, 0, fallbackOptions as CFDictionary),
+               let jpegData = encodeToJPEG(cgImage: cgImage) {
+                return (cgImage, jpegData)
+            }
+            return nil
+        }) {
+            return thumbResult
         }
-        if let fullCGImage = CGImageSourceCreateImageAtIndex(tiffSource, 0, nil) {
-            let containerOrientation = extractContainerOrientation(from: tiffSource, url: url)
-            return orientAndEncodeJPEG(
-                cgImage: fullCGImage,
-                hasOwnOrientation: false,
-                containerOrientation: containerOrientation,
-                maxPixelSize: maxPixelSize
-            )
+        guard !isCancelled() else { return nil }
+        if let downsampled = decodeFullImageAndDownsample(source: tiffSource, url: url, maxPixelSize: maxPixelSize, isCancelled: isCancelled),
+           let jpegData = encodeToJPEG(cgImage: downsampled) {
+            return (downsampled, jpegData)
         }
         return nil
     }
@@ -373,8 +456,10 @@ nonisolated enum PreviewLoader {
         at url: URL,
         initialHeaderBytes: Int = 1_048_576,
         maxHeaderBytes: Int = 3_670_016,
-        maxPixelSize: Int
+        maxPixelSize: Int,
+        isCancelled: () -> Bool = { false }
     ) -> Data? {
+        guard !isCancelled() else { return nil }
         guard let handle = try? FileHandle(forReadingFrom: url) else {
             return nil
         }
@@ -382,6 +467,7 @@ nonisolated enum PreviewLoader {
         guard var prefixData = try? handle.read(upToCount: initialHeaderBytes), prefixData.count > 4 else {
             return nil
         }
+        guard !isCancelled() else { return nil }
 
         let soi = Data([0xFF, 0xD8, 0xFF])
         let eoi = Data([0xFF, 0xD9])
@@ -399,20 +485,27 @@ nonisolated enum PreviewLoader {
             }
 
             if needsExpansion {
+                guard !isCancelled() else { return nil }
                 let remainingBytes = maxHeaderBytes - prefixData.count
                 if let moreData = try? handle.read(upToCount: remainingBytes), !moreData.isEmpty {
                     prefixData.append(moreData)
                 }
             }
         }
+        guard !isCancelled() else { return nil }
 
         // 1. Direct in-memory container probe (e.g. IFD0/SubIFD preview in DNG/TIFF header)
         let containerOrientation = extractContainerOrientation(from: containerSource, prefixData: prefixData, url: url)
+        let noCacheSourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
 
-        if let directSource = CGImageSourceCreateWithData(prefixData as CFData, nil),
-           CGImageSourceGetCount(directSource) > 0 {
+        if let directJPEG: Data = autoreleasepool(invoking: {
+            guard !isCancelled() else { return nil }
+            guard let directSource = CGImageSourceCreateWithData(prefixData as CFData, noCacheSourceOptions as CFDictionary),
+                  CGImageSourceGetCount(directSource) > 0 else {
+                return nil
+            }
             let directHasOwnOrientation: Bool = {
-                if let props = CGImageSourceCopyPropertiesAtIndex(directSource, 0, nil) as? [CFString: Any],
+                if let props = CGImageSourceCopyPropertiesAtIndex(directSource, 0, noCacheSourceOptions as CFDictionary) as? [CFString: Any],
                    let num = props[kCGImagePropertyOrientation] as? NSNumber,
                    let ori = CGImagePropertyOrientation(rawValue: num.uint32Value) {
                     return ori != .up
@@ -420,12 +513,15 @@ nonisolated enum PreviewLoader {
                 return false
             }()
             let embeddedOptions: [CFString: Any] = [
+                kCGImageSourceShouldCache: false,
+                kCGImageSourceShouldCacheImmediately: true,
                 kCGImageSourceCreateThumbnailFromImageIfAbsent: false,
                 kCGImageSourceCreateThumbnailFromImageAlways: false,
                 kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
             ]
             if let embeddedCGImage = CGImageSourceCreateThumbnailAtIndex(directSource, 0, embeddedOptions as CFDictionary) {
+                guard !isCancelled() else { return nil }
                 if let jpeg = orientAndEncodeJPEG(
                     cgImage: embeddedCGImage,
                     hasOwnOrientation: directHasOwnOrientation,
@@ -436,12 +532,16 @@ nonisolated enum PreviewLoader {
                 }
             }
 
+            guard !isCancelled() else { return nil }
             let unsizedOptions: [CFString: Any] = [
+                kCGImageSourceShouldCache: false,
+                kCGImageSourceShouldCacheImmediately: true,
                 kCGImageSourceCreateThumbnailFromImageIfAbsent: false,
                 kCGImageSourceCreateThumbnailFromImageAlways: false,
                 kCGImageSourceCreateThumbnailWithTransform: true
             ]
             if let embeddedCGImage = CGImageSourceCreateThumbnailAtIndex(directSource, 0, unsizedOptions as CFDictionary) {
+                guard !isCancelled() else { return nil }
                 if let jpeg = orientAndEncodeJPEG(
                     cgImage: embeddedCGImage,
                     hasOwnOrientation: directHasOwnOrientation,
@@ -451,10 +551,17 @@ nonisolated enum PreviewLoader {
                     return jpeg
                 }
             }
+            return nil
+        }) {
+            return directJPEG
         }
+
+        guard !isCancelled() else { return nil }
 
         // 2. Scan for embedded JPEG SOI streams [0xFF, 0xD8, 0xFF]
         let options: [CFString: Any] = [
+            kCGImageSourceShouldCache: false,
+            kCGImageSourceShouldCacheImmediately: true,
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
@@ -465,33 +572,35 @@ nonisolated enum PreviewLoader {
         var bestImage: CGImage?
         var bestHasOwnOrientation = false
 
-        while attempts < 4, let startRange = prefixData.range(of: soi, in: searchStart..<prefixData.endIndex) {
+        while attempts < 4, !isCancelled(), let startRange = prefixData.range(of: soi, in: searchStart..<prefixData.endIndex) {
             attempts += 1
-            let slice = prefixData.subdata(in: startRange.lowerBound..<prefixData.endIndex)
-            if let source = CGImageSourceCreateWithData(slice as CFData, nil),
-               let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
-                let sliceHasOwnOrientation: Bool = {
-                    if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-                       let num = props[kCGImagePropertyOrientation] as? NSNumber,
-                       let ori = CGImagePropertyOrientation(rawValue: num.uint32Value) {
-                        return ori != .up
-                    }
-                    return false
-                }()
-                if let currentBest = bestImage {
-                    if cgImage.width * cgImage.height > currentBest.width * currentBest.height {
+            autoreleasepool {
+                let slice = prefixData.subdata(in: startRange.lowerBound..<prefixData.endIndex)
+                if let source = CGImageSourceCreateWithData(slice as CFData, noCacheSourceOptions as CFDictionary),
+                   let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+                    let sliceHasOwnOrientation: Bool = {
+                        if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, noCacheSourceOptions as CFDictionary) as? [CFString: Any],
+                           let num = props[kCGImagePropertyOrientation] as? NSNumber,
+                           let ori = CGImagePropertyOrientation(rawValue: num.uint32Value) {
+                            return ori != .up
+                        }
+                        return false
+                    }()
+                    if let currentBest = bestImage {
+                        if cgImage.width * cgImage.height > currentBest.width * currentBest.height {
+                            bestImage = cgImage
+                            bestHasOwnOrientation = sliceHasOwnOrientation
+                        }
+                    } else {
                         bestImage = cgImage
                         bestHasOwnOrientation = sliceHasOwnOrientation
                     }
-                } else {
-                    bestImage = cgImage
-                    bestHasOwnOrientation = sliceHasOwnOrientation
                 }
             }
             searchStart = startRange.upperBound
         }
 
-        guard let bestImage else {
+        guard !isCancelled(), let bestImage else {
             return nil
         }
         return orientAndEncodeJPEG(
@@ -557,18 +666,27 @@ nonisolated enum PreviewLoader {
     }
 
     static func decodeCGImage(from data: Data) -> CGImage? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-              CGImageSourceGetCount(source) > 0 else {
-            return nil
+        autoreleasepool {
+            let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+            guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary),
+                  CGImageSourceGetCount(source) > 0 else {
+                return nil
+            }
+            let options: [CFString: Any] = [
+                kCGImageSourceShouldCache: false,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true
+            ]
+            if let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+                return thumbnail
+            }
+            let fallbackOptions: [CFString: Any] = [
+                kCGImageSourceShouldCache: false,
+                kCGImageSourceShouldCacheImmediately: true
+            ]
+            return CGImageSourceCreateImageAtIndex(source, 0, fallbackOptions as CFDictionary)
         }
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true
-        ]
-        if let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
-            return thumbnail
-        }
-        return CGImageSourceCreateImageAtIndex(source, 0, nil)
     }
 
     static func applyOrientation(cgImage: CGImage, orientation: CGImagePropertyOrientation) -> CGImage {
@@ -723,23 +841,25 @@ nonisolated enum PreviewLoader {
     }
 
     static func encodeToJPEG(cgImage: CGImage, quality: Double = 0.82) -> Data? {
-        let mutableData = NSMutableData()
-        guard let destination = CGImageDestinationCreateWithData(
-            mutableData as CFMutableData,
-            UTType.jpeg.identifier as CFString,
-            1,
-            nil
-        ) else {
-            return nil
+        autoreleasepool {
+            let mutableData = NSMutableData()
+            guard let destination = CGImageDestinationCreateWithData(
+                mutableData as CFMutableData,
+                UTType.jpeg.identifier as CFString,
+                1,
+                nil
+            ) else {
+                return nil
+            }
+            let props: [CFString: Any] = [
+                kCGImageDestinationLossyCompressionQuality: quality
+            ]
+            CGImageDestinationAddImage(destination, cgImage, props as CFDictionary)
+            guard CGImageDestinationFinalize(destination) else {
+                return nil
+            }
+            return mutableData as Data
         }
-        let props: [CFString: Any] = [
-            kCGImageDestinationLossyCompressionQuality: quality
-        ]
-        CGImageDestinationAddImage(destination, cgImage, props as CFDictionary)
-        guard CGImageDestinationFinalize(destination) else {
-            return nil
-        }
-        return mutableData as Data
     }
 
     @concurrent
@@ -747,51 +867,65 @@ nonisolated enum PreviewLoader {
         guard !Task.isCancelled else { return nil }
         return await BlockingIOExecutor.runCancellable(qos: .userInitiated) { isCancelled in
             guard !isCancelled() else { return nil }
-            return extractFullRAW(from: url)
+            return extractFullRAW(from: url, isCancelled: isCancelled)
         }
     }
 
-    static func extractFullRAW(from url: URL) -> (image: CGImage, data: Data)? {
-        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary),
-              CGImageSourceGetCount(source) > 0 else {
+    static func extractFullRAW(from url: URL, isCancelled: () -> Bool = { false }) -> (image: CGImage, data: Data)? {
+        guard !isCancelled() else { return nil }
+        // Scope source and fullCGImage inside autoreleasepool so the unrotated full-resolution
+        // bitmap is released before encodeToHEIC allocates its output buffer.
+        let oriented: CGImage? = autoreleasepool {
+            let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary),
+                  CGImageSourceGetCount(source) > 0 else {
+                return nil
+            }
+            guard !isCancelled() else { return nil }
+            let decodeOptions: [CFString: Any] = [
+                kCGImageSourceShouldCache: false,
+                kCGImageSourceShouldCacheImmediately: true
+            ]
+            guard let fullCGImage = CGImageSourceCreateImageAtIndex(source, 0, decodeOptions as CFDictionary) else {
+                return nil
+            }
+            guard !isCancelled() else { return nil }
+            let containerOrientation = extractContainerOrientation(from: source, url: url)
+            if let containerOrientation, containerOrientation != .up {
+                return applyOrientation(cgImage: fullCGImage, orientation: containerOrientation)
+            }
+            return fullCGImage
+        }
+        guard let oriented, !isCancelled() else {
             return nil
         }
-        guard let fullCGImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
-            return nil
-        }
-        let containerOrientation = extractContainerOrientation(from: source, url: url)
-        let oriented: CGImage
-        if let containerOrientation, containerOrientation != .up {
-            oriented = applyOrientation(cgImage: fullCGImage, orientation: containerOrientation)
-        } else {
-            oriented = fullCGImage
-        }
-        guard let encoded = encodeToHEIC(cgImage: oriented) else {
+        guard let encoded = encodeToHEIC(cgImage: oriented), !isCancelled() else {
             return nil
         }
         return (image: oriented, data: encoded.data)
     }
 
     static func encodeToHEIC(cgImage: CGImage, quality: Double = 0.88) -> (data: Data, format: String)? {
-        let cfData = NSMutableData()
-        if let destination = CGImageDestinationCreateWithData(cfData, UTType.heic.identifier as CFString, 1, nil) {
-            let options: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
-            CGImageDestinationAddImage(destination, cgImage, options as CFDictionary)
-            if CGImageDestinationFinalize(destination) {
-                return (data: cfData as Data, format: "heic")
+        autoreleasepool {
+            let cfData = NSMutableData()
+            if let destination = CGImageDestinationCreateWithData(cfData, UTType.heic.identifier as CFString, 1, nil) {
+                let options: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
+                CGImageDestinationAddImage(destination, cgImage, options as CFDictionary)
+                if CGImageDestinationFinalize(destination) {
+                    return (data: cfData as Data, format: "heic")
+                }
             }
-        }
-        // Fallback to JPEG
-        cfData.length = 0
-        if let destination = CGImageDestinationCreateWithData(cfData, UTType.jpeg.identifier as CFString, 1, nil) {
-            let options: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
-            CGImageDestinationAddImage(destination, cgImage, options as CFDictionary)
-            if CGImageDestinationFinalize(destination) {
-                return (data: cfData as Data, format: "jpeg")
+            // Fallback to JPEG
+            cfData.length = 0
+            if let destination = CGImageDestinationCreateWithData(cfData, UTType.jpeg.identifier as CFString, 1, nil) {
+                let options: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
+                CGImageDestinationAddImage(destination, cgImage, options as CFDictionary)
+                if CGImageDestinationFinalize(destination) {
+                    return (data: cfData as Data, format: "jpeg")
+                }
             }
+            return nil
         }
-        return nil
     }
 }
 

@@ -1,6 +1,8 @@
 import CoreGraphics
 import Foundation
 import ImageIO
+import Observation
+import os
 import Testing
 import UniformTypeIdentifiers
 @testable import Pickture
@@ -328,5 +330,73 @@ struct CullingSequenceAndZeroIOTests {
             let idx = sequence.index(for: "item-\(probe)")
             #expect(idx == probe)
         }
+    }
+
+    @Test("thumbnailAspectRatios is @ObservationIgnored so recording aspect ratios does not invalidate parent grid observations")
+    func thumbnailAspectRatiosDoesNotTriggerObservableInvalidation() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let session = CullingSession(storageRootURL: root)
+        let item = makeDummyMediaItem(id: "obs-aspect-1", baseName: "DSC_0001")
+
+        let invalidated = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            _ = session.thumbnailAspectRatio(for: item)
+        } onChange: {
+            invalidated.withLock { $0 = true }
+        }
+
+        session.recordThumbnailAspectRatio(1.777, for: item)
+        #expect(!invalidated.withLock { $0 })
+        #expect(abs(session.thumbnailAspectRatio(for: item) - 1.777) < 0.001)
+    }
+
+    @Test("warmThumbnailAspectRatios task is cancelled when closing or switching folders")
+    func warmThumbnailAspectRatiosCancelsOnClose() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let session = CullingSession(storageRootURL: root)
+        let items = (0..<20).map { makeDummyMediaItem(id: "warm-cancel-\($0)", baseName: "DSC_\($0)") }
+
+        let warmupTask = session.warmThumbnailAspectRatios(for: items)
+        _ = await session.closeFolder(force: true)
+        #expect(warmupTask?.isCancelled == true)
+    }
+
+    @Test("isFullRAWLoaded tracks actual DecodedImageCache eviction and purgeTransientMemory")
+    func fullRAWLoadedSyncsWithCacheEviction() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let session = CullingSession(storageRootURL: root)
+        let item = makeDummyMediaItem(id: "fullraw-evict-1", baseName: "DSC_RAW", formatKind: .raw)
+        let cacheKey = session.mediaPipeline.fullRAWCacheKey(for: item)
+
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let context = try #require(CGContext(
+            data: nil,
+            width: 8,
+            height: 8,
+            bitsPerComponent: 8,
+            bytesPerRow: 32,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        let cgImage = try #require(context.makeImage())
+
+        DecodedImageCache.shared.setImage(cgImage, forKey: cacheKey)
+        #expect(session.isFullRAWLoaded(for: item) == true)
+
+        // Simulate NSCache eviction without calling clearMediaCache()
+        DecodedImageCache.shared.removeImage(forKey: cacheKey)
+        #expect(session.isFullRAWLoaded(for: item) == false)
+
+        // purgeTransientMemory clears cached full-RAW image and state
+        DecodedImageCache.shared.setImage(cgImage, forKey: cacheKey)
+        #expect(session.isFullRAWLoaded(for: item) == true)
+        session.purgeTransientMemory()
+        #expect(session.isFullRAWLoaded(for: item) == false)
     }
 }

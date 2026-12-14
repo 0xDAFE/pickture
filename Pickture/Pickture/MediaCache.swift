@@ -60,6 +60,8 @@ actor MediaCache {
     private(set) var entryCount: Int
     private var nextSequence: UInt64
 
+    private static let maxPendingAccessUpdatesBeforeFlush = 128
+
     private var pendingAccessUpdates: [String: (lastAccessedAt: Date, accessSequence: UInt64)] = [:]
     private var debouncedPersistTask: Task<Void, Never>? = nil
 
@@ -108,7 +110,14 @@ actor MediaCache {
     private func recordReadAccess(forKey key: String) {
         let seq = nextSequenceNumber()
         pendingAccessUpdates[key] = (Date(), seq)
-        scheduleDebouncedPersistIndex()
+        if pendingAccessUpdates.count >= Self.maxPendingAccessUpdatesBeforeFlush {
+            debouncedPersistTask?.cancel()
+            debouncedPersistTask = nil
+            flushPendingAccessUpdates()
+            db.setMetadata(key: "next_sequence", value: String(nextSequence))
+        } else {
+            scheduleDebouncedPersistIndex()
+        }
     }
 
     @concurrent
@@ -271,12 +280,19 @@ actor MediaCache {
         while totalCachedBytes > limit {
             let batch = db.fetchOldestEntries(limit: 50)
             if batch.isEmpty { break }
+            var keysToRemove: [String] = []
+            keysToRemove.reserveCapacity(batch.count)
             for candidate in batch {
                 guard totalCachedBytes > limit else { break }
                 evictedURLs.append(cacheDirectoryURL.appendingPathComponent(candidate.fileName))
-                db.remove(key: candidate.key)
+                keysToRemove.append(candidate.key)
                 totalCachedBytes = max(0, totalCachedBytes - candidate.byteSize)
                 entryCount = max(0, entryCount - 1)
+            }
+            if !keysToRemove.isEmpty {
+                db.removeBatch(keys: keysToRemove)
+            } else {
+                break
             }
         }
         return evictedURLs
@@ -289,7 +305,7 @@ actor MediaCache {
     }
 
     func scheduleDebouncedPersistIndex(delayNanoseconds: UInt64 = 1_000_000_000) {
-        debouncedPersistTask?.cancel()
+        guard debouncedPersistTask == nil else { return }
         debouncedPersistTask = Task(priority: .userInitiated) { [weak self] in
             try? await Task.sleep(nanoseconds: delayNanoseconds)
             guard !Task.isCancelled, let self else { return }
@@ -319,9 +335,8 @@ actor MediaCache {
 
     private func flushPendingAccessUpdates() {
         guard !pendingAccessUpdates.isEmpty else { return }
-        for (key, update) in pendingAccessUpdates {
-            db.updateAccess(key: key, lastAccessedAt: update.lastAccessedAt, accessSequence: update.accessSequence)
-        }
+        let updates = pendingAccessUpdates.map { (key: $0.key, lastAccessedAt: $0.value.lastAccessedAt, accessSequence: $0.value.accessSequence) }
+        db.batchUpdateAccess(updates)
         pendingAccessUpdates.removeAll()
     }
 
