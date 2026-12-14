@@ -335,7 +335,9 @@ struct ContentView: View {
 
 #Preview("Grid View (Sample Shoot)") {
     ContentView(session: SelfContainedPreviewData.makeSampleSession())
+        #if os(macOS)
         .frame(minWidth: 1040, minHeight: 640)
+        #endif
 }
 
 @MainActor
@@ -386,8 +388,11 @@ private enum SelfContainedPreviewData {
     }
 
     private static func writePreviewImage(to url: URL, r: UInt8, g: UInt8, b: UInt8) {
-        let width = 320
-        let height = 240
+        if FileManager.default.fileExists(atPath: url.path) {
+            return
+        }
+        let width = 80
+        let height = 60
         var pixels = [UInt8](repeating: 255, count: width * height * 4)
         for y in 0..<height {
             for x in 0..<width {
