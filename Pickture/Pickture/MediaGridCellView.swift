@@ -22,12 +22,7 @@ struct MediaGridCellView: View, Equatable {
     var onThumbnailLoaded: ((CGImage) -> Void)? = nil
     var hydrateMetadata: (() async -> Void)? = nil
 
-    @State private var thumbnailImage: CGImage?
-    @State private var isLoadingThumbnail = false
     @State private var isHovered = false
-    @State private var memoryPurgeGeneration = 0
-    @State private var isCellVisible = false
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @ScaledMetric(relativeTo: .caption) private var scaledDeckReference: CGFloat = 48.0
@@ -36,24 +31,8 @@ struct MediaGridCellView: View, Equatable {
         "\(item.id)-\(previewSource.rawValue)-\(cacheGeneration)"
     }
 
-    private var thumbnailLoadTaskID: String {
-        "\(thumbnailTaskKey)-\(memoryPurgeGeneration)"
-    }
-
-    private var displayedThumbnail: CGImage? {
-        thumbnailImage
-    }
-
     private var shouldHydrate: Bool {
         needsHydration ?? (syncState == .loading)
-    }
-
-    private var currentAspectRatio: CGFloat {
-        CullingLayoutCalculator.resolveAspectRatio(
-            aspectRatio: aspectRatio,
-            displayedThumbnail: displayedThumbnail,
-            mediaKind: item.kind
-        )
     }
 
     private var effectiveMetadataDeckHeight: CGFloat {
@@ -61,24 +40,12 @@ struct MediaGridCellView: View, Equatable {
         return metadataDeckHeight * scale
     }
 
-    private var floatingDropShadowColor: Color {
-        Color.black.opacity(colorScheme == .dark ? 0.22 : 0.12)
-    }
-
-    private func platformFillColor(opacity: Double) -> Color {
-        #if canImport(AppKit)
-        Color(nsColor: .quaternarySystemFill).opacity(opacity)
-        #else
-        Color.secondary.opacity(opacity)
-        #endif
-    }
-
     private var hoverPlateFill: Color {
-        platformFillColor(opacity: 0.4)
-    }
-
-    private var neutralPlaceholderFill: Color {
-        platformFillColor(opacity: 0.5)
+        #if canImport(AppKit)
+        Color(nsColor: .quaternarySystemFill).opacity(0.4)
+        #else
+        Color.secondary.opacity(0.4)
+        #endif
     }
 
     private var nextColorLabel: ColorLabel {
@@ -120,33 +87,11 @@ struct MediaGridCellView: View, Equatable {
                     onCurationAction: onCurationAction
                 )
             )
-            .task(id: thumbnailLoadTaskID) {
-                await runThumbnailLoadTask()
-            }
             .task(id: shouldHydrate) {
                 if shouldHydrate {
                     await hydrateMetadata?()
                 }
             }
-            .onAppear {
-                isCellVisible = true
-                if thumbnailImage == nil, let cached = cachedThumbnailProvider?() {
-                    thumbnailImage = cached
-                }
-            }
-            .onDisappear {
-                isCellVisible = false
-                thumbnailImage = nil
-            }
-            .modifier(
-                TransientImageLifecycleModifier(
-                    isVisible: isCellVisible,
-                    isLoading: isLoadingThumbnail,
-                    hasImage: thumbnailImage != nil,
-                    onClear: { thumbnailImage = nil },
-                    onReload: { memoryPurgeGeneration &+= 1 }
-                )
-            )
     }
 
     private func handlePrimarySelection() {
@@ -165,7 +110,16 @@ struct MediaGridCellView: View, Equatable {
             } label: {
                 VStack(alignment: .leading, spacing: 6) {
                     // Tier 1: Image Stage (upper zone with fixed maximum height & uniform baseline shelf)
-                    imageStageView
+                    GridImageStage(
+                        item: item,
+                        syncState: syncState,
+                        isSelected: isSelected,
+                        aspectRatio: aspectRatio,
+                        thumbnailTaskKey: thumbnailTaskKey,
+                        cachedThumbnailProvider: cachedThumbnailProvider,
+                        loadThumbnail: loadThumbnail,
+                        onThumbnailLoaded: onThumbnailLoaded
+                    )
 
                     // Tier 2 (Row 1): Centered basename with middle truncation
                     filenameRowView
@@ -190,6 +144,70 @@ struct MediaGridCellView: View, Equatable {
         )
         .contentShape(Rectangle())
     }
+}
+
+// Keep thumbnail loading and eviction local to the image stage. Each change
+// otherwise rebuilds the cell's buttons, menus, and accessibility actions.
+private struct GridImageStage: View {
+    let item: MediaItem
+    let syncState: SyncState
+    let isSelected: Bool
+    let aspectRatio: CGFloat?
+    let thumbnailTaskKey: String
+    let cachedThumbnailProvider: (() -> CGImage?)?
+    let loadThumbnail: (() async -> CGImage?)?
+    let onThumbnailLoaded: ((CGImage) -> Void)?
+
+    @State private var thumbnailImage: CGImage?
+    @State private var isLoadingThumbnail = false
+    @State private var memoryPurgeGeneration = 0
+    @State private var isCellVisible = false
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var thumbnailLoadTaskID: String {
+        "\(thumbnailTaskKey)-\(memoryPurgeGeneration)"
+    }
+
+    private var currentAspectRatio: CGFloat {
+        CullingLayoutCalculator.resolveAspectRatio(
+            aspectRatio: aspectRatio,
+            displayedThumbnail: thumbnailImage,
+            mediaKind: item.kind
+        )
+    }
+
+    private var floatingDropShadowColor: Color {
+        Color.black.opacity(colorScheme == .dark ? 0.22 : 0.12)
+    }
+
+    private var neutralPlaceholderFill: Color {
+        #if canImport(AppKit)
+        Color(nsColor: .quaternarySystemFill).opacity(0.5)
+        #else
+        Color.secondary.opacity(0.5)
+        #endif
+    }
+
+    var body: some View {
+        imageStageView
+            .task(id: thumbnailLoadTaskID) {
+                await runThumbnailLoadTask()
+            }
+            .onAppear { isCellVisible = true }
+            .onDisappear {
+                isCellVisible = false
+                thumbnailImage = nil
+            }
+            .modifier(
+                TransientImageLifecycleModifier(
+                    isVisible: isCellVisible,
+                    isLoading: isLoadingThumbnail,
+                    hasImage: thumbnailImage != nil,
+                    onClear: { thumbnailImage = nil },
+                    onReload: { memoryPurgeGeneration &+= 1 }
+                )
+            )
+    }
 
     private func runThumbnailLoadTask() async {
         if let cached = cachedThumbnailProvider?() {
@@ -203,46 +221,37 @@ struct MediaGridCellView: View, Equatable {
         guard let loadThumbnail else { return }
         isLoadingThumbnail = true
         defer { isLoadingThumbnail = false }
-        if let decoded = await loadThumbnail() {
-            if !Task.isCancelled {
-                thumbnailImage = decoded
-                onThumbnailLoaded?(decoded)
-            }
-        } else {
-            if !Task.isCancelled {
-                thumbnailImage = nil
-            }
-        }
+        guard let decoded = await loadThumbnail(), !Task.isCancelled else { return }
+        thumbnailImage = decoded
+        onThumbnailLoaded?(decoded)
     }
 
     // MARK: - Tier 1: Image Stage
 
-    @ViewBuilder
     private var imageStageView: some View {
         GeometryReader { proxy in
-            let stageWidth = proxy.size.width
-            let stageHeight = proxy.size.height
-            let silhouetteSize = CullingLayoutCalculator.gridItemSilhouetteSize(
-                aspectRatio: currentAspectRatio,
-                stageWidth: stageWidth,
-                stageHeight: stageHeight,
-                mediaKind: item.kind
-            )
-
-            ZStack(alignment: .bottom) {
-                Color.clear
-
-                floatingSilhouetteView(size: silhouetteSize)
+            if isCellVisible {
+                silhouette(in: proxy.size)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
         }
         .aspectRatio(4.0 / 3.0, contentMode: .fit)
+    }
+
+    private func silhouette(in size: CGSize) -> some View {
+        let silhouetteSize = CullingLayoutCalculator.gridItemSilhouetteSize(
+            aspectRatio: currentAspectRatio,
+            stageWidth: size.width,
+            stageHeight: size.height,
+            mediaKind: item.kind
+        )
+        return floatingSilhouetteView(size: silhouetteSize)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
     }
 
     @ViewBuilder
     private func floatingSilhouetteView(size: CGSize) -> some View {
         ZStack {
-            if let cgImage = displayedThumbnail {
+            if let cgImage = thumbnailImage {
                 Image(decorative: cgImage, scale: 1.0, orientation: .up)
                     .resizable()
                     .scaledToFit()
@@ -366,7 +375,9 @@ struct MediaGridCellView: View, Equatable {
             EmptyView()
         }
     }
+}
 
+extension MediaGridCellView {
     // MARK: - Tier 2: Filename Row & Metadata Deck
 
     private var filenameRowView: some View {
