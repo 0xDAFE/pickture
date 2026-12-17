@@ -180,25 +180,7 @@ struct ContentView: View {
                 )
             } else if session.items.isEmpty {
                 if session.isDiscovering {
-                    VStack(spacing: 16) {
-                        ProgressView()
-                            .controlSize(.large)
-                        if let progress = session.openFolderProgress {
-                            Text("Discovering files… \(Int(progress * 100))%")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                        } else {
-                            Text("Discovering files…")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .accessibilityElement(children: .combine)
-                    .accessibilityLabel(
-                        session.openFolderProgress.map { "Discovering files, \(Int($0 * 100)) percent" }
-                            ?? "Discovering files"
-                    )
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    DiscoveringFolderProgressView(session: session)
                 } else {
                     emptyFolderView
                 }
@@ -279,7 +261,7 @@ struct ContentView: View {
             return .ignored
         }
         .navigationTitle(session.currentFolderURL?.lastPathComponent ?? "Pickture")
-        .modifier(AdaptiveNavigationSubtitleModifier(subtitle: navigationSubtitleText))
+        .modifier(AdaptiveNavigationSubtitleModifier(session: session))
         .toolbar {
             PicktureToolbarContent(
                 session: session,
@@ -358,10 +340,37 @@ struct ContentView: View {
     }
 }
 
+private struct DiscoveringFolderProgressView: View {
+    let session: CullingSession
+
+    var body: some View {
+        VStack(spacing: 16) {
+            ProgressView()
+                .controlSize(.large)
+            if let progress = session.openFolderProgress {
+                Text("Discovering files… \(Int(progress * 100))%")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("Discovering files…")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(
+            session.openFolderProgress.map { "Discovering files, \(Int($0 * 100)) percent" }
+                ?? "Discovering files"
+        )
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
 private struct AdaptiveNavigationSubtitleModifier: ViewModifier {
-    let subtitle: String
+    let session: CullingSession
 
     func body(content: Content) -> some View {
+        let subtitle = ContentView.navigationSubtitle(for: session)
         #if os(macOS)
         content.navigationSubtitle(subtitle)
         #else

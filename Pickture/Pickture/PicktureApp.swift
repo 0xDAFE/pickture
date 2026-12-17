@@ -5,6 +5,7 @@
 //  Created by Vibe Coder on 27.09.26.
 //
 
+import Foundation
 import SwiftUI
 #if os(macOS)
 import AppKit
@@ -42,6 +43,9 @@ final class PicktureAppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 #endif
+#if canImport(UIKit)
+import UIKit
+#endif
 
 @main
 struct PicktureApp: App {
@@ -67,12 +71,14 @@ struct PicktureApp: App {
             }
             .onChange(of: scenePhase) { _, newPhase in
                 if newPhase == .background {
-                    Task {
-                        await session.flushPendingWrites()
-                        await session.flushMediaCacheIndex()
-                    }
+                    Self.handleBackgroundTransition(session: session)
                 }
             }
+            #if canImport(UIKit)
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+                Self.handleMemoryWarning(session: session)
+            }
+            #endif
         }
         .commands {
             PicktureCommands(
@@ -86,5 +92,24 @@ struct PicktureApp: App {
             SettingsSheetView(session: session, showsDismissButton: false)
         }
         #endif
+    }
+
+    @MainActor
+    static func handleBackgroundTransition(session: CullingSession) {
+        DecodedImageCache.shared.clear()
+        MetalDownsampler.clearCaches()
+        session.purgeTransientMemory()
+        Task {
+            await session.flushPendingWrites()
+            await session.flushMediaCacheIndex()
+        }
+    }
+
+    @MainActor
+    static func handleMemoryWarning(session: CullingSession) {
+        DirectoryListingCache.shared.clear()
+        DecodedImageCache.shared.clear()
+        MetalDownsampler.clearCaches()
+        session.purgeTransientMemory()
     }
 }

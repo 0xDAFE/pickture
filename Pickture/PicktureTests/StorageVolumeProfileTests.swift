@@ -17,8 +17,21 @@ struct StorageVolumeProfileTests {
     @Test("StorageVolumeProfile defaults match spec for internalSSD, removableMedia, and networkShare")
     func profileDefaults() {
         let ssd = StorageVolumeProfile.internalSSD
+        let removable = StorageVolumeProfile.removableMedia
+        let network = StorageVolumeProfile.networkShare
+
+        #if os(iOS)
+        #expect(ssd.maxConcurrentThumbnailGenerations == 3)
+        #expect(ssd.maxConcurrentHeavyDecodes == 2)
+        #expect(removable.maxConcurrentThumbnailGenerations == 2)
+        #expect(removable.maxConcurrentHeavyDecodes == 1)
+        #else
         #expect(ssd.maxConcurrentThumbnailGenerations == 6)
         #expect(ssd.maxConcurrentHeavyDecodes == 4)
+        #expect(removable.maxConcurrentThumbnailGenerations == 3)
+        #expect(removable.maxConcurrentHeavyDecodes == 2)
+        #endif
+
         #expect(ssd.prefetchMinWorkers == 2)
         #expect(ssd.prefetchMaxWorkers == 6)
         #expect(ssd.prefetchLookaheadDepth == 8)
@@ -26,9 +39,6 @@ struct StorageVolumeProfileTests {
         #expect(ssd.defaultSidecarHydrationWorkers == 6)
         #expect(ssd.defaultExifPreloadWorkers == 6)
 
-        let removable = StorageVolumeProfile.removableMedia
-        #expect(removable.maxConcurrentThumbnailGenerations == 3)
-        #expect(removable.maxConcurrentHeavyDecodes == 2)
         #expect(removable.prefetchMinWorkers == 2)
         #expect(removable.prefetchMaxWorkers == 3)
         #expect(removable.prefetchLookaheadDepth == 4)
@@ -36,7 +46,6 @@ struct StorageVolumeProfileTests {
         #expect(removable.defaultSidecarHydrationWorkers == 3)
         #expect(removable.defaultExifPreloadWorkers == 4)
 
-        let network = StorageVolumeProfile.networkShare
         #expect(network.maxConcurrentThumbnailGenerations == 2)
         #expect(network.maxConcurrentHeavyDecodes == 1)
         #expect(network.prefetchMinWorkers == 1)
@@ -45,6 +54,14 @@ struct StorageVolumeProfileTests {
         #expect(network.defaultSidecarWriteWorkers == 1)
         #expect(network.defaultSidecarHydrationWorkers == 2)
         #expect(network.defaultExifPreloadWorkers == 2)
+
+        // Verify unified-memory iPadOS tightened caps directly across all host platforms
+        #expect(StorageVolumeProfile.thumbnailWorkers(for: .internalSSD, isUnifiedMemoryConstrained: true) == 3)
+        #expect(StorageVolumeProfile.thumbnailWorkers(for: .removableMedia, isUnifiedMemoryConstrained: true) == 2)
+        #expect(StorageVolumeProfile.thumbnailWorkers(for: .networkShare, isUnifiedMemoryConstrained: true) == 2)
+        #expect(StorageVolumeProfile.heavyDecodePermits(for: .internalSSD, isUnifiedMemoryConstrained: true) == 2)
+        #expect(StorageVolumeProfile.heavyDecodePermits(for: .removableMedia, isUnifiedMemoryConstrained: true) == 1)
+        #expect(StorageVolumeProfile.heavyDecodePermits(for: .networkShare, isUnifiedMemoryConstrained: true) == 1)
     }
 
     @Test("High-Speed LAN override expands network share limits while leaving local SSD unchanged")
@@ -60,8 +77,13 @@ struct StorageVolumeProfileTests {
 
         // Internal SSD is unaffected by high speed LAN toggle
         let ssd = StorageVolumeProfile.internalSSD
+        #if os(iOS)
+        #expect(ssd.effectiveThumbnailWorkers(isHighSpeedLAN: true) == 3)
+        #expect(ssd.effectiveHeavyDecodes(isHighSpeedLAN: true) == 2)
+        #else
         #expect(ssd.effectiveThumbnailWorkers(isHighSpeedLAN: true) == 6)
         #expect(ssd.effectiveHeavyDecodes(isHighSpeedLAN: true) == 4)
+        #endif
         #expect(ssd.effectiveSidecarHydrationWorkers(isHighSpeedLAN: true) == 6)
         #expect(ssd.effectiveExifPreloadWorkers(isHighSpeedLAN: true) == 6)
     }
@@ -222,8 +244,13 @@ struct StorageVolumeProfileTests {
         await pipeline.applyStorageVolumeProfile(.internalSSD, isHighSpeedLAN: false)
         let ssdWorkers = await pipeline.thumbnailQueue.currentMaxWorkers
         let ssdPermits = await pipeline.heavyDecodeLimiter.currentPermits
+        #if os(iOS)
+        #expect(ssdWorkers == 3)
+        #expect(ssdPermits == 2)
+        #else
         #expect(ssdWorkers == 6)
         #expect(ssdPermits == 4)
+        #endif
     }
 
     // MARK: - PrefetchCoordinator Concurrency Profile
@@ -313,5 +340,42 @@ struct StorageVolumeProfileTests {
         _ = await task.result
         let finalCount = await state.count
         #expect(finalCount == 20)
+    }
+
+    @Test("DirectoryListingCache enforces LRU directory and total URL caps and clears cleanly")
+    func directoryListingCacheLRUAndClear() {
+        let cache = DirectoryListingCache(maxDirectories: 2, maxTotalURLs: 5)
+        let dir1 = URL(fileURLWithPath: "/tmp/lru_dir1_\(UUID().uuidString)")
+        let dir2 = URL(fileURLWithPath: "/tmp/lru_dir2_\(UUID().uuidString)")
+        let dir3 = URL(fileURLWithPath: "/tmp/lru_dir3_\(UUID().uuidString)")
+
+        cache.setContents([dir1.appendingPathComponent("a.jpg"), dir1.appendingPathComponent("b.jpg")], for: dir1)
+        cache.setContents([dir2.appendingPathComponent("c.jpg"), dir2.appendingPathComponent("d.jpg")], for: dir2)
+        #expect(cache.cachedDirectoryCount == 2)
+        #expect(cache.cachedTotalURLCount == 4)
+
+        // Touch dir1 so dir2 becomes LRU victim
+        #expect(cache.findFile(named: "a.jpg", in: dir1) != nil)
+
+        // Adding dir3 (2 URLs) exceeds both maxDirectories (2) and maxTotalURLs (5), evicting dir2
+        cache.setContents([dir3.appendingPathComponent("e.jpg"), dir3.appendingPathComponent("f.jpg")], for: dir3)
+        #expect(cache.cachedDirectoryCount == 2)
+        #expect(cache.cachedTotalURLCount == 4)
+        #expect(cache.contents(for: dir2) == nil)
+        #expect(cache.contents(for: dir1) != nil)
+        #expect(cache.contents(for: dir3) != nil)
+
+        // Fill up to maxTotalURLs (5) on dir3 (making dir1 the LRU directory), then insertURL into dir3
+        cache.insertURL(dir3.appendingPathComponent("g.jpg"), for: dir3)
+        #expect(cache.cachedTotalURLCount == 5)
+        cache.insertURL(dir3.appendingPathComponent("h.jpg"), for: dir3)
+        #expect(cache.contents(for: dir1) == nil)
+        #expect(cache.cachedDirectoryCount == 1)
+        #expect(cache.cachedTotalURLCount == 4)
+        #expect(cache.findFile(named: "h.jpg", in: dir3) != nil)
+
+        cache.clear()
+        #expect(cache.cachedDirectoryCount == 0)
+        #expect(cache.cachedTotalURLCount == 0)
     }
 }

@@ -75,11 +75,13 @@ public nonisolated enum BlockingIOExecutor {
                         continuation.resume(throwing: CancellationError())
                         return
                     }
-                    do {
-                        let result = try work()
-                        continuation.resume(returning: result)
-                    } catch {
-                        continuation.resume(throwing: error)
+                    autoreleasepool {
+                        do {
+                            let result = try work()
+                            continuation.resume(returning: result)
+                        } catch {
+                            continuation.resume(throwing: error)
+                        }
                     }
                 }
             }
@@ -97,8 +99,10 @@ public nonisolated enum BlockingIOExecutor {
         let targetQueue = queue(for: qos)
         return await withCheckedContinuation { continuation in
             targetQueue.addOperation {
-                let result = work()
-                continuation.resume(returning: result)
+                autoreleasepool {
+                    let result = work()
+                    continuation.resume(returning: result)
+                }
             }
         }
     }
@@ -121,8 +125,10 @@ public nonisolated enum BlockingIOExecutor {
                         continuation.resume(returning: nil)
                         return
                     }
-                    let result = work { cancelled.withLock { $0 } }
-                    continuation.resume(returning: cancelled.withLock({ $0 }) ? nil : result)
+                    autoreleasepool {
+                        let result = work { cancelled.withLock { $0 } }
+                        continuation.resume(returning: cancelled.withLock({ $0 }) ? nil : result)
+                    }
                 }
             }
         } onCancel: {

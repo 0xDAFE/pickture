@@ -17,36 +17,49 @@ actor ImageDecoderActor {
 
     /// Decompresses an image from raw data off `@MainActor`, respecting cooperative cancellation.
     ///
+    /// Marked `@concurrent nonisolated` so parallel callers do not serialize behind the actor's
+    /// mailbox or retain compressed `Data` buffers in queued suspensions.
+    ///
     /// - Parameter data: Encoded image data (JPEG, HEIC, PNG, etc.).
     /// - Returns: The decompressed `CGImage`, or `nil` if decoding failed or the task was cancelled.
-    func decode(from data: Data) -> CGImage? {
+    @concurrent
+    nonisolated func decode(from data: Data) async -> CGImage? {
         guard !Task.isCancelled else { return nil }
 
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-              CGImageSourceGetCount(source) > 0 else {
-            return nil
+        return autoreleasepool {
+            let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+            guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary),
+                  CGImageSourceGetCount(source) > 0 else {
+                return nil
+            }
+
+            guard !Task.isCancelled else { return nil }
+
+            let options: [CFString: Any] = [
+                kCGImageSourceShouldCache: false,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true
+            ]
+
+            let image: CGImage?
+            if let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+                image = thumbnail
+            } else if !Task.isCancelled {
+                let fallbackOptions: [CFString: Any] = [
+                    kCGImageSourceShouldCache: false,
+                    kCGImageSourceShouldCacheImmediately: true
+                ]
+                image = CGImageSourceCreateImageAtIndex(source, 0, fallbackOptions as CFDictionary)
+            } else {
+                image = nil
+            }
+
+            guard !Task.isCancelled, let decodedImage = image else {
+                return nil
+            }
+
+            return decodedImage
         }
-
-        guard !Task.isCancelled else { return nil }
-
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true
-        ]
-
-        let image: CGImage?
-        if let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
-            image = thumbnail
-        } else if !Task.isCancelled {
-            image = CGImageSourceCreateImageAtIndex(source, 0, nil)
-        } else {
-            image = nil
-        }
-
-        guard !Task.isCancelled, let decodedImage = image else {
-            return nil
-        }
-
-        return decodedImage
     }
 }

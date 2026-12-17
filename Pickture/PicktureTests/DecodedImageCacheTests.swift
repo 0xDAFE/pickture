@@ -1,4 +1,5 @@
 import CoreGraphics
+import os
 import Testing
 @testable import Pickture
 
@@ -70,5 +71,59 @@ struct DecodedImageCacheTests {
         // Adding img3 should trigger eviction under NSCache cost limit
         cache.setImage(img3, forKey: "key3")
         #expect(cache.image(forKey: "key3") != nil)
+    }
+
+    @Test("DecodedImageCache scales default budget to physical RAM and honors explicit overrides")
+    func scalesBudgetToDeviceRAMAndPreservesOverrides() {
+        let fourGB: UInt64 = 4 * 1024 * 1024 * 1024
+        let sixteenGB: UInt64 = 16 * 1024 * 1024 * 1024
+
+        let budget4GB = DecodedImageCache.recommendedMemoryBudgetBytes(physicalMemoryBytes: fourGB)
+        let budget16GB = DecodedImageCache.recommendedMemoryBudgetBytes(physicalMemoryBytes: sixteenGB)
+
+        #expect(budget4GB >= 96 * 1024 * 1024)
+        #expect(budget16GB <= 512 * 1024 * 1024)
+        #expect(budget4GB <= budget16GB)
+
+        let explicitBudget = 8 * 1024 * 1024
+        let customCache = DecodedImageCache(totalCostLimitBytes: explicitBudget, countLimit: 12)
+        #expect(customCache.totalCostLimitBytes == explicitBudget)
+        #expect(customCache.countLimit == 12)
+    }
+
+    @Test("DecodedImageCache purges both thumbnail and preview tiers on memory pressure")
+    func purgesBothTiersOnMemoryPressure() {
+        let cache = DecodedImageCache(totalCostLimitBytes: 128 * 1024 * 1024, countLimit: 50)
+        let thumb = makeTestCGImage(width: 120, height: 120)
+        let preview = makeTestCGImage(width: 800, height: 600)
+
+        cache.setImage(thumb, forKey: "item1#preferRaster#360")
+        cache.setImage(preview, forKey: "item1#preview#preferRaster#2048")
+        #expect(cache.image(forKey: "item1#preferRaster#360") != nil)
+        #expect(cache.image(forKey: "item1#preview#preferRaster#2048") != nil)
+
+        cache.handleMemoryPressure()
+
+        #expect(cache.image(forKey: "item1#preferRaster#360") == nil)
+        #expect(cache.image(forKey: "item1#preview#preferRaster#2048") == nil)
+    }
+
+    @Test("Full-RAW eviction observer fires when a #fullraw# preview is evicted")
+    func fullRAWEvictionObserverFiresOnRemoval() async throws {
+        let cache = DecodedImageCache(totalCostLimitBytes: 128 * 1024 * 1024, countLimit: 50)
+        let image = makeTestCGImage(width: 600, height: 600)
+        let fullRAWKey = "item-fullraw#fullraw#preferRAW"
+
+        let evictedKeys = OSAllocatedUnfairLock<[String]>(initialState: [])
+        let token = cache.addFullRAWEvictionObserver { key in
+            evictedKeys.withLock { $0.append(key) }
+        }
+        defer { cache.removeFullRAWEvictionObserver(token) }
+
+        cache.setImage(image, forKey: fullRAWKey)
+        cache.removeImage(forKey: fullRAWKey)
+
+        let recorded = evictedKeys.withLock { $0 }
+        #expect(recorded == [fullRAWKey])
     }
 }

@@ -1,8 +1,12 @@
 import AVKit
 import CoreGraphics
+import Foundation
 import SwiftUI
 #if canImport(AppKit)
 import AppKit
+#endif
+#if canImport(UIKit)
+import UIKit
 #endif
 
 struct FilmstripView: View {
@@ -114,11 +118,8 @@ private struct FilmstripConflictBannerView: View {
 private struct FilmstripMainCanvasSection: View {
     let session: CullingSession
 
-    @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
-
-    @State private var curationFeedbackCounter = 0
 
     private var isCompactWidth: Bool {
         horizontalSizeClass == .compact
@@ -134,7 +135,6 @@ private struct FilmstripMainCanvasSection: View {
 
     var body: some View {
         canvasWithOptionalFooter
-            .sensoryFeedback(.selection, trigger: curationFeedbackCounter)
     }
 
     @ViewBuilder
@@ -146,7 +146,12 @@ private struct FilmstripMainCanvasSection: View {
 
             if usesDedicatedCurationFooter, let currentItem = session.selectedItem {
                 Divider()
-                compactCurationFooterBar(for: currentItem)
+                FilmstripCurationBarView(
+                    item: currentItem,
+                    session: session,
+                    isCompactLayout: true,
+                    isCompactHeight: isCompactHeight
+                )
             }
         }
         .background(Color.black.opacity(0.92), ignoresSafeAreaEdges: [.leading, .bottom])
@@ -163,17 +168,15 @@ private struct FilmstripMainCanvasSection: View {
                 ZStack {
                     Color.black.opacity(0.92)
 
-                    if currentItem.kind == .video {
-                        FilmstripVideoCanvasView(url: currentItem.primaryFile.url, item: currentItem, session: session)
-                            .id(currentItem.id)
-                    } else {
-                        FilmstripImageCanvasView(item: currentItem, session: session)
-                            .id(currentItem.id)
-                    }
+                    FilmstripActiveMediaCanvas(item: currentItem, session: session)
 
                     // BorderTapNavigation Edge Tap Zones (applies across both image and video)
                     if session.isBorderTapNavigationEnabled {
-                        borderTapOverlay(zoneWidth: zoneWidth)
+                        FilmstripBorderTapOverlayView(
+                            session: session,
+                            zoneWidth: zoneWidth,
+                            isCompactHeight: isCompactHeight
+                        )
                     }
 
                     // Top overlay info badge & Bottom floating curation controls
@@ -204,9 +207,14 @@ private struct FilmstripMainCanvasSection: View {
                         Spacer()
 
                         if !usesDedicatedCurationFooter {
-                            floatingCurationBar(for: currentItem)
-                                .padding(.horizontal, 12)
-                                .padding(.bottom, 12)
+                            FilmstripCurationBarView(
+                                item: currentItem,
+                                session: session,
+                                isCompactLayout: false,
+                                isCompactHeight: isCompactHeight
+                            )
+                            .padding(.horizontal, 12)
+                            .padding(.bottom, 12)
                         }
                     }
                 }
@@ -219,8 +227,29 @@ private struct FilmstripMainCanvasSection: View {
             )
         }
     }
+}
 
-    private func borderTapOverlay(zoneWidth: CGFloat) -> some View {
+private struct FilmstripActiveMediaCanvas: View {
+    let item: MediaItem
+    let session: CullingSession
+
+    var body: some View {
+        if item.kind == .video {
+            FilmstripVideoCanvasView(url: item.primaryFile.url, item: item, session: session)
+                .id(item.id)
+        } else {
+            FilmstripImageCanvasView(item: item, session: session)
+                .id(item.id)
+        }
+    }
+}
+
+private struct FilmstripBorderTapOverlayView: View {
+    let session: CullingSession
+    let zoneWidth: CGFloat
+    let isCompactHeight: Bool
+
+    var body: some View {
         HStack {
             Button {
                 session.selectPreviousItem()
@@ -273,6 +302,27 @@ private struct FilmstripMainCanvasSection: View {
             .accessibilityHint("Navigates to the next item")
         }
         .padding(.vertical, isCompactHeight ? 44 : 72)
+    }
+}
+
+private struct FilmstripCurationBarView: View {
+    let item: MediaItem
+    let session: CullingSession
+    let isCompactLayout: Bool
+    let isCompactHeight: Bool
+
+    @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
+    @State private var curationFeedbackCounter = 0
+
+    var body: some View {
+        Group {
+            if isCompactLayout {
+                compactCurationFooterBar(for: item)
+            } else {
+                floatingCurationBar(for: item)
+            }
+        }
+        .sensoryFeedback(.selection, trigger: curationFeedbackCounter)
     }
 
     // MARK: - Floating Curation Bar
@@ -603,7 +653,11 @@ private struct FilmstripThumbnailStripSection: View {
                 if isHorizontal {
                     LazyHStack(spacing: 8) {
                         ForEach(session.visibleItems) { item in
-                            thumbnailItemView(for: item, position: .bottom)
+                            FilmstripThumbnailCellContainerView(
+                                item: item,
+                                session: session,
+                                dockPosition: .bottom
+                            )
                         }
                     }
                     .padding(.horizontal, 12)
@@ -611,8 +665,12 @@ private struct FilmstripThumbnailStripSection: View {
                 } else {
                     LazyVStack(spacing: 8) {
                         ForEach(session.visibleItems) { item in
-                            thumbnailItemView(for: item, position: .right)
-                                .frame(maxWidth: .infinity)
+                            FilmstripThumbnailCellContainerView(
+                                item: item,
+                                session: session,
+                                dockPosition: .right
+                            )
+                            .frame(maxWidth: .infinity)
                         }
                     }
                     .padding(.vertical, 12)
@@ -620,34 +678,34 @@ private struct FilmstripThumbnailStripSection: View {
                 }
             }
             .scrollIndicators(.visible, axes: axis)
-            .onChange(of: session.selectedItemID) { _, newID in
-                if let newID {
-                    if reduceMotion {
-                        proxy.scrollTo(newID, anchor: .center)
-                    } else {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            proxy.scrollTo(newID, anchor: .center)
-                        }
-                    }
-                }
+            .background {
+                FilmstripScrollSyncView(session: session, proxy: proxy, reduceMotion: reduceMotion)
             }
         }
     }
+}
 
-    private func thumbnailItemView(for item: MediaItem, position: FilmstripDockPosition) -> some View {
+private struct FilmstripThumbnailCellContainerView: View {
+    let item: MediaItem
+    let session: CullingSession
+    let dockPosition: FilmstripDockPosition
+
+    var body: some View {
         FilmstripThumbnailCell(
             item: item,
             curation: session.curationMetadata(for: item),
             syncState: session.syncState(for: item),
             isSelected: session.selectedItemID == item.id,
-            dockPosition: position,
+            dockPosition: dockPosition,
             previewSource: session.previewSource,
             cacheGeneration: session.cacheGeneration,
-            cachedThumbnail: session.inMemoryThumbnailImage(for: item, maxPixelSize: 360),
             aspectRatio: session.thumbnailAspectRatio(for: item),
             needsHydration: session.needsHydration(for: item),
             onSelect: {
                 session.selectItemDirectly(id: item.id)
+            },
+            cachedThumbnailProvider: { [session, item] in
+                session.inMemoryThumbnailImage(for: item, maxPixelSize: 360)
             },
             loadThumbnail: { [session, item] in
                 await session.loadThumbnailImage(for: item, maxPixelSize: 360)
@@ -660,7 +718,27 @@ private struct FilmstripThumbnailStripSection: View {
             }
         )
         .equatable()
-        .id(item.id)
+    }
+}
+
+private struct FilmstripScrollSyncView: View {
+    let session: CullingSession
+    let proxy: ScrollViewProxy
+    let reduceMotion: Bool
+
+    var body: some View {
+        Color.clear
+            .onChange(of: session.selectedItemID) { _, newID in
+                if let newID {
+                    if reduceMotion {
+                        proxy.scrollTo(newID, anchor: .center)
+                    } else {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            proxy.scrollTo(newID, anchor: .center)
+                        }
+                    }
+                }
+            }
     }
 }
 
@@ -1166,6 +1244,8 @@ struct FilmstripImageCanvasView: View {
     @State private var dragOffset: CGSize = .zero
     @State private var swipeTranslation: CGFloat = 0.0
     @State private var isLoading = false
+    @State private var memoryPurgeGeneration = 0
+    @State private var isCanvasVisible = false
 
     var currentZoomScale: CGFloat { zoomScale }
 
@@ -1279,19 +1359,12 @@ struct FilmstripImageCanvasView: View {
         }
     }
 
-    private var accessibilityCurationSummary: String {
-        let curation = session.curationMetadata(for: item)
-        let syncState = session.syncState(for: item)
-        return item.accessibilitySummary(curation: curation, syncState: syncState)
-    }
-
     var body: some View {
         GeometryReader { geo in
             let isSwipeCullingActive = session.isSwipeModeEnabled && effectiveScale <= 1.0
             let isSwipeNavActive = !session.isSwipeModeEnabled && effectiveScale <= 1.0
             let resolvedImage = displayedImage
             let currentPan = activePanOffset(in: geo.size, image: resolvedImage)
-            let repState = session.previewRepresentation(for: item)
             let tiltAngle: Angle = (isSwipeCullingActive && !reduceMotion)
                 ? Angle.degrees(Double(min(12.0, max(-12.0, swipeTranslation / 25.0))))
                 : .zero
@@ -1322,9 +1395,7 @@ struct FilmstripImageCanvasView: View {
                     FilmstripImageAccessibilityModifier(
                         item: item,
                         session: session,
-                        repTitle: repState.titleText,
                         effectiveScale: effectiveScale,
-                        curationSummary: accessibilityCurationSummary,
                         onToggleZoom: {
                             handleDoubleTap(at: CGPoint(x: geo.size.width / 2, y: geo.size.height / 2), in: geo.size)
                         }
@@ -1348,9 +1419,23 @@ struct FilmstripImageCanvasView: View {
                     }
                 }
                 .onAppear {
+                    isCanvasVisible = true
                     restoreInitialZoomLockPan(in: geo.size)
                 }
-                .task(id: "\(item.id)-\(session.previewSource.rawValue)-\(session.cacheGeneration)") {
+                .onDisappear {
+                    isCanvasVisible = false
+                    previewImage = nil
+                }
+                .modifier(
+                    TransientImageLifecycleModifier(
+                        isVisible: isCanvasVisible,
+                        isLoading: isLoading,
+                        hasImage: previewImage != nil,
+                        onClear: { previewImage = nil },
+                        onReload: { memoryPurgeGeneration &+= 1 }
+                    )
+                )
+                .task(id: "\(item.id)-\(session.previewSource.rawValue)-\(session.cacheGeneration)-\(memoryPurgeGeneration)") {
                     await loadPreviewTask(in: geo.size)
                 }
         }
@@ -1471,6 +1556,7 @@ struct FilmstripImageCanvasView: View {
             updatePanOffsetForDecodedImage(inMemory, in: containerSize)
             return
         }
+        previewImage = nil
         isLoading = true
         defer { isLoading = false }
         let decoded = await session.loadPreviewImage(for: item, maxPixelSize: 2048)
@@ -1486,12 +1572,15 @@ struct FilmstripImageCanvasView: View {
 private struct FilmstripImageAccessibilityModifier: ViewModifier {
     let item: MediaItem
     let session: CullingSession
-    let repTitle: String
     let effectiveScale: CGFloat
-    let curationSummary: String
     let onToggleZoom: () -> Void
 
     func body(content: Content) -> some View {
+        let repTitle = session.previewRepresentation(for: item).titleText
+        let curation = session.curationMetadata(for: item)
+        let syncState = session.syncState(for: item)
+        let curationSummary = item.accessibilitySummary(curation: curation, syncState: syncState)
+
         content
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("\(item.displayFileName), \(repTitle)")
@@ -1519,12 +1608,6 @@ struct FilmstripVideoCanvasView: View {
     @State private var player: AVPlayer?
     @State private var swipeTranslation: CGFloat = 0.0
     @State private var pinchScale: CGFloat = 1.0
-
-    private var accessibilityCurationSummary: String {
-        let curation = session.curationMetadata(for: item)
-        let syncState = session.syncState(for: item)
-        return item.accessibilitySummary(curation: curation, syncState: syncState)
-    }
 
     var body: some View {
         GeometryReader { geo in
@@ -1557,9 +1640,7 @@ struct FilmstripVideoCanvasView: View {
                     pinchScale: $pinchScale
                 )
             )
-            .accessibilityElement(children: .contain)
-            .accessibilityLabel("\(item.displayFileName), Video")
-            .accessibilityValue(accessibilityCurationSummary)
+            .modifier(FilmstripVideoAccessibilityModifier(item: item, session: session))
             .modifier(FilmstripPreviewAccessibilityActionsModifier(item: item, session: session))
             .onAppear {
                 player = AVPlayer(url: url)
@@ -1571,9 +1652,26 @@ struct FilmstripVideoCanvasView: View {
             }
             .onDisappear {
                 player?.pause()
+                player?.replaceCurrentItem(with: nil)
                 player = nil
             }
         }
+    }
+}
+
+private struct FilmstripVideoAccessibilityModifier: ViewModifier {
+    let item: MediaItem
+    let session: CullingSession
+
+    func body(content: Content) -> some View {
+        let curation = session.curationMetadata(for: item)
+        let syncState = session.syncState(for: item)
+        let summary = item.accessibilitySummary(curation: curation, syncState: syncState)
+
+        content
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("\(item.displayFileName), Video")
+            .accessibilityValue(summary)
     }
 }
 
@@ -1587,23 +1685,29 @@ struct FilmstripThumbnailCell: View, Equatable {
     var dockPosition: FilmstripDockPosition = .bottom
     var previewSource: PreviewSource = .preferRaster
     var cacheGeneration: Int = 0
-    var cachedThumbnail: CGImage? = nil
     var aspectRatio: CGFloat? = nil
     var needsHydration: Bool? = nil
     var onSelect: (() -> Void)? = nil
+    var cachedThumbnailProvider: (() -> CGImage?)? = nil
     var loadThumbnail: (() async -> CGImage?)? = nil
     var onThumbnailLoaded: ((CGImage) -> Void)? = nil
     var hydrateMetadata: (() async -> Void)? = nil
 
     @State private var thumbnail: CGImage?
+    @State private var memoryPurgeGeneration = 0
+    @State private var isCellVisible = false
     @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
 
     var thumbnailTaskKey: String {
         "\(item.id)-\(previewSource.rawValue)-\(cacheGeneration)"
     }
 
+    private var thumbnailLoadTaskID: String {
+        "\(thumbnailTaskKey)-\(memoryPurgeGeneration)"
+    }
+
     private var displayedImage: CGImage? {
-        thumbnail ?? cachedThumbnail
+        thumbnail
     }
 
     private var shouldHydrate: Bool {
@@ -1772,7 +1876,15 @@ struct FilmstripThumbnailCell: View, Equatable {
         .accessibilityElement(children: .combine)
         .accessibilityLabel(item.accessibilitySummary(curation: curation, syncState: syncState))
         .accessibilityAddTraits(isSelected ? .isSelected : [])
-        .task(id: thumbnailTaskKey) {
+        .task(id: thumbnailLoadTaskID) {
+            if let cached = cachedThumbnailProvider?() {
+                thumbnail = cached
+                if aspectRatio == nil {
+                    onThumbnailLoaded?(cached)
+                }
+                return
+            }
+            thumbnail = nil
             guard let loadThumbnail else { return }
             if let decoded = await loadThumbnail() {
                 if !Task.isCancelled {
@@ -1790,9 +1902,25 @@ struct FilmstripThumbnailCell: View, Equatable {
                 await hydrateMetadata?()
             }
         }
+        .onAppear {
+            isCellVisible = true
+            if thumbnail == nil, let cached = cachedThumbnailProvider?() {
+                thumbnail = cached
+            }
+        }
         .onDisappear {
+            isCellVisible = false
             thumbnail = nil
         }
+        .modifier(
+            TransientImageLifecycleModifier(
+                isVisible: isCellVisible,
+                isLoading: false,
+                hasImage: thumbnail != nil,
+                onClear: { thumbnail = nil },
+                onReload: { memoryPurgeGeneration &+= 1 }
+            )
+        )
     }
 
     @ViewBuilder
@@ -1837,7 +1965,6 @@ extension FilmstripThumbnailCell {
         lhs.previewSource == rhs.previewSource &&
         lhs.cacheGeneration == rhs.cacheGeneration &&
         lhs.aspectRatio == rhs.aspectRatio &&
-        lhs.needsHydration == rhs.needsHydration &&
-        lhs.cachedThumbnail === rhs.cachedThumbnail
+        lhs.needsHydration == rhs.needsHydration
     }
 }

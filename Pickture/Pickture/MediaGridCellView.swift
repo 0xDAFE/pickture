@@ -1,4 +1,5 @@
 import CoreGraphics
+import Foundation
 import SwiftUI
 
 struct MediaGridCellView: View, Equatable {
@@ -9,7 +10,6 @@ struct MediaGridCellView: View, Equatable {
     var isRecursiveMode: Bool = false
     var previewSource: PreviewSource = .preferRaster
     var cacheGeneration: Int = 0
-    var cachedThumbnail: CGImage? = nil
     var aspectRatio: CGFloat? = nil
     var metadataDeckHeight: CGFloat = CullingLayoutCalculator.defaultGridMetadataDeckHeight
     var needsHydration: Bool? = nil
@@ -17,6 +17,7 @@ struct MediaGridCellView: View, Equatable {
     var onDoubleClick: (() -> Void)? = nil
     var onResolveConflict: (() -> Void)? = nil
     var onCurationAction: ((CurationAction) -> Void)? = nil
+    var cachedThumbnailProvider: (() -> CGImage?)? = nil
     var loadThumbnail: (() async -> CGImage?)? = nil
     var onThumbnailLoaded: ((CGImage) -> Void)? = nil
     var hydrateMetadata: (() async -> Void)? = nil
@@ -24,6 +25,8 @@ struct MediaGridCellView: View, Equatable {
     @State private var thumbnailImage: CGImage?
     @State private var isLoadingThumbnail = false
     @State private var isHovered = false
+    @State private var memoryPurgeGeneration = 0
+    @State private var isCellVisible = false
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -33,8 +36,12 @@ struct MediaGridCellView: View, Equatable {
         "\(item.id)-\(previewSource.rawValue)-\(cacheGeneration)"
     }
 
+    private var thumbnailLoadTaskID: String {
+        "\(thumbnailTaskKey)-\(memoryPurgeGeneration)"
+    }
+
     private var displayedThumbnail: CGImage? {
-        thumbnailImage ?? cachedThumbnail
+        thumbnailImage
     }
 
     private var shouldHydrate: Bool {
@@ -113,7 +120,7 @@ struct MediaGridCellView: View, Equatable {
                     onCurationAction: onCurationAction
                 )
             )
-            .task(id: thumbnailTaskKey) {
+            .task(id: thumbnailLoadTaskID) {
                 await runThumbnailLoadTask()
             }
             .task(id: shouldHydrate) {
@@ -121,9 +128,25 @@ struct MediaGridCellView: View, Equatable {
                     await hydrateMetadata?()
                 }
             }
+            .onAppear {
+                isCellVisible = true
+                if thumbnailImage == nil, let cached = cachedThumbnailProvider?() {
+                    thumbnailImage = cached
+                }
+            }
             .onDisappear {
+                isCellVisible = false
                 thumbnailImage = nil
             }
+            .modifier(
+                TransientImageLifecycleModifier(
+                    isVisible: isCellVisible,
+                    isLoading: isLoadingThumbnail,
+                    hasImage: thumbnailImage != nil,
+                    onClear: { thumbnailImage = nil },
+                    onReload: { memoryPurgeGeneration &+= 1 }
+                )
+            )
     }
 
     private func handlePrimarySelection() {
@@ -169,6 +192,14 @@ struct MediaGridCellView: View, Equatable {
     }
 
     private func runThumbnailLoadTask() async {
+        if let cached = cachedThumbnailProvider?() {
+            thumbnailImage = cached
+            if aspectRatio == nil {
+                onThumbnailLoaded?(cached)
+            }
+            return
+        }
+        thumbnailImage = nil
         guard let loadThumbnail else { return }
         isLoadingThumbnail = true
         defer { isLoadingThumbnail = false }
@@ -650,7 +681,6 @@ extension MediaGridCellView {
         lhs.cacheGeneration == rhs.cacheGeneration &&
         lhs.aspectRatio == rhs.aspectRatio &&
         lhs.metadataDeckHeight == rhs.metadataDeckHeight &&
-        lhs.needsHydration == rhs.needsHydration &&
-        lhs.cachedThumbnail === rhs.cachedThumbnail
+        lhs.needsHydration == rhs.needsHydration
     }
 }

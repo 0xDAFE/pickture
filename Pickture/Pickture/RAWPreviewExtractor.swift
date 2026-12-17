@@ -25,6 +25,7 @@ public nonisolated enum RAWPreviewExtractor {
     public static let tiffInitialBufferSize = 131_072 // 128 KB upfront buffer
     public static let cr3InitialBufferSize = 131_072  // 128 KB upfront buffer
     public static let rafInitialBufferSize = 160      // 160 bytes upfront buffer
+    public static let maxEmbeddedPreviewByteLength = 64 * 1024 * 1024 // 64 MB safety cap
 
     private enum ProbeOutcome {
         case extracted(RAWPreviewExtraction)
@@ -123,7 +124,14 @@ public nonisolated enum RAWPreviewExtractor {
             ptr.loadUnaligned(fromByteOffset: 88, as: UInt32.self).bigEndian
         }
 
-        guard offset > 0, length > 1024 else { return .matchedFormatNoPreview }
+        let size = fileSize(for: url, handle: handle)
+        guard offset >= 92,
+              length > 1024,
+              UInt64(length) <= UInt64(maxEmbeddedPreviewByteLength),
+              UInt64(offset) <= size,
+              UInt64(length) <= size - UInt64(offset) else {
+            return .matchedFormatNoPreview
+        }
 
         do {
             try handle.seek(toOffset: UInt64(offset))
@@ -184,9 +192,16 @@ public nonisolated enum RAWPreviewExtractor {
             let boxSize = chunk.withUnsafeBytes { ptr in
                 ptr.loadUnaligned(fromByteOffset: boxStart, as: UInt32.self).bigEndian
             }
+            let size = fileSize(for: url, handle: handle)
             if boxSize > 24 {
                 let jpegOffset = UInt64(boxStart + 24)
-                let jpegLength = Int(boxSize - 24)
+                let jpegLength64 = UInt64(boxSize - 24)
+                guard jpegLength64 <= UInt64(maxEmbeddedPreviewByteLength),
+                      jpegOffset <= size,
+                      jpegLength64 <= size - jpegOffset else {
+                    return .matchedFormatNoPreview
+                }
+                let jpegLength = Int(jpegLength64)
                 do {
                     try handle.seek(toOffset: jpegOffset)
                     guard !isCancelled() else { return .matchedFormatNoPreview }
@@ -254,6 +269,31 @@ public nonisolated enum RAWPreviewExtractor {
 
         let preferSmallestSufficient = maxPixelSize < 1024
 
+        enum CandidateStep {
+            case extracted(RAWPreviewExtraction)
+            case cancelled
+            case next
+        }
+
+        func processCandidate(
+            _ cand: (offset: UInt32, length: UInt32),
+            onPayload: (Data) -> CandidateStep
+        ) -> CandidateStep {
+            autoreleasepool {
+                guard !isCancelled() else { return .cancelled }
+                guard let data = readValidatedJPEGPayload(
+                    offset: UInt64(cand.offset),
+                    length: UInt64(cand.length),
+                    fileSize: size,
+                    reader: reader
+                ) else {
+                    return .next
+                }
+                guard !isCancelled() else { return .cancelled }
+                return onPayload(data)
+            }
+        }
+
         if preferSmallestSufficient {
             // For grid/filmstrip thumbnails (< 1024px), scan candidates ascending by byte length
             // and pick the smallest embedded JPEG whose dimensions satisfy maxPixelSize,
@@ -262,20 +302,21 @@ public nonisolated enum RAWPreviewExtractor {
             var bestSubTargetData: Data? = nil
 
             for cand in ascendingCandidates {
-                guard !isCancelled() else { return .matchedFormatNoPreview }
-                guard UInt64(cand.offset) + UInt64(cand.length) <= size else { continue }
-                guard let data = reader.readPayload(at: UInt64(cand.offset), length: Int(cand.length)),
-                      data.count >= 4 else { continue }
-                guard data[0] == 0xFF && data[1] == 0xD8 else { continue }
-                guard !isCancelled() else { return .matchedFormatNoPreview }
-
-                let maxDim = jpegPixelMaxDimension(data: data) ?? 0
-                if maxDim >= maxPixelSize {
-                    if let result = decodeJPEG(data: data, maxPixelSize: maxPixelSize, fallbackOrientation: parseResult.orientation) {
-                        return .extracted(RAWPreviewExtraction(cgImage: result.cgImage, jpegData: result.jpegData))
+                let step = processCandidate(cand) { data in
+                    let maxDim = jpegPixelMaxDimension(data: data) ?? 0
+                    if maxDim >= maxPixelSize {
+                        if let result = decodeJPEG(data: data, maxPixelSize: maxPixelSize, fallbackOrientation: parseResult.orientation) {
+                            return .extracted(RAWPreviewExtraction(cgImage: result.cgImage, jpegData: result.jpegData))
+                        }
+                    } else {
+                        bestSubTargetData = data
                     }
-                } else {
-                    bestSubTargetData = data
+                    return .next
+                }
+                switch step {
+                case .extracted(let extraction): return .extracted(extraction)
+                case .cancelled: return .matchedFormatNoPreview
+                case .next: break
                 }
             }
 
@@ -287,20 +328,41 @@ public nonisolated enum RAWPreviewExtractor {
             // For full-size previews (>= 1024px), sort descending by byte length (largest preview first)
             let descendingCandidates = parseResult.candidates.sorted { $0.length > $1.length }
             for cand in descendingCandidates {
-                guard !isCancelled() else { return .matchedFormatNoPreview }
-                guard UInt64(cand.offset) + UInt64(cand.length) <= size else { continue }
-                guard let data = reader.readPayload(at: UInt64(cand.offset), length: Int(cand.length)),
-                      data.count >= 4 else { continue }
-                guard data[0] == 0xFF && data[1] == 0xD8 else { continue }
-                guard !isCancelled() else { return .matchedFormatNoPreview }
-
-                if let result = decodeJPEG(data: data, maxPixelSize: maxPixelSize, fallbackOrientation: parseResult.orientation) {
-                    return .extracted(RAWPreviewExtraction(cgImage: result.cgImage, jpegData: result.jpegData))
+                let step = processCandidate(cand) { data in
+                    if let result = decodeJPEG(data: data, maxPixelSize: maxPixelSize, fallbackOrientation: parseResult.orientation) {
+                        return .extracted(RAWPreviewExtraction(cgImage: result.cgImage, jpegData: result.jpegData))
+                    }
+                    return .next
+                }
+                switch step {
+                case .extracted(let extraction): return .extracted(extraction)
+                case .cancelled: return .matchedFormatNoPreview
+                case .next: break
                 }
             }
         }
 
         return .matchedFormatNoPreview
+    }
+
+    private static func readValidatedJPEGPayload(
+        offset: UInt64,
+        length: UInt64,
+        fileSize: UInt64,
+        reader: TIFFStreamReader
+    ) -> Data? {
+        guard length <= UInt64(maxEmbeddedPreviewByteLength),
+              offset <= fileSize,
+              length <= fileSize - offset else {
+            return nil
+        }
+        guard let data = reader.readPayload(at: offset, length: Int(length)),
+              data.count >= 4,
+              data[0] == 0xFF,
+              data[1] == 0xD8 else {
+            return nil
+        }
+        return data
     }
 
     internal static func parseTIFFHeader(
@@ -572,33 +634,37 @@ public nonisolated enum RAWPreviewExtractor {
     // MARK: - Helpers
 
     private static func jpegHasExplicitOrientation(data: Data) -> Bool {
-        let options = [kCGImageSourceShouldCache: false] as CFDictionary
-        guard let source = CGImageSourceCreateWithData(data as CFData, options),
-              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, options) as? [CFString: Any] else {
+        autoreleasepool {
+            let options = [kCGImageSourceShouldCache: false] as CFDictionary
+            guard let source = CGImageSourceCreateWithData(data as CFData, options),
+                  let props = CGImageSourceCopyPropertiesAtIndex(source, 0, options) as? [CFString: Any] else {
+                return false
+            }
+            if let num = props[kCGImagePropertyOrientation] as? NSNumber,
+               CGImagePropertyOrientation(rawValue: num.uint32Value) != nil {
+                return true
+            }
+            if let tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any],
+               let num = tiff[kCGImagePropertyTIFFOrientation] as? NSNumber,
+               CGImagePropertyOrientation(rawValue: num.uint32Value) != nil {
+                return true
+            }
             return false
         }
-        if let num = props[kCGImagePropertyOrientation] as? NSNumber,
-           CGImagePropertyOrientation(rawValue: num.uint32Value) != nil {
-            return true
-        }
-        if let tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any],
-           let num = tiff[kCGImagePropertyTIFFOrientation] as? NSNumber,
-           CGImagePropertyOrientation(rawValue: num.uint32Value) != nil {
-            return true
-        }
-        return false
     }
 
     private static func jpegPixelMaxDimension(data: Data) -> Int? {
-        let options = [kCGImageSourceShouldCache: false] as CFDictionary
-        guard let source = CGImageSourceCreateWithData(data as CFData, options),
-              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, options) as? [CFString: Any] else {
-            return nil
+        autoreleasepool {
+            let options = [kCGImageSourceShouldCache: false] as CFDictionary
+            guard let source = CGImageSourceCreateWithData(data as CFData, options),
+                  let props = CGImageSourceCopyPropertiesAtIndex(source, 0, options) as? [CFString: Any] else {
+                return nil
+            }
+            let width = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+            let height = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+            let maxDim = max(width, height)
+            return maxDim > 0 ? maxDim : nil
         }
-        let width = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
-        let height = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
-        let maxDim = max(width, height)
-        return maxDim > 0 ? maxDim : nil
     }
 
     private static func decodeJPEG(
@@ -606,44 +672,48 @@ public nonisolated enum RAWPreviewExtractor {
         maxPixelSize: Int,
         fallbackOrientation: CGImagePropertyOrientation? = nil
     ) -> (cgImage: CGImage, jpegData: Data)? {
-        let options: [CFString: Any] = [
-            kCGImageSourceShouldCache: false,
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
-        ]
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
-            return nil
-        }
-        guard let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
-            return nil
-        }
+        autoreleasepool {
+            let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+            let options: [CFString: Any] = [
+                kCGImageSourceShouldCache: false,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+            ]
+            guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions) else {
+                return nil
+            }
+            guard let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+                return nil
+            }
 
-        // Check if data had its own orientation
-        var hasOwnOrientation = false
-        if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-           let num = props[kCGImagePropertyOrientation] as? NSNumber,
-           let ori = CGImagePropertyOrientation(rawValue: num.uint32Value),
-           ori != .up {
-            hasOwnOrientation = true
-        }
+            // Check if data had its own orientation
+            var hasOwnOrientation = false
+            if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, sourceOptions) as? [CFString: Any],
+               let num = props[kCGImagePropertyOrientation] as? NSNumber,
+               let ori = CGImagePropertyOrientation(rawValue: num.uint32Value),
+               ori != .up {
+                hasOwnOrientation = true
+            }
 
-        let finalImage: CGImage
-        if !hasOwnOrientation, let fallbackOrientation, fallbackOrientation != .up {
-            finalImage = PreviewLoader.applyOrientation(cgImage: thumbnail, orientation: fallbackOrientation)
-        } else {
-            finalImage = thumbnail
-        }
+            let finalImage: CGImage
+            if !hasOwnOrientation, let fallbackOrientation, fallbackOrientation != .up {
+                finalImage = PreviewLoader.applyOrientation(cgImage: thumbnail, orientation: fallbackOrientation)
+            } else {
+                finalImage = thumbnail
+            }
 
-        let outJPEGData: Data
-        if !hasOwnOrientation, let fallbackOrientation, fallbackOrientation != .up {
-            outJPEGData = PreviewLoader.encodeToJPEG(cgImage: finalImage) ?? data
-        } else if maxPixelSize <= 1024 && data.count > 100_000 {
-            outJPEGData = PreviewLoader.encodeToJPEG(cgImage: finalImage) ?? data
-        } else {
-            outJPEGData = data
-        }
+            let outJPEGData: Data
+            if !hasOwnOrientation, let fallbackOrientation, fallbackOrientation != .up {
+                outJPEGData = PreviewLoader.encodeToJPEG(cgImage: finalImage) ?? data
+            } else if maxPixelSize <= 1024 && data.count > 100_000 {
+                outJPEGData = PreviewLoader.encodeToJPEG(cgImage: finalImage) ?? data
+            } else {
+                outJPEGData = data
+            }
 
-        return (cgImage: finalImage, jpegData: outJPEGData)
+            return (cgImage: finalImage, jpegData: outJPEGData)
+        }
     }
 }

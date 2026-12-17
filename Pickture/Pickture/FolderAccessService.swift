@@ -1,10 +1,11 @@
 import Foundation
+import os
 
 @MainActor
 final class FolderAccessService {
     private let recentFoldersFileURL: URL
     private let maxRecentFoldersCount = 15
-    private var activeSecurityScopedURL: URL?
+    private nonisolated let activeSecurityScopedURLBox = OSAllocatedUnfairLock<URL?>(initialState: nil)
     private var activeFolderURL: URL?
     private var accessGeneration: Int = 0
 
@@ -12,6 +13,15 @@ final class FolderAccessService {
         self.recentFoldersFileURL = storageRootURL
             .standardizedFileURL
             .appendingPathComponent("recent-folders.json")
+    }
+
+    deinit {
+        let scopedURL = activeSecurityScopedURLBox.withLock { current -> URL? in
+            let url = current
+            current = nil
+            return url
+        }
+        scopedURL?.stopAccessingSecurityScopedResource()
     }
 
     func loadRecentFolders() -> [RecentFolder] {
@@ -26,16 +36,21 @@ final class FolderAccessService {
         // Preserve the original security-scoped URL instance so its sandbox token is never stripped
         let didStartScope = url.startAccessingSecurityScopedResource()
         if didStartScope {
-            activeSecurityScopedURL = url
+            activeSecurityScopedURLBox.withLock { $0 = url }
         }
         activeFolderURL = url
 
-        let list = try Self.recordFolderEntry(
-            for: url,
-            recentFoldersFileURL: recentFoldersFileURL,
-            maxRecentFoldersCount: maxRecentFoldersCount
-        )
-        return (url, list)
+        do {
+            let list = try Self.recordFolderEntry(
+                for: url,
+                recentFoldersFileURL: recentFoldersFileURL,
+                maxRecentFoldersCount: maxRecentFoldersCount
+            )
+            return (url, list)
+        } catch {
+            stopAccessingCurrentFolder()
+            throw error
+        }
     }
 
     /// Asynchronously activates security-scoped access and persists the recent folder bookmark
@@ -49,7 +64,7 @@ final class FolderAccessService {
 
         let didStartScope = url.startAccessingSecurityScopedResource()
         if didStartScope {
-            activeSecurityScopedURL = url
+            activeSecurityScopedURLBox.withLock { $0 = url }
         }
         activeFolderURL = url
 
@@ -106,10 +121,12 @@ final class FolderAccessService {
 
     func stopAccessingCurrentFolder() {
         accessGeneration &+= 1
-        if let activeSecurityScopedURL {
-            activeSecurityScopedURL.stopAccessingSecurityScopedResource()
-            self.activeSecurityScopedURL = nil
+        let scopedURL = activeSecurityScopedURLBox.withLock { current -> URL? in
+            let url = current
+            current = nil
+            return url
         }
+        scopedURL?.stopAccessingSecurityScopedResource()
         self.activeFolderURL = nil
     }
 

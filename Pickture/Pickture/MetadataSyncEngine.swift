@@ -345,6 +345,12 @@ final class MetadataSyncEngine {
     private var backgroundHydrationTask: Task<Void, Never>? = nil
 
     @ObservationIgnored
+    private var backgroundHydrationTaskID: UUID? = nil
+
+    @ObservationIgnored
+    private(set) var backgroundHydrationTasks: [UUID: Task<Void, Never>] = [:]
+
+    @ObservationIgnored
     private var pendingStoreTask: Task<Void, Never>? = nil
 
     func enqueueStoreOperation(_ operation: @escaping @Sendable () async -> Void) {
@@ -971,7 +977,7 @@ final class MetadataSyncEngine {
             baseSnapshotByItemID.reserveCapacity(items.count)
         }
 
-        let persistedRecords = syncStore.allCachedRecords()
+        let persistedRecords = syncStore.cachedRecords(for: items.map(\.id))
         var dirIndexCache: [URL: [String: URL]?] = [:]
         var deletedSidecarUpdates: [(itemID: String, snapshot: BaseSnapshot, exif: ExifMetadata?)] = []
         let defaultMetadata = CurationMetadata()
@@ -1091,7 +1097,12 @@ final class MetadataSyncEngine {
         let outcome = await readSidecarData(for: item)
         guard !Task.isCancelled else { return nil }
 
-        let persisted = syncStore.cachedRecord(for: item.id)
+        let persisted: MetadataSyncRecord?
+        if let cached = syncStore.cachedRecord(for: item.id) {
+            persisted = cached
+        } else {
+            persisted = await syncStore.record(for: item.id)
+        }
 
         switch outcome {
         case .sidecar(let diskCuration, let diskExif, let diskDigest, let diskModDate):
@@ -1399,60 +1410,106 @@ final class MetadataSyncEngine {
         }
     }
 
+    private enum BackgroundHydrationStep: Sendable {
+        case hydrated(HydrationResult, needsPersist: Bool)
+        case skipped
+        case staleGeneration
+    }
+
+    @MainActor
+    private final class WeakEngineBox: Sendable {
+        weak var value: MetadataSyncEngine?
+
+        init(_ value: MetadataSyncEngine) {
+            self.value = value
+        }
+    }
+
     func startBackgroundSidecarHydration(for items: [MediaItem]? = nil) {
+        let taskID = UUID()
         let previousTask = backgroundHydrationTask
         let queue = self.hydrationQueue
         let store = self.syncStore
         let generation = self.sessionGeneration
+        let engineBox = WeakEngineBox(self)
 
-        backgroundHydrationTask = Task.detached(priority: .utility) { [weak self, queue, store, generation] in
+        let task = Task.detached(priority: .utility) { [engineBox, queue, store, generation] in
+            defer {
+                Task { @MainActor [engineBox] in
+                    guard let engine = engineBox.value else { return }
+                    engine.backgroundHydrationTasks.removeValue(forKey: taskID)
+                    if engine.backgroundHydrationTaskID == taskID {
+                        engine.backgroundHydrationTask = nil
+                        engine.backgroundHydrationTaskID = nil
+                    }
+                }
+            }
+
             _ = await previousTask?.value
-            guard !Task.isCancelled, let self else { return }
+            guard !Task.isCancelled else { return }
 
             let (workItems, maxWorkers) = await MainActor.run { () -> ([(item: MediaItem, existingExif: ExifMetadata?, localState: LocalItemSyncState?)], Int) in
-                guard self.sessionGeneration == generation else { return ([], 1) }
-                let all = self.resolvedItems(items)
+                guard let engine = engineBox.value, engine.sessionGeneration == generation else { return ([], 1) }
+                let all = engine.resolvedItems(items)
                 var dirIndexCache: [URL: [String: URL]?] = [:]
                 var prepared: [(item: MediaItem, existingExif: ExifMetadata?, localState: LocalItemSyncState?)] = []
                 prepared.reserveCapacity(all.count)
 
                 for item in all {
-                    if self.flushingItemIDs.contains(item.id) {
+                    if engine.flushingItemIDs.contains(item.id) {
                         continue
                     }
-                    let (_, confirmedNoSidecar) = self.resolveSidecarWithCache(for: item, dirIndexCache: &dirIndexCache)
+                    let (_, confirmedNoSidecar) = engine.resolveSidecarWithCache(for: item, dirIndexCache: &dirIndexCache)
                     if confirmedNoSidecar {
                         continue
                     }
-                    let (exif, localState) = self.localItemState(for: item.id)
+                    let (exif, localState) = engine.localItemState(for: item.id)
                     prepared.append((item: item, existingExif: exif, localState: localState))
                 }
-                let limit = max(1, self.storageVolumeProfile.effectiveSidecarHydrationWorkers(isHighSpeedLAN: self.isHighSpeedLAN))
+                let limit = max(1, engine.storageVolumeProfile.effectiveSidecarHydrationWorkers(isHighSpeedLAN: engine.isHighSpeedLAN))
                 return (prepared, limit)
             }
             guard !workItems.isEmpty, !Task.isCancelled else { return }
 
             var snapshotsToPersist: [(itemID: String, snapshot: BaseSnapshot, exif: ExifMetadata?)] = []
             let persistChunkSize = 64
+            var isStaleOrDeallocated = false
 
-            await withTaskGroup(of: (HydrationResult, Bool)?.self) { group in
+            await withTaskGroup(of: BackgroundHydrationStep.self) { group in
                 var index = 0
                 let total = workItems.count
 
-                func addNext(to group: inout TaskGroup<(HydrationResult, Bool)?>) {
-                    guard index < total, !Task.isCancelled else { return }
+                func addNext(to group: inout TaskGroup<BackgroundHydrationStep>) {
+                    guard index < total, !Task.isCancelled, !isStaleOrDeallocated else { return }
                     let entry = workItems[index]
                     index += 1
                     group.addTask {
-                        guard !Task.isCancelled else { return nil }
+                        guard !Task.isCancelled else { return .skipped }
                         // Skip only if a visible cell or write flush already owns this item;
                         // HydrationQueueActor also coalesces on id without cancelling active reads.
-                        let shouldSkip = await MainActor.run {
-                            self.sessionGeneration != generation
-                                || self.inFlightHydrations[entry.item.id] != nil
-                                || self.flushingItemIDs.contains(entry.item.id)
+                        enum GateDecision: Sendable {
+                            case proceed
+                            case skip
+                            case stale
                         }
-                        if shouldSkip { return nil }
+                        let decision = await MainActor.run { () -> GateDecision in
+                            guard let engine = engineBox.value, engine.sessionGeneration == generation else {
+                                return .stale
+                            }
+                            if engine.inFlightHydrations[entry.item.id] != nil
+                                || engine.flushingItemIDs.contains(entry.item.id) {
+                                return .skip
+                            }
+                            return .proceed
+                        }
+                        switch decision {
+                        case .stale:
+                            return .staleGeneration
+                        case .skip:
+                            return .skipped
+                        case .proceed:
+                            break
+                        }
 
                         let result = await queue.enqueue(id: entry.item.id, highPriority: false) { () -> HydrationResult? in
                             guard !Task.isCancelled else { return nil }
@@ -1464,9 +1521,9 @@ final class MetadataSyncEngine {
                                 persistSyncedSnapshotToStore: false
                             )
                         }
-                        guard let result else { return nil }
+                        guard let result else { return .skipped }
                         let needsStorePersist = result.syncState == .synced && (result.baseSnapshot?.fileDigest.isEmpty == false)
-                        return (result, needsStorePersist)
+                        return .hydrated(result, needsPersist: needsStorePersist)
                     }
                 }
 
@@ -1474,8 +1531,14 @@ final class MetadataSyncEngine {
                     addNext(to: &group)
                 }
 
-                for await maybePair in group {
-                    if let (result, needsPersist) = maybePair {
+                for await step in group {
+                    switch step {
+                    case .staleGeneration:
+                        isStaleOrDeallocated = true
+                        group.cancelAll()
+                    case .skipped:
+                        break
+                    case .hydrated(let result, let needsPersist):
                         if needsPersist, let snap = result.baseSnapshot {
                             snapshotsToPersist.append((itemID: result.itemID, snapshot: snap, exif: result.discoveredExif))
                             if snapshotsToPersist.count >= persistChunkSize {
@@ -1484,22 +1547,35 @@ final class MetadataSyncEngine {
                                 await store.recordBaseSnapshotBatch(chunk)
                             }
                         }
-                        await MainActor.run {
-                            guard self.sessionGeneration == generation else { return }
-                            self.recordBatchHydrationResult(result)
+                        let recorded = await MainActor.run { () -> Bool in
+                            guard let engine = engineBox.value, engine.sessionGeneration == generation else {
+                                return false
+                            }
+                            engine.recordBatchHydrationResult(result)
+                            return true
                         }
+                        if !recorded {
+                            isStaleOrDeallocated = true
+                        }
+                    }
+
+                    if isStaleOrDeallocated || Task.isCancelled {
+                        group.cancelAll()
+                        break
                     }
                     addNext(to: &group)
                 }
             }
 
-            if !snapshotsToPersist.isEmpty && !Task.isCancelled {
+            guard !isStaleOrDeallocated, !Task.isCancelled else { return }
+
+            if !snapshotsToPersist.isEmpty {
                 await store.recordBaseSnapshotBatch(snapshotsToPersist)
             }
 
             guard !Task.isCancelled else { return }
-            await MainActor.run {
-                guard self.sessionGeneration == generation else { return }
+            await MainActor.run { [weak self] in
+                guard let self, self.sessionGeneration == generation else { return }
                 let hadPending = !self.pendingHydrationBatch.isEmpty
                 self.flushHydrationBatch()
                 if !hadPending {
@@ -1507,10 +1583,18 @@ final class MetadataSyncEngine {
                 }
             }
         }
+
+        backgroundHydrationTask = task
+        backgroundHydrationTaskID = taskID
+        backgroundHydrationTasks[taskID] = task
     }
 
 
     func waitForBackgroundHydration() async {
+        let tasks = Array(backgroundHydrationTasks.values)
+        for task in tasks {
+            await task.value
+        }
         await backgroundHydrationTask?.value
     }
 
@@ -1519,8 +1603,13 @@ final class MetadataSyncEngine {
     func cancelTasks() {
         debouncedFlushTask?.cancel()
         debouncedFlushTask = nil
+        for (_, task) in backgroundHydrationTasks {
+            task.cancel()
+        }
+        backgroundHydrationTasks.removeAll()
         backgroundHydrationTask?.cancel()
         backgroundHydrationTask = nil
+        backgroundHydrationTaskID = nil
         debouncedHydrationFlushTask?.cancel()
         debouncedHydrationFlushTask = nil
         pendingHydrationBatch.removeAll()
@@ -1547,6 +1636,7 @@ final class MetadataSyncEngine {
         clearAllSyncStates()
         baseSnapshotByItemID.removeAll()
         conflictsByItemID.removeAll()
+        syncStore.evictSyncedRecords()
         onStateChange?()
     }
 

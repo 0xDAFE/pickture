@@ -36,15 +36,17 @@ nonisolated enum MediaDiscovery {
         while cursor < pendingDirs.count {
             let directoryURL = pendingDirs[cursor]
             cursor += 1
-            let scanned = try scanSingleDirectory(
-                directoryURL,
-                rootURL: standardizedRoot,
-                storagePathPrefix: storagePathPrefix,
-                fileManager: fileManager
-            )
-            allItems.append(contentsOf: scanned.items)
-            if !scanned.subdirectories.isEmpty {
-                pendingDirs.append(contentsOf: scanned.subdirectories)
+            try autoreleasepool {
+                let scanned = try scanSingleDirectory(
+                    directoryURL,
+                    rootURL: standardizedRoot,
+                    storagePathPrefix: storagePathPrefix,
+                    fileManager: fileManager
+                )
+                allItems.append(contentsOf: scanned.items)
+                if !scanned.subdirectories.isEmpty {
+                    pendingDirs.append(contentsOf: scanned.subdirectories)
+                }
             }
         }
 
@@ -210,18 +212,20 @@ nonisolated enum MediaDiscovery {
             options: [.skipsHiddenFiles, .skipsPackageDescendants]
         ) {
             for case let url as URL in enumerator {
-                // Query prefetched property cache on the enumerator's original URL before standardizing
-                let values = try? url.resourceValues(forKeys: [.isDirectoryKey])
-                guard values?.isDirectory == true else {
-                    continue
+                autoreleasepool {
+                    // Query prefetched property cache on the enumerator's original URL before standardizing
+                    let values = try? url.resourceValues(forKeys: [.isDirectoryKey])
+                    guard values?.isDirectory == true else {
+                        return
+                    }
+                    let standardized = url.standardizedFileURL
+                    let isStoragePath = standardized.path == storagePathPrefix || standardized.path.hasPrefix(storagePathPrefix + "/")
+                    if isStoragePath || Self.isIgnoredNonMediaDirectory(name: standardized.lastPathComponent) {
+                        enumerator.skipDescendants()
+                        return
+                    }
+                    directories.append(standardized)
                 }
-                let standardized = url.standardizedFileURL
-                let isStoragePath = standardized.path == storagePathPrefix || standardized.path.hasPrefix(storagePathPrefix + "/")
-                if isStoragePath || Self.isIgnoredNonMediaDirectory(name: standardized.lastPathComponent) {
-                    enumerator.skipDescendants()
-                    continue
-                }
-                directories.append(standardized)
             }
         }
 
@@ -260,26 +264,28 @@ nonisolated enum MediaDiscovery {
                             if cancelled.withLock({ $0 }) { break }
                             let dirURL = pendingDirs[cursor]
                             cursor += 1
-                            let scanned = try scanSingleDirectory(
-                                dirURL,
-                                rootURL: standardizedRoot,
-                                storagePathPrefix: storagePathPrefix,
-                                fileManager: fm
-                            )
-                            if !scanned.subdirectories.isEmpty {
-                                pendingDirs.append(contentsOf: scanned.subdirectories)
+                            try autoreleasepool {
+                                let scanned = try scanSingleDirectory(
+                                    dirURL,
+                                    rootURL: standardizedRoot,
+                                    storagePathPrefix: storagePathPrefix,
+                                    fileManager: fm
+                                )
+                                if !scanned.subdirectories.isEmpty {
+                                    pendingDirs.append(contentsOf: scanned.subdirectories)
+                                }
+                                processedDirs += 1
+                                let isDone = cursor >= pendingDirs.count
+                                let progress: Double
+                                if isDone {
+                                    progress = 1.0
+                                } else {
+                                    let raw = Double(processedDirs) / Double(max(pendingDirs.count, 1))
+                                    progress = min(0.99, max(lastProgress, raw))
+                                }
+                                lastProgress = progress
+                                continuation.yield(DiscoveredBatch(items: scanned.items, progress: progress))
                             }
-                            processedDirs += 1
-                            let isDone = cursor >= pendingDirs.count
-                            let progress: Double
-                            if isDone {
-                                progress = 1.0
-                            } else {
-                                let raw = Double(processedDirs) / Double(max(pendingDirs.count, 1))
-                                progress = min(0.99, max(lastProgress, raw))
-                            }
-                            lastProgress = progress
-                            continuation.yield(DiscoveredBatch(items: scanned.items, progress: progress))
                         }
                     }
                     continuation.finish()

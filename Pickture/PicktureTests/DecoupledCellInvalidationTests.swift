@@ -620,5 +620,80 @@ struct DecoupledCellInvalidationTests {
         )
         #expect(newGenCell.thumbnailTaskKey == "item-filmstrip-stability-preferRaster-5")
     }
+
+    // MARK: - Memory & Equatable Isolation Contracts
+
+    @Test("MediaGridCellView and FilmstripThumbnailCell do not retain CGImage properties on the view struct")
+    func cellsDoNotRetainCGImageProperties() throws {
+        let item = makeDummyMediaItem(id: "item-no-cgimage", baseName: "DSC_7777")
+        let curation = CurationMetadata(starRating: 3, pickFlag: .picked, colorLabel: .blue)
+
+        let context = CGContext(
+            data: nil,
+            width: 16,
+            height: 16,
+            bitsPerComponent: 8,
+            bytesPerRow: 64,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )
+        let cgImage = try #require(context?.makeImage())
+
+        let gridCell = MediaGridCellView(
+            item: item,
+            curation: curation,
+            syncState: .synced,
+            isSelected: false,
+            cachedThumbnailProvider: { cgImage }
+        )
+
+        let filmstripCell = FilmstripThumbnailCell(
+            item: item,
+            curation: curation,
+            syncState: .synced,
+            isSelected: false,
+            cachedThumbnailProvider: { cgImage }
+        )
+
+        #expect(gridCell.cachedThumbnailProvider?() === cgImage)
+        #expect(filmstripCell.cachedThumbnailProvider?() === cgImage)
+
+        for child in Mirror(reflecting: gridCell).children {
+            let label = child.label ?? ""
+            let typeName = String(describing: type(of: child.value))
+            #expect(label != "cachedThumbnail", "MediaGridCellView must not store cachedThumbnail")
+            if !label.hasPrefix("_") {
+                #expect(!typeName.contains("CGImage)"), "MediaGridCellView must not retain CGImage directly: \(label) -> \(typeName)")
+            }
+        }
+
+        for child in Mirror(reflecting: filmstripCell).children {
+            let label = child.label ?? ""
+            let typeName = String(describing: type(of: child.value))
+            #expect(label != "cachedThumbnail", "FilmstripThumbnailCell must not store cachedThumbnail")
+            if !label.hasPrefix("_") {
+                #expect(!typeName.contains("CGImage)"), "FilmstripThumbnailCell must not retain CGImage directly: \(label) -> \(typeName)")
+            }
+        }
+
+        // Equatable ignores closure instances when value inputs match
+        let equivalentGridCell = MediaGridCellView(
+            item: item,
+            curation: curation,
+            syncState: .synced,
+            isSelected: false,
+            cachedThumbnailProvider: { nil }
+        )
+        #expect(gridCell == equivalentGridCell)
+
+        let equivalentFilmstripCell = FilmstripThumbnailCell(
+            item: item,
+            curation: curation,
+            syncState: .synced,
+            isSelected: false,
+            cachedThumbnailProvider: { nil }
+        )
+        #expect(filmstripCell == equivalentFilmstripCell)
+    }
 }
 

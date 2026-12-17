@@ -39,6 +39,11 @@ nonisolated final class SQLiteMediaCacheIndex: @unchecked Sendable {
         if sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil) != SQLITE_OK {
             let errorMsg = db.flatMap { String(cString: sqlite3_errmsg($0)) } ?? "Unknown error"
             Self.logger.error("Failed to open SQLite cache index at \(path, privacy: .public): \(errorMsg, privacy: .public)")
+            if let failedDB = db {
+                sqlite3_close_v2(failedDB)
+                db = nil
+            }
+            return
         }
 
         execute("PRAGMA journal_mode = WAL;")
@@ -207,8 +212,9 @@ nonisolated final class SQLiteMediaCacheIndex: @unchecked Sendable {
         }
     }
 
-    private func execute(_ sql: String) {
-        guard let db else { return }
+    @discardableResult
+    private func execute(_ sql: String) -> Bool {
+        guard let db else { return false }
         var errorMessage: UnsafeMutablePointer<CChar>?
         if sqlite3_exec(db, sql, nil, nil, &errorMessage) != SQLITE_OK {
             if let errorMessage {
@@ -216,6 +222,20 @@ nonisolated final class SQLiteMediaCacheIndex: @unchecked Sendable {
                 Self.logger.error("SQLite exec error (\(sql, privacy: .public)): \(message, privacy: .public)")
                 sqlite3_free(errorMessage)
             }
+            return false
+        }
+        return true
+    }
+
+    private func withImmediateTransaction(_ body: () -> Void) {
+        guard db != nil else { return }
+        if execute("BEGIN IMMEDIATE;") {
+            body()
+            if !execute("COMMIT;") {
+                _ = execute("ROLLBACK;")
+            }
+        } else {
+            body()
         }
     }
 
@@ -417,6 +437,27 @@ nonisolated final class SQLiteMediaCacheIndex: @unchecked Sendable {
         sqlite3_step(stmt)
     }
 
+    func batchUpdateAccess(_ updates: [(key: String, lastAccessedAt: Date, accessSequence: UInt64)]) {
+        guard !updates.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        guard let stmt = stmtUpdateAccess else { return }
+        defer {
+            sqlite3_reset(stmt)
+            sqlite3_clear_bindings(stmt)
+        }
+        withImmediateTransaction {
+            for update in updates {
+                sqlite3_reset(stmt)
+                sqlite3_clear_bindings(stmt)
+                sqlite3_bind_double(stmt, 1, update.lastAccessedAt.timeIntervalSince1970)
+                sqlite3_bind_int64(stmt, 2, Int64(update.accessSequence))
+                sqlite3_bind_text(stmt, 3, update.key, -1, SQLITE_TRANSIENT)
+                sqlite3_step(stmt)
+            }
+        }
+    }
+
     func remove(key: String) {
         lock.lock()
         defer { lock.unlock() }
@@ -429,6 +470,25 @@ nonisolated final class SQLiteMediaCacheIndex: @unchecked Sendable {
             sqlite3_clear_bindings(stmt)
         }
         sqlite3_step(stmt)
+    }
+
+    func removeBatch(keys: [String]) {
+        guard !keys.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        guard let stmt = stmtRemove else { return }
+        defer {
+            sqlite3_reset(stmt)
+            sqlite3_clear_bindings(stmt)
+        }
+        withImmediateTransaction {
+            for key in keys {
+                sqlite3_reset(stmt)
+                sqlite3_clear_bindings(stmt)
+                sqlite3_bind_text(stmt, 1, key, -1, SQLITE_TRANSIENT)
+                sqlite3_step(stmt)
+            }
+        }
     }
 
     func fetchOldestEntries(limit: Int) -> [MediaCacheEntry] {

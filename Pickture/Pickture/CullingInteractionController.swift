@@ -34,11 +34,12 @@ final class CullingInteractionController {
     var customShortcutMappings: [String: SessionCommand]
     var swipeRightAction: CurationAction
     var swipeLeftAction: CurationAction
+    static let maxSwipeHistoryCount = 200
+
+    @ObservationIgnored
     private(set) var swipeHistory: [SwipeRecord] = []
 
-    var canUndoSwipe: Bool {
-        !swipeHistory.isEmpty
-    }
+    private(set) var canUndoSwipe: Bool = false
 
     var activeShortcutProfile: ShortcutProfile {
         switch shortcutProfileKind {
@@ -157,7 +158,14 @@ final class CullingInteractionController {
             appliedAction: action,
             direction: direction
         )
+        if swipeHistory.count >= Self.maxSwipeHistoryCount {
+            let overflow = swipeHistory.count - Self.maxSwipeHistoryCount + 1
+            swipeHistory.removeFirst(overflow)
+        }
         swipeHistory.append(record)
+        if !canUndoSwipe {
+            canUndoSwipe = true
+        }
         if target.selectedItemID == nil || target.selectedItemID == item.id {
             target.selectNextItem()
         }
@@ -172,6 +180,9 @@ final class CullingInteractionController {
             return false
         }
         _ = swipeHistory.popLast()
+        if swipeHistory.isEmpty && canUndoSwipe {
+            canUndoSwipe = false
+        }
         return true
     }
 
@@ -193,5 +204,8 @@ final class CullingInteractionController {
 
     func clearSwipeHistory() {
         swipeHistory.removeAll()
+        if canUndoSwipe {
+            canUndoSwipe = false
+        }
     }
 }

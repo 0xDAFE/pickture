@@ -1,6 +1,7 @@
 #if canImport(UIKit)
 import UIKit
 #endif
+import CoreGraphics
 import Foundation
 import SwiftUI
 import Testing
@@ -240,4 +241,41 @@ struct ContentViewDecompositionTests {
         #expect(gridVC.view.bounds.width > 0)
     }
     #endif
+
+    @Test("PicktureApp background and memory-warning cleanup helpers clear transient caches")
+    func picktureAppCleanupHelpersPurgeTransientCaches() throws {
+        let session = CullingSession()
+        let context = CGContext(
+            data: nil,
+            width: 16,
+            height: 16,
+            bitsPerComponent: 8,
+            bytesPerRow: 64,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )
+        let cgImage = try #require(context?.makeImage())
+
+        let bgImageKey = "app-cleanup-bg-\(UUID().uuidString)"
+        DecodedImageCache.shared.setImage(cgImage, forKey: bgImageKey)
+        #expect(DecodedImageCache.shared.image(forKey: bgImageKey) != nil)
+
+        PicktureApp.handleBackgroundTransition(session: session)
+        #expect(DecodedImageCache.shared.image(forKey: bgImageKey) == nil)
+        #expect(session.loadedFullRAWItemIDs.isEmpty)
+
+        let dirURL = URL(fileURLWithPath: "/tmp/app-cleanup-\(UUID().uuidString)", isDirectory: true)
+        let fileURL = dirURL.appendingPathComponent("IMG_0001.JPG")
+        DirectoryListingCache.shared.setContents([fileURL], for: dirURL)
+        #expect(DirectoryListingCache.shared.contents(for: dirURL) != nil)
+
+        let memImageKey = "app-cleanup-mem-\(UUID().uuidString)"
+        DecodedImageCache.shared.setImage(cgImage, forKey: memImageKey)
+        #expect(DecodedImageCache.shared.image(forKey: memImageKey) != nil)
+
+        PicktureApp.handleMemoryWarning(session: session)
+        #expect(DecodedImageCache.shared.image(forKey: memImageKey) == nil)
+        #expect(DirectoryListingCache.shared.contents(for: dirURL) == nil)
+        #expect(session.loadedFullRAWItemIDs.isEmpty)
+    }
 }

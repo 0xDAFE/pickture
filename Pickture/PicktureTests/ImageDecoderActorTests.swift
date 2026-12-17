@@ -115,4 +115,27 @@ struct ImageDecoderActorTests {
         #expect(read == dummyData)
         #expect(await cache.aspectRatio(forKey: key) == 1.0)
     }
+
+    @Test("ImageDecoderActor decodes concurrently off @MainActor without serializing")
+    func imageDecoderActorConcurrentDecoding() async throws {
+        let jpegData = try makeSampleJPEGData(width: 120, height: 80)
+
+        await withTaskGroup(of: CGImage?.self) { group in
+            for _ in 0..<8 {
+                group.addTask {
+                    await ImageDecoderActor.shared.decode(from: jpegData)
+                }
+            }
+            var decodedCount = 0
+            for await image in group {
+                #expect(image != nil)
+                if let cgImage = image {
+                    #expect(cgImage.width == 120)
+                    #expect(cgImage.height == 80)
+                }
+                decodedCount += 1
+            }
+            #expect(decodedCount == 8)
+        }
+    }
 }

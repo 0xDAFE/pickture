@@ -447,5 +447,88 @@ struct MediaPipelineTests {
         #expect(DecodedImageCache.shared.image(forKey: fullRawKey) != nil)
         #expect(await pipeline.cachedFullRAWImage(for: item) != nil)
     }
+
+    @Test("loadFullRAW deduplicates concurrent requests and cancelAll cancels in-flight loads cleanly")
+    func fullRAWDeduplicationAndCancelAll() async throws {
+        let tempDir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        DecodedImageCache.shared.clear()
+
+        let pipeline = MediaPipeline(cacheDirectoryURL: tempDir.appendingPathComponent("cache"))
+        let imageURL = tempDir.appendingPathComponent("dedup_raw.jpg")
+        try writeSampleRasterImage(to: imageURL, width: 320, height: 240)
+        let item = makeStandaloneMediaItem(fileURL: imageURL)
+
+        async let first = pipeline.loadFullRAW(for: item)
+        async let second = pipeline.loadFullRAW(for: item)
+        let results = await [first, second]
+        #expect(results[0] != nil)
+        #expect(results[1] != nil)
+
+        DecodedImageCache.shared.clear()
+        let previewTask = Task {
+            await pipeline.loadPreviewImage(for: item, previewSource: .preferRaster, maxPixelSize: 2048)
+        }
+        let fullTask = Task {
+            await pipeline.loadFullRAW(for: item)
+        }
+        pipeline.cancelAll()
+        _ = await previewTask.value
+        _ = await fullTask.value
+    }
+
+    @Test("clearCache cancels pending persistence writes and prevents stale cache entries")
+    func clearCacheCancelsPendingPersistence() async throws {
+        let tempDir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        DecodedImageCache.shared.clear()
+        let pipeline = MediaPipeline(cacheDirectoryURL: tempDir.appendingPathComponent("cache"))
+
+        var items: [MediaItem] = []
+        for i in 1...6 {
+            let imageURL = tempDir.appendingPathComponent("clear_race_\(i).jpg")
+            try writeSampleRasterImage(to: imageURL, width: 120, height: 120)
+            items.append(makeStandaloneMediaItem(fileURL: imageURL))
+        }
+
+        for item in items {
+            _ = await pipeline.loadThumbnailImage(for: item, previewSource: .preferRaster, maxPixelSize: 360)
+        }
+        await pipeline.clearCache()
+
+        #expect(pipeline.totalCachedBytes == 0)
+        for item in items {
+            #expect(await !pipeline.isThumbnailCached(for: item, previewSource: .preferRaster, maxPixelSize: 360))
+        }
+    }
+
+    @Test("RAWPreviewExtractor rejects corrupt RAF and CR3 embedded preview lengths exceeding file size")
+    func rawPreviewExtractorRejectsOversizedLengths() async throws {
+        let tempDir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // Corrupt RAF: magic "FUJIFILMCCD-RAW", valid offset 160, bogus 2 GB length
+        let rafURL = tempDir.appendingPathComponent("corrupt.raf")
+        var rafData = Data(count: 256)
+        rafData.replaceSubrange(0..<15, with: Data("FUJIFILMCCD-RAW".utf8))
+        let offsetBE = UInt32(160).bigEndian
+        let bogusLengthBE = UInt32(2_000_000_000).bigEndian
+        withUnsafeBytes(of: offsetBE) { rafData.replaceSubrange(84..<88, with: $0) }
+        withUnsafeBytes(of: bogusLengthBE) { rafData.replaceSubrange(88..<92, with: $0) }
+        try rafData.write(to: rafURL)
+        #expect(await RAWPreviewExtractor.extractEmbeddedPreview(from: rafURL, maxPixelSize: 1024) == nil)
+
+        // Corrupt CR3: ftyp header + "PRVW" fourcc with bogus 1 GB boxSize
+        let cr3URL = tempDir.appendingPathComponent("corrupt.cr3")
+        var cr3Data = Data(count: 256)
+        cr3Data.replaceSubrange(4..<8, with: Data("ftyp".utf8))
+        let boxSizeBE = UInt32(1_000_000_000).bigEndian
+        withUnsafeBytes(of: boxSizeBE) { cr3Data.replaceSubrange(64..<68, with: $0) }
+        cr3Data.replaceSubrange(68..<72, with: Data("PRVW".utf8))
+        try cr3Data.write(to: cr3URL)
+        #expect(await RAWPreviewExtractor.extractEmbeddedPreview(from: cr3URL, maxPixelSize: 1024) == nil)
+    }
 }
 

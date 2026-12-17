@@ -32,27 +32,89 @@ nonisolated struct MetadataSyncRecord: Codable, Hashable, Sendable {
     }
 }
 
-/// In-memory cache for synchronous, zero-I/O metadata record lookups across actor boundaries.
+/// In-memory cache for synchronous, zero-I/O metadata record lookups scoped to active-folder
+/// and unsynced records, with LRU eviction for `.synced` entries and memory-pressure purging.
 ///
 /// **Concurrency Safety Invariant**:
-/// - `RecordCache` is marked `@unchecked Sendable` because it protects its internal mutable
-///   state (`records: [String: MetadataSyncRecord]`) via an internal `NSLock` synchronization primitive.
-/// - All read and write accesses (`get`, `getAll`, `set`, `setAll`, `updateIfExists`, `removeAll`)
-///   are strictly guarded by `lock.withLock { ... }`, preventing data races across concurrent callers.
-/// - The contained `MetadataSyncRecord` value instances are immutable snapshot copies at the point
-///   of reading and writing, ensuring no aliased mutable memory escapes lock protection.
-///
-/// **Follow-Up Removal Plan**:
-/// - Once the Swift standard library / Foundation stabilizes non-blocking synchronous reader actors
-///   or synchronized types (e.g. `OSAllocatedUnfairLock` or `Synchronization.Mutex` when minimum deployment
-///   targets permit), migrate `RecordCache` to `Mutex<[String: MetadataSyncRecord]>` to replace
-///   `@unchecked Sendable` with standard library compile-time concurrency checking.
+/// - `RecordCache` is marked `@unchecked Sendable` because it protects all internal mutable
+///   state (`records`, LRU links, `syncedNodes`) via an internal `NSLock` synchronization primitive.
+/// - All read and write accesses are strictly guarded by `lock.withLock { ... }`.
+/// - Unsynced records (`.pendingWrite`, `.conflicted`, `.syncError`) are never evicted until
+///   resolved/synced or explicitly cleared, preserving durability visibility across sessions.
 nonisolated private final class RecordCache: @unchecked Sendable {
     private let lock = NSLock()
+    private let maxSyncedEntries: Int
     private var records: [String: MetadataSyncRecord] = [:]
+    private var syncedOrder = LRUKeyList<String>()
+
+    init(maxSyncedEntries: Int) {
+        self.maxSyncedEntries = max(0, maxSyncedEntries)
+    }
+
+    deinit {
+        lock.withLock {
+            syncedOrder.removeAll()
+            records.removeAll()
+        }
+    }
+
+    private func evictSyncedOverflowLocked(preserving preservedID: String? = nil) {
+        while syncedOrder.count > maxSyncedEntries {
+            guard let victimKey = syncedOrder.popLRU(preserving: preservedID) else { break }
+            records.removeValue(forKey: victimKey)
+        }
+    }
+
+    private func storeLocked(_ id: String, record: MetadataSyncRecord) {
+        records[id] = record
+        if record.syncState == .synced {
+            if maxSyncedEntries == 0 {
+                syncedOrder.remove(id)
+                records.removeValue(forKey: id)
+            } else {
+                syncedOrder.touch(id)
+                evictSyncedOverflowLocked(preserving: id)
+            }
+        } else {
+            syncedOrder.remove(id)
+        }
+    }
+
+    var totalCount: Int {
+        lock.withLock { records.count }
+    }
+
+    var syncedCount: Int {
+        lock.withLock { syncedOrder.count }
+    }
 
     func get(_ id: String) -> MetadataSyncRecord? {
-        lock.withLock { records[id] }
+        lock.withLock {
+            guard let rec = records[id] else { return nil }
+            if rec.syncState == .synced {
+                syncedOrder.touch(id)
+            }
+            return rec
+        }
+    }
+
+    func getBatch(_ ids: [String]) -> (found: [String: MetadataSyncRecord], missing: [String]) {
+        lock.withLock {
+            var found: [String: MetadataSyncRecord] = [:]
+            found.reserveCapacity(ids.count)
+            var missing: [String] = []
+            for id in ids {
+                if let rec = records[id] {
+                    found[id] = rec
+                    if rec.syncState == .synced {
+                        syncedOrder.touch(id)
+                    }
+                } else {
+                    missing.append(id)
+                }
+            }
+            return (found, missing)
+        }
     }
 
     func getAll() -> [String: MetadataSyncRecord] {
@@ -60,58 +122,94 @@ nonisolated private final class RecordCache: @unchecked Sendable {
     }
 
     func set(_ id: String, record: MetadataSyncRecord) {
-        lock.withLock { records[id] = record }
-    }
-
-    func setAll(_ newRecords: [String: MetadataSyncRecord]) {
-        lock.withLock { records = newRecords }
-    }
-
-    func updateIfExists(_ id: String, mutate: (inout MetadataSyncRecord) -> Void) {
         lock.withLock {
-            if var existing = records[id] {
-                mutate(&existing)
-                records[id] = existing
+            storeLocked(id, record: record)
+        }
+    }
+
+    func setLoadedBatch(_ loaded: [String: MetadataSyncRecord]) {
+        guard !loaded.isEmpty else { return }
+        lock.withLock {
+            for (id, rec) in loaded where records[id] == nil {
+                storeLocked(id, record: rec)
             }
         }
     }
 
-    func removeAll() {
-        lock.withLock { records.removeAll() }
+    func setAll(_ newRecords: [String: MetadataSyncRecord]) {
+        lock.withLock {
+            syncedOrder.removeAll()
+            records = newRecords
+            for (id, rec) in newRecords where rec.syncState == .synced {
+                if maxSyncedEntries == 0 {
+                    records.removeValue(forKey: id)
+                } else {
+                    syncedOrder.touch(id)
+                }
+            }
+            evictSyncedOverflowLocked()
+        }
     }
 
-    func mutateAll(_ body: (inout [String: MetadataSyncRecord]) -> Void) {
+    @discardableResult
+    func updateIfExists(_ id: String, mutate: (inout MetadataSyncRecord) -> Void) -> Bool {
         lock.withLock {
-            body(&records)
+            guard var existing = records[id] else { return false }
+            mutate(&existing)
+            storeLocked(id, record: existing)
+            return true
+        }
+    }
+
+    func evictSynced() {
+        lock.withLock {
+            for key in syncedOrder.keys {
+                records.removeValue(forKey: key)
+            }
+            syncedOrder.removeAll()
+        }
+    }
+
+    func removeAll() {
+        lock.withLock {
+            syncedOrder.removeAll()
+            records.removeAll()
         }
     }
 }
 
 actor MetadataSyncStore {
     private static let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "com.pickture", category: "sync")
+
+    nonisolated static var defaultMaxCachedSyncedEntries: Int {
+        #if os(iOS)
+        return 15_000
+        #else
+        return 50_000
+        #endif
+    }
+
     let storeDirectoryURL: URL
     let databaseURL: URL
     /// **Concurrency Safety Invariant**:
-    /// - Marked `nonisolated(unsafe)` solely to allow `sqlite3_close_v2(db)` cleanup during actor `deinit`.
-    /// - In Swift 6 (SE-0371), actor `deinit` is nonisolated, and accessing a property with non-Sendable type
-    ///   `OpaquePointer?` without `nonisolated(unsafe)` produces a compile error.
-    /// - All reads, mutations, and statement executions on `db` occur strictly within actor-isolated methods
-    ///   or during synchronous initialization, ensuring no concurrent access occurs during the actor's lifetime.
-    ///
-    /// **Follow-Up Removal Plan**:
-    /// - When Swift Concurrency introduces isolated deinitializers or standard library wrappers for C opaque pointers
-    ///   (such as a synchronized pointer wrapper or Sendable `OpaquePointer` conformance), replace `nonisolated(unsafe)`
-    ///   with an isolated `deinit` or managed pointer type.
+    /// - `db` is accessed exclusively on `MetadataSyncStore`'s actor executor after `init`
+    ///   and closed solely in `deinit`.
     private nonisolated(unsafe) var db: OpaquePointer?
     private let jsonEncoder = JSONEncoder()
     private let jsonDecoder = JSONDecoder()
 
-    nonisolated private let cache = RecordCache()
+    nonisolated private let cache: RecordCache
+    private nonisolated let memoryPressureObserver: MemoryPressureObserver
 
-    init(storeDirectoryURL: URL) {
+    init(
+        storeDirectoryURL: URL,
+        maxCachedSyncedEntries: Int = MetadataSyncStore.defaultMaxCachedSyncedEntries
+    ) {
         let standardized = storeDirectoryURL.standardizedFileURL
         self.storeDirectoryURL = standardized
         self.databaseURL = standardized.appendingPathComponent("sync-store.sqlite")
+        let recordCache = RecordCache(maxSyncedEntries: maxCachedSyncedEntries)
+        self.cache = recordCache
 
         // Requirement 4: Any legacy sync-journal.json must be cleaned up on initial startup
         let legacyJournalURL = standardized.appendingPathComponent("sync-journal.json")
@@ -125,21 +223,29 @@ actor MetadataSyncStore {
         if sqlite3_open_v2(databaseURL.path, &rawDB, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil) != SQLITE_OK {
             let errorMsg = rawDB.flatMap { String(cString: sqlite3_errmsg($0)) } ?? "Unknown error"
             Self.logger.error("Failed to open SQLite sync store at \(self.databaseURL.path, privacy: .public): \(errorMsg, privacy: .public)")
+            if let rawDB {
+                sqlite3_close_v2(rawDB)
+            }
+            rawDB = nil
         }
 
         // Requirement 1: WAL mode, PRAGMA synchronous = NORMAL, single-row ACID transactions
         Self.configureDatabase(rawDB)
         Self.createSchema(rawDB)
 
-        let initialRecords = Self.loadInitialRecords(from: rawDB)
-        cache.setAll(initialRecords)
+        let initialUnsynced = Self.loadUnsyncedRecords(from: rawDB)
+        recordCache.setAll(initialUnsynced)
 
         self.db = rawDB
+        self.memoryPressureObserver = MemoryPressureObserver { [weak recordCache] in
+            recordCache?.evictSynced()
+        }
     }
 
     deinit {
         if let db {
             sqlite3_close_v2(db)
+            self.db = nil
         }
     }
 
@@ -264,9 +370,13 @@ actor MetadataSyncStore {
         )
     }
 
-    private static func loadInitialRecords(from db: OpaquePointer?) -> [String: MetadataSyncRecord] {
+    private static func loadUnsyncedRecords(from db: OpaquePointer?) -> [String: MetadataSyncRecord] {
         guard let db else { return [:] }
-        let sql = "SELECT item_id, metadata, base_snapshot, exif, sync_state, conflict, updated_at FROM sync_records;"
+        let sql = """
+        SELECT item_id, metadata, base_snapshot, exif, sync_state, conflict, updated_at
+        FROM sync_records
+        WHERE sync_state IN ('pendingWrite', 'conflicted', 'syncError');
+        """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [:] }
         defer { sqlite3_finalize(stmt) }
@@ -281,42 +391,158 @@ actor MetadataSyncStore {
         return loaded
     }
 
+    private func queryRecordLocked(for itemID: String, decoder: JSONDecoder) -> MetadataSyncRecord? {
+        guard let db else { return nil }
+        let sql = "SELECT item_id, metadata, base_snapshot, exif, sync_state, conflict, updated_at FROM sync_records WHERE item_id = ? LIMIT 1;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            return nil
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, (itemID as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        return Self.parseRecord(from: stmt, decoder: decoder)
+    }
+
+    private func queryRecordsLocked(for itemIDs: [String], decoder: JSONDecoder) -> [String: MetadataSyncRecord] {
+        guard let db, !itemIDs.isEmpty else { return [:] }
+        var loaded: [String: MetadataSyncRecord] = [:]
+        let chunkSize = 500
+        var start = 0
+        while start < itemIDs.count {
+            let end = min(itemIDs.count, start + chunkSize)
+            let chunk = itemIDs[start..<end]
+            let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+            let sql = """
+            SELECT item_id, metadata, base_snapshot, exif, sync_state, conflict, updated_at
+            FROM sync_records
+            WHERE item_id IN (\(placeholders));
+            """
+            var stmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
+                defer { sqlite3_finalize(stmt) }
+                for (offset, id) in chunk.enumerated() {
+                    sqlite3_bind_text(stmt, Int32(offset + 1), (id as NSString).utf8String, -1, SQLITE_TRANSIENT)
+                }
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    if let record = Self.parseRecord(from: stmt, decoder: decoder) {
+                        loaded[record.itemID] = record
+                    }
+                }
+            }
+            start = end
+        }
+        return loaded
+    }
+
+    private func loadRecordsFromSQLite(for itemIDs: [String]) -> [String: MetadataSyncRecord] {
+        guard !itemIDs.isEmpty else { return [:] }
+        return queryRecordsLocked(for: itemIDs, decoder: jsonDecoder)
+    }
+
+    private func loadRecordFromSQLite(for itemID: String) -> MetadataSyncRecord? {
+        queryRecordLocked(for: itemID, decoder: jsonDecoder)
+    }
+
     private func encodeJSON<T: Encodable>(_ value: T) -> String? {
         guard let data = try? jsonEncoder.encode(value) else { return nil }
         return String(data: data, encoding: .utf8)
     }
 
-    // MARK: - Synchronous In-Memory Zero-I/O Mirrors
+    // MARK: - Synchronous In-Memory Zero-I/O & Actor-Isolated Scoped SQLite Queries
+
+    nonisolated var cachedRecordCount: Int {
+        cache.totalCount
+    }
+
+    nonisolated var cachedSyncedRecordCount: Int {
+        cache.syncedCount
+    }
 
     nonisolated func cachedRecord(for itemID: String) -> MetadataSyncRecord? {
         cache.get(itemID)
+    }
+
+    nonisolated func cachedRecords(for itemIDs: [String]) -> [String: MetadataSyncRecord] {
+        guard !itemIDs.isEmpty else { return [:] }
+        return cache.getBatch(itemIDs).found
     }
 
     nonisolated func allCachedRecords() -> [String: MetadataSyncRecord] {
         cache.getAll()
     }
 
+    /// Returns cached records for `itemIDs`, fetching only cache-missed IDs from SQLite
+    /// on the `MetadataSyncStore` actor and caching them in `RecordCache`.
+    func cachedOrLoadedRecords(for itemIDs: [String]) -> [String: MetadataSyncRecord] {
+        guard !itemIDs.isEmpty else { return [:] }
+        var (found, missing) = cache.getBatch(itemIDs)
+        guard !missing.isEmpty else { return found }
+
+        let loaded = loadRecordsFromSQLite(for: missing)
+        if !loaded.isEmpty {
+            cache.setLoadedBatch(loaded)
+            for (id, record) in loaded {
+                found[id] = record
+            }
+        }
+        return found
+    }
+
+    /// Loads and caches all SQLite records whose `item_id` resides under `folderURL`
+    /// off `@MainActor` on the `MetadataSyncStore` actor.
+    @discardableResult
+    func loadActiveFolderRecords(under folderURL: URL) -> [String: MetadataSyncRecord] {
+        let rawPath = folderURL.standardizedFileURL.path
+        let folderPath = (rawPath.count > 1 && rawPath.hasSuffix("/")) ? String(rawPath.dropLast()) : rawPath
+        let escapedPrefix = (folderPath == "/" ? "/" : (folderPath + "/"))
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "%", with: "\\%")
+            .replacingOccurrences(of: "_", with: "\\_") + "%"
+
+        let loaded: [String: MetadataSyncRecord] = {
+            guard let db else { return [:] }
+            let sql = """
+            SELECT item_id, metadata, base_snapshot, exif, sync_state, conflict, updated_at
+            FROM sync_records
+            WHERE item_id = ?1 OR item_id LIKE ?2 ESCAPE '\\';
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+                return [:]
+            }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_text(stmt, 1, (folderPath as NSString).utf8String, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 2, (escapedPrefix as NSString).utf8String, -1, SQLITE_TRANSIENT)
+
+            var result: [String: MetadataSyncRecord] = [:]
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                if let record = Self.parseRecord(from: stmt, decoder: jsonDecoder) {
+                    result[record.itemID] = record
+                }
+            }
+            return result
+        }()
+
+        if !loaded.isEmpty {
+            cache.setLoadedBatch(loaded)
+        }
+        return loaded
+    }
+
+    nonisolated func evictSyncedRecords() {
+        cache.evictSynced()
+    }
+
     // MARK: - Actor-Isolated SQLite Queries
 
     func record(for itemID: String) -> MetadataSyncRecord? {
-        guard let db else {
-            return cache.get(itemID)
-        }
-        let sql = "SELECT item_id, metadata, base_snapshot, exif, sync_state, conflict, updated_at FROM sync_records WHERE item_id = ? LIMIT 1;"
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
-            return cache.get(itemID)
-        }
-        defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_text(stmt, 1, (itemID as NSString).utf8String, -1, SQLITE_TRANSIENT)
-        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
-        return Self.parseRecord(from: stmt, decoder: jsonDecoder)
+        guard db != nil else { return cache.get(itemID) }
+        return queryRecordLocked(for: itemID, decoder: jsonDecoder)
     }
 
     func allRecords() -> [String: MetadataSyncRecord] {
-        guard let db else {
-            return cache.getAll()
-        }
+        guard let db else { return cache.getAll() }
         let sql = "SELECT item_id, metadata, base_snapshot, exif, sync_state, conflict, updated_at FROM sync_records;"
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
@@ -332,11 +558,18 @@ actor MetadataSyncStore {
         return result
     }
 
+    private func existingRecordForMerge(itemID: String) -> MetadataSyncRecord? {
+        if let cached = cache.get(itemID) {
+            return cached
+        }
+        return loadRecordFromSQLite(for: itemID)
+    }
+
     // MARK: - Sub-Millisecond Point Writes (Requirement 2)
 
     func stagePendingWrite(_ metadata: CurationMetadata, baseSnapshot: BaseSnapshot? = nil, for itemID: String) {
         let now = Date()
-        let existing = cache.get(itemID)
+        let existing = existingRecordForMerge(itemID: itemID)
         let resolvedBase = baseSnapshot ?? existing?.baseSnapshot
 
         let metaJSON = encodeJSON(metadata) ?? "{}"
@@ -374,7 +607,7 @@ actor MetadataSyncStore {
 
     func recordBaseSnapshot(_ snapshot: BaseSnapshot, exif: ExifMetadata? = nil, for itemID: String) {
         let now = Date()
-        let existing = cache.get(itemID)
+        let existing = existingRecordForMerge(itemID: itemID)
         let mergedExif = exif ?? existing?.exif
 
         let metaJSON = encodeJSON(snapshot.metadata) ?? "{}"
@@ -430,7 +663,7 @@ actor MetadataSyncStore {
 
     func recordExif(_ exif: ExifMetadata, for itemID: String) {
         let now = Date()
-        let existing = cache.get(itemID)
+        let existing = existingRecordForMerge(itemID: itemID)
         let mergedExif = existing?.exif?.supplementing(with: exif) ?? exif
 
         let exifJSON = encodeJSON(mergedExif) ?? "{}"
@@ -481,10 +714,17 @@ actor MetadataSyncStore {
             .text(itemID)
         ])
 
-        cache.updateIfExists(itemID) { rec in
+        if !cache.updateIfExists(itemID, mutate: { rec in
             rec.syncState = syncState
             rec.conflict = conflict
             rec.updatedAt = now
+        }) {
+            if var loaded = loadRecordFromSQLite(for: itemID) {
+                loaded.syncState = syncState
+                loaded.conflict = conflict
+                loaded.updatedAt = now
+                cache.set(itemID, record: loaded)
+            }
         }
     }
 
@@ -494,7 +734,7 @@ actor MetadataSyncStore {
         baseSnapshot: BaseSnapshot,
         now: Date = Date()
     ) {
-        let existing = cache.get(itemID)
+        let existing = existingRecordForMerge(itemID: itemID)
 
         let metaJSON = encodeJSON(metadata) ?? "{}"
         let baseJSON = encodeJSON(baseSnapshot) ?? "{}"
@@ -535,7 +775,7 @@ actor MetadataSyncStore {
 
     func recordConflict(_ conflict: MetadataConflict, for itemID: String) {
         let now = Date()
-        let existing = cache.get(itemID)
+        let existing = existingRecordForMerge(itemID: itemID)
 
         let metaJSON = encodeJSON(conflict.local) ?? "{}"
         let conflictJSON = encodeJSON(conflict) ?? "{}"
@@ -590,6 +830,45 @@ actor MetadataSyncStore {
         let now = Date()
         let nowTimestamp = now.timeIntervalSince1970
 
+        var existingByID = cachedOrLoadedRecords(for: entries.map(\.itemID))
+        var encodedRows: [(itemID: String, metaJSON: String, baseJSON: String, exifJSON: String?, updatedRecord: MetadataSyncRecord)] = []
+        encodedRows.reserveCapacity(entries.count)
+
+        for entry in entries {
+            let existing = existingByID[entry.itemID]
+            let mergedExif = entry.exif ?? existing?.exif
+            let metaJSON = encodeJSON(entry.snapshot.metadata) ?? "{}"
+            let baseJSON = encodeJSON(entry.snapshot) ?? "{}"
+            let exifJSON = mergedExif.flatMap { encodeJSON($0) }
+
+            let updated: MetadataSyncRecord
+            if var rec = existing {
+                rec.baseSnapshot = entry.snapshot
+                if let exif = entry.exif {
+                    rec.exif = exif
+                }
+                if rec.syncState != .pendingWrite && rec.syncState != .conflicted {
+                    rec.metadata = entry.snapshot.metadata
+                    rec.syncState = .synced
+                    rec.conflict = nil
+                }
+                rec.updatedAt = now
+                updated = rec
+            } else {
+                updated = MetadataSyncRecord(
+                    itemID: entry.itemID,
+                    metadata: entry.snapshot.metadata,
+                    baseSnapshot: entry.snapshot,
+                    exif: entry.exif,
+                    syncState: .synced,
+                    conflict: nil,
+                    updatedAt: now
+                )
+            }
+            existingByID[entry.itemID] = updated
+            encodedRows.append((entry.itemID, metaJSON, baseJSON, exifJSON, updated))
+        }
+
         if let db {
             let sql = """
             INSERT INTO sync_records (item_id, metadata, base_snapshot, exif, sync_state, conflict, updated_at)
@@ -603,22 +882,16 @@ actor MetadataSyncStore {
                 updated_at = excluded.updated_at;
             """
             var stmt: OpaquePointer?
-            execute("BEGIN IMMEDIATE TRANSACTION;")
+            Self.execute(sql: "BEGIN IMMEDIATE TRANSACTION;", on: db)
             if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
                 defer { sqlite3_finalize(stmt) }
-                for entry in entries {
-                    let existing = cache.get(entry.itemID)
-                    let mergedExif = entry.exif ?? existing?.exif
-                    let metaJSON = encodeJSON(entry.snapshot.metadata) ?? "{}"
-                    let baseJSON = encodeJSON(entry.snapshot) ?? "{}"
-                    let exifJSON = mergedExif.flatMap { encodeJSON($0) }
-
+                for row in encodedRows {
                     sqlite3_reset(stmt)
                     sqlite3_clear_bindings(stmt)
-                    sqlite3_bind_text(stmt, 1, (entry.itemID as NSString).utf8String, -1, SQLITE_TRANSIENT)
-                    sqlite3_bind_text(stmt, 2, (metaJSON as NSString).utf8String, -1, SQLITE_TRANSIENT)
-                    sqlite3_bind_text(stmt, 3, (baseJSON as NSString).utf8String, -1, SQLITE_TRANSIENT)
-                    if let exifJSON {
+                    sqlite3_bind_text(stmt, 1, (row.itemID as NSString).utf8String, -1, SQLITE_TRANSIENT)
+                    sqlite3_bind_text(stmt, 2, (row.metaJSON as NSString).utf8String, -1, SQLITE_TRANSIENT)
+                    sqlite3_bind_text(stmt, 3, (row.baseJSON as NSString).utf8String, -1, SQLITE_TRANSIENT)
+                    if let exifJSON = row.exifJSON {
                         sqlite3_bind_text(stmt, 4, (exifJSON as NSString).utf8String, -1, SQLITE_TRANSIENT)
                     } else {
                         sqlite3_bind_null(stmt, 4)
@@ -627,39 +900,15 @@ actor MetadataSyncStore {
 
                     if sqlite3_step(stmt) != SQLITE_DONE {
                         let errorMsg = String(cString: sqlite3_errmsg(db))
-                        print("SQLite batch step error: \(errorMsg)")
+                        Self.logger.error("SQLite batch step error: \(errorMsg, privacy: .public)")
                     }
                 }
             }
-            execute("COMMIT;")
+            Self.execute(sql: "COMMIT;", on: db)
         }
 
-        cache.mutateAll { records in
-            for entry in entries {
-                if var rec = records[entry.itemID] {
-                    rec.baseSnapshot = entry.snapshot
-                    if let exif = entry.exif {
-                        rec.exif = exif
-                    }
-                    if rec.syncState != .pendingWrite && rec.syncState != .conflicted {
-                        rec.metadata = entry.snapshot.metadata
-                        rec.syncState = .synced
-                        rec.conflict = nil
-                    }
-                    rec.updatedAt = now
-                    records[entry.itemID] = rec
-                } else {
-                    records[entry.itemID] = MetadataSyncRecord(
-                        itemID: entry.itemID,
-                        metadata: entry.snapshot.metadata,
-                        baseSnapshot: entry.snapshot,
-                        exif: entry.exif,
-                        syncState: .synced,
-                        conflict: nil,
-                        updatedAt: now
-                    )
-                }
-            }
+        for row in encodedRows {
+            cache.set(row.itemID, record: row.updatedRecord)
         }
     }
 
@@ -669,58 +918,64 @@ actor MetadataSyncStore {
         let nowTimestamp = now.timeIntervalSince1970
         let defaultMetaJSON = encodeJSON(CurationMetadata()) ?? "{}"
 
-        // Pre-merge EXIF against cached records in a single lock pass
-        var mergedPairs: [(itemID: String, exif: ExifMetadata)] = []
-        mergedPairs.reserveCapacity(entries.count)
-        cache.mutateAll { records in
-            for entry in entries {
-                let existing = records[entry.itemID]
-                let mergedExif = existing?.exif?.supplementing(with: entry.exif) ?? entry.exif
-                mergedPairs.append((entry.itemID, mergedExif))
-                if var rec = existing {
-                    rec.exif = mergedExif
-                    rec.updatedAt = now
-                    records[entry.itemID] = rec
-                } else {
-                    records[entry.itemID] = MetadataSyncRecord(
-                        itemID: entry.itemID,
-                        metadata: CurationMetadata(),
-                        exif: mergedExif,
-                        syncState: .synced,
-                        updatedAt: now
-                    )
-                }
+        var existingByID = cachedOrLoadedRecords(for: entries.map(\.itemID))
+        var encodedRows: [(itemID: String, exifJSON: String, updatedRecord: MetadataSyncRecord)] = []
+        encodedRows.reserveCapacity(entries.count)
+
+        for entry in entries {
+            let existing = existingByID[entry.itemID]
+            let mergedExif = existing?.exif?.supplementing(with: entry.exif) ?? entry.exif
+            let exifJSON = encodeJSON(mergedExif) ?? "{}"
+            let updated: MetadataSyncRecord
+            if var rec = existing {
+                rec.exif = mergedExif
+                rec.updatedAt = now
+                updated = rec
+            } else {
+                updated = MetadataSyncRecord(
+                    itemID: entry.itemID,
+                    metadata: CurationMetadata(),
+                    exif: mergedExif,
+                    syncState: .synced,
+                    updatedAt: now
+                )
             }
+            existingByID[entry.itemID] = updated
+            encodedRows.append((entry.itemID, exifJSON, updated))
         }
 
-        guard let db else { return }
-        let sql = """
-        INSERT INTO sync_records (item_id, metadata, base_snapshot, exif, sync_state, conflict, updated_at)
-        VALUES (?1, ?2, NULL, ?3, 'synced', NULL, ?4)
-        ON CONFLICT(item_id) DO UPDATE SET
-            exif = excluded.exif,
-            updated_at = excluded.updated_at;
-        """
-        var stmt: OpaquePointer?
-        execute("BEGIN IMMEDIATE TRANSACTION;")
-        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
-            defer { sqlite3_finalize(stmt) }
-            for (itemID, mergedExif) in mergedPairs {
-                let exifJSON = encodeJSON(mergedExif) ?? "{}"
-                sqlite3_reset(stmt)
-                sqlite3_clear_bindings(stmt)
-                sqlite3_bind_text(stmt, 1, (itemID as NSString).utf8String, -1, SQLITE_TRANSIENT)
-                sqlite3_bind_text(stmt, 2, (defaultMetaJSON as NSString).utf8String, -1, SQLITE_TRANSIENT)
-                sqlite3_bind_text(stmt, 3, (exifJSON as NSString).utf8String, -1, SQLITE_TRANSIENT)
-                sqlite3_bind_double(stmt, 4, nowTimestamp)
+        if let db {
+            let sql = """
+            INSERT INTO sync_records (item_id, metadata, base_snapshot, exif, sync_state, conflict, updated_at)
+            VALUES (?1, ?2, NULL, ?3, 'synced', NULL, ?4)
+            ON CONFLICT(item_id) DO UPDATE SET
+                exif = excluded.exif,
+                updated_at = excluded.updated_at;
+            """
+            var stmt: OpaquePointer?
+            Self.execute(sql: "BEGIN IMMEDIATE TRANSACTION;", on: db)
+            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
+                defer { sqlite3_finalize(stmt) }
+                for row in encodedRows {
+                    sqlite3_reset(stmt)
+                    sqlite3_clear_bindings(stmt)
+                    sqlite3_bind_text(stmt, 1, (row.itemID as NSString).utf8String, -1, SQLITE_TRANSIENT)
+                    sqlite3_bind_text(stmt, 2, (defaultMetaJSON as NSString).utf8String, -1, SQLITE_TRANSIENT)
+                    sqlite3_bind_text(stmt, 3, (row.exifJSON as NSString).utf8String, -1, SQLITE_TRANSIENT)
+                    sqlite3_bind_double(stmt, 4, nowTimestamp)
 
-                if sqlite3_step(stmt) != SQLITE_DONE {
-                    let errorMsg = String(cString: sqlite3_errmsg(db))
-                    print("SQLite batch EXIF step error: \(errorMsg)")
+                    if sqlite3_step(stmt) != SQLITE_DONE {
+                        let errorMsg = String(cString: sqlite3_errmsg(db))
+                        Self.logger.error("SQLite batch EXIF step error: \(errorMsg, privacy: .public)")
+                    }
                 }
             }
+            Self.execute(sql: "COMMIT;", on: db)
         }
-        execute("COMMIT;")
+
+        for row in encodedRows {
+            cache.set(row.itemID, record: row.updatedRecord)
+        }
     }
 
     func updateSyncStateBatch(_ entries: [(itemID: String, syncState: SyncState, conflict: MetadataConflict?)]) {
@@ -728,18 +983,21 @@ actor MetadataSyncStore {
         let now = Date()
         let nowTimestamp = now.timeIntervalSince1970
 
+        let encodedEntries: [(itemID: String, syncState: SyncState, conflict: MetadataConflict?, conflictJSON: String?)] = entries.map { entry in
+            (entry.itemID, entry.syncState, entry.conflict, entry.conflict.flatMap { encodeJSON($0) })
+        }
+
         if let db {
             let sql = "UPDATE sync_records SET sync_state = ?1, conflict = ?2, updated_at = ?3 WHERE item_id = ?4;"
             var stmt: OpaquePointer?
-            execute("BEGIN IMMEDIATE TRANSACTION;")
+            Self.execute(sql: "BEGIN IMMEDIATE TRANSACTION;", on: db)
             if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
                 defer { sqlite3_finalize(stmt) }
-                for entry in entries {
-                    let conflictJSON = entry.conflict.flatMap { encodeJSON($0) }
+                for entry in encodedEntries {
                     sqlite3_reset(stmt)
                     sqlite3_clear_bindings(stmt)
                     sqlite3_bind_text(stmt, 1, (entry.syncState.rawValue as NSString).utf8String, -1, SQLITE_TRANSIENT)
-                    if let conflictJSON {
+                    if let conflictJSON = entry.conflictJSON {
                         sqlite3_bind_text(stmt, 2, (conflictJSON as NSString).utf8String, -1, SQLITE_TRANSIENT)
                     } else {
                         sqlite3_bind_null(stmt, 2)
@@ -749,20 +1007,28 @@ actor MetadataSyncStore {
 
                     if sqlite3_step(stmt) != SQLITE_DONE {
                         let errorMsg = String(cString: sqlite3_errmsg(db))
-                        print("SQLite batch syncState step error: \(errorMsg)")
+                        Self.logger.error("SQLite batch syncState step error: \(errorMsg, privacy: .public)")
                     }
                 }
             }
-            execute("COMMIT;")
+            Self.execute(sql: "COMMIT;", on: db)
         }
 
-        cache.mutateAll { records in
-            for entry in entries {
-                if var rec = records[entry.itemID] {
+        let missingFromCache = encodedEntries.filter { entry in
+            !cache.updateIfExists(entry.itemID) { rec in
+                rec.syncState = entry.syncState
+                rec.conflict = entry.conflict
+                rec.updatedAt = now
+            }
+        }
+        if !missingFromCache.isEmpty {
+            let loaded = loadRecordsFromSQLite(for: missingFromCache.map(\.itemID))
+            for entry in missingFromCache {
+                if var rec = loaded[entry.itemID] {
                     rec.syncState = entry.syncState
                     rec.conflict = entry.conflict
                     rec.updatedAt = now
-                    records[entry.itemID] = rec
+                    cache.set(entry.itemID, record: rec)
                 }
             }
         }
