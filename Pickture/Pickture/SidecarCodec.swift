@@ -237,10 +237,8 @@ nonisolated enum SidecarCodec {
             }
 
             let updatedData = try update(xmlData: existingData, with: curation)
-            if updatedData == existingData {
-                if index == 0 { primaryWrittenData = updatedData }
-                continue
-            }
+            if index == 0 { primaryWrittenData = updatedData }
+            if updatedData == existingData { continue }
 
             if !hasCachedListing {
                 let dir = stdURL.deletingLastPathComponent()
@@ -258,9 +256,6 @@ nonisolated enum SidecarCodec {
                 knownExists: knownExists
             )
             actualWritten.append(writtenURL)
-            if index == 0 {
-                primaryWrittenData = updatedData
-            }
 
             let writtenDir = writtenURL.deletingLastPathComponent().standardizedFileURL
             DirectoryListingCache.shared.insertURL(writtenURL, for: writtenDir)

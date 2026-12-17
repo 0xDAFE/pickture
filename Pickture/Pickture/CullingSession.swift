@@ -97,7 +97,7 @@ private nonisolated final class SessionTeardownBox: @unchecked Sendable {
         state.withLock { $0.fullRAWEvictionObserverID = id }
     }
 
-    func teardown() {
+    func teardown(decodedCache: DecodedImageCache) {
         let snapshot = state.withLock { state -> (
             tasks: [Task<Void, Never>],
             openTask: Task<Void, Error>?,
@@ -127,7 +127,7 @@ private nonisolated final class SessionTeardownBox: @unchecked Sendable {
         }
         _ = snapshot.memoryObserver
         if let evictionObserverID = snapshot.evictionObserverID {
-            DecodedImageCache.shared.removeFullRAWEvictionObserver(evictionObserverID)
+            decodedCache.removeFullRAWEvictionObserver(evictionObserverID)
         }
         for url in snapshot.urls {
             DirectoryListingCache.shared.clear(under: url)
@@ -801,7 +801,12 @@ final class CullingSession: CullingInteractionTarget {
         ByteCountFormatter.string(fromByteCount: cacheSizeLimitBytes, countStyle: .file)
     }
 
-    init(storageRootURL: URL? = nil, cacheDirectoryURL: URL? = nil, subfolderMode: SubfolderMode = .immediate) {
+    init(
+        storageRootURL: URL? = nil,
+        cacheDirectoryURL: URL? = nil,
+        subfolderMode: SubfolderMode = .immediate,
+        decodedCache: DecodedImageCache = .shared
+    ) {
         let resolvedStorageRoot: URL
         let resolvedCacheDir: URL
         if let storageRootURL {
@@ -818,20 +823,20 @@ final class CullingSession: CullingInteractionTarget {
         self.subfolderMode = subfolderMode
         self.storageRootURL = resolvedStorageRoot
         self.folderAccessService = FolderAccessService(storageRootURL: resolvedStorageRoot)
-        self.mediaPipeline = MediaPipeline(cacheDirectoryURL: resolvedCacheDir)
+        self.mediaPipeline = MediaPipeline(cacheDirectoryURL: resolvedCacheDir, decodedCache: decodedCache)
         let pipeline = self.mediaPipeline
         self.prefetchCoordinator = PrefetchCoordinator(
             cacheCapacityProvider: {
-                DecodedImageCache.shared.countLimit
+                decodedCache.countLimit
             },
             isItemCached: { [weak pipeline] item, source in
                 guard let pipeline else { return false }
-                let key = pipeline.previewCacheKey(for: item, previewSource: source, maxPixelSize: 2048)
-                return DecodedImageCache.shared.image(forKey: key) != nil
+                let key = pipeline.previewCacheKey(for: item, previewSource: source)
+                return decodedCache.image(forKey: key) != nil
             },
             previewFetcher: { [weak pipeline] item, source in
                 guard let pipeline else { return }
-                _ = await pipeline.loadPreviewImage(for: item, previewSource: source, maxPixelSize: 2048)
+                _ = await pipeline.loadPreviewImage(for: item, previewSource: source)
             }
         )
         let syncStoreURL = resolvedStorageRoot.appendingPathComponent("MetadataSyncStore", isDirectory: true)
@@ -841,7 +846,7 @@ final class CullingSession: CullingInteractionTarget {
         self.setupMetadataSyncEngineBindings()
         self.interactionController.target = self
         self.teardownBox.setPrefetchCoordinator(self.prefetchCoordinator)
-        let evictionObserverID = DecodedImageCache.shared.addFullRAWEvictionObserver { [weak self] evictedKey in
+        let evictionObserverID = decodedCache.addFullRAWEvictionObserver { [weak self] evictedKey in
             Task { @MainActor [weak self] in
                 self?.handleFullRAWCacheEviction(forKey: evictedKey)
             }
@@ -856,7 +861,7 @@ final class CullingSession: CullingInteractionTarget {
     }
 
     deinit {
-        teardownBox.teardown()
+        teardownBox.teardown(decodedCache: mediaPipeline.decodedCache)
     }
 
     private func syncTrackedFolderURLs() {
@@ -865,7 +870,7 @@ final class CullingSession: CullingInteractionTarget {
 
     /// Purges transient in-memory pixel/GPU/aspect-ratio/full-RAW caches on memory warnings or backgrounding.
     public func purgeTransientMemory() {
-        DecodedImageCache.shared.clear()
+        mediaPipeline.decodedCache.clear()
         MetalDownsampler.clearCaches()
         if !loadedFullRAWItemIDs.isEmpty {
             loadedFullRAWItemIDs.removeAll()
@@ -1032,7 +1037,7 @@ final class CullingSession: CullingInteractionTarget {
     }
 
     func clearMediaCache() async {
-        DecodedImageCache.shared.clear()
+        mediaPipeline.decodedCache.clear()
         thumbnailAspectRatios.removeAll()
         loadedFullRAWItemIDs.removeAll()
         loadedFullRAWCacheKeys.removeAll()
@@ -1757,11 +1762,11 @@ final class CullingSession: CullingInteractionTarget {
         return data
     }
 
-    func previewCacheKey(for item: MediaItem, maxPixelSize: Int = 2048) -> String {
+    func previewCacheKey(for item: MediaItem, maxPixelSize: Int = MediaPipeline.filmstripPreviewSize) -> String {
         mediaPipeline.previewCacheKey(for: item, previewSource: previewSource, maxPixelSize: maxPixelSize)
     }
 
-    func inMemoryPreviewImage(for item: MediaItem, maxPixelSize: Int = 2048) -> CGImage? {
+    func inMemoryPreviewImage(for item: MediaItem, maxPixelSize: Int = MediaPipeline.filmstripPreviewSize) -> CGImage? {
         mediaPipeline.inMemoryPreviewImage(for: item, previewSource: previewSource, maxPixelSize: maxPixelSize)
     }
 
@@ -1769,7 +1774,7 @@ final class CullingSession: CullingInteractionTarget {
         mediaPipeline.inMemoryFullRAWImage(for: item)
     }
 
-    func cachedPreviewImage(for item: MediaItem, maxPixelSize: Int = 2048) async -> CGImage? {
+    func cachedPreviewImage(for item: MediaItem, maxPixelSize: Int = MediaPipeline.filmstripPreviewSize) async -> CGImage? {
         await mediaPipeline.cachedPreviewImage(for: item, previewSource: previewSource, maxPixelSize: maxPixelSize)
     }
 
@@ -1777,11 +1782,11 @@ final class CullingSession: CullingInteractionTarget {
         await mediaPipeline.cachedFullRAWImage(for: item)
     }
 
-    func loadPreviewImage(for item: MediaItem, maxPixelSize: Int = 2048) async -> CGImage? {
+    func loadPreviewImage(for item: MediaItem, maxPixelSize: Int = MediaPipeline.filmstripPreviewSize) async -> CGImage? {
         await mediaPipeline.loadPreviewImage(for: item, previewSource: previewSource, maxPixelSize: maxPixelSize)
     }
 
-    func loadPreviewImageData(for item: MediaItem, maxPixelSize: Int = 2048) async -> Data? {
+    func loadPreviewImageData(for item: MediaItem, maxPixelSize: Int = MediaPipeline.filmstripPreviewSize) async -> Data? {
         await mediaPipeline.loadPreviewImageData(for: item, previewSource: previewSource, maxPixelSize: maxPixelSize)
     }
 
@@ -1804,7 +1809,7 @@ final class CullingSession: CullingInteractionTarget {
     }
 
     private func handleFullRAWCacheEviction(forKey key: String) {
-        guard DecodedImageCache.shared.image(forKey: key) == nil else { return }
+        guard mediaPipeline.decodedCache.image(forKey: key) == nil else { return }
         let matchingIDs = loadedFullRAWCacheKeys.compactMap { entry in
             entry.value == key ? entry.key : nil
         }
@@ -1819,7 +1824,7 @@ final class CullingSession: CullingInteractionTarget {
         var evictedIDs: [String] = []
         for id in loadedFullRAWItemIDs {
             if let key = loadedFullRAWCacheKeys[id] {
-                if DecodedImageCache.shared.image(forKey: key) == nil {
+                if mediaPipeline.decodedCache.image(forKey: key) == nil {
                     evictedIDs.append(id)
                 }
             } else {

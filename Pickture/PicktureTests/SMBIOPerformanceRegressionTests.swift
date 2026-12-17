@@ -450,23 +450,56 @@ struct SMBIOPerformanceRegressionTests {
         #expect(max(previewResult.cgImage.width, previewResult.cgImage.height) == 2048)
     }
 
+    private func makeRAF(embedding jpeg: Data) -> Data {
+        let jpegOffset: UInt32 = 256
+        var rafData = Data(count: Int(jpegOffset))
+        let magic = Data("FUJIFILMCCD-RAW ".utf8)
+        rafData.replaceSubrange(0..<magic.count, with: magic)
+        writeUInt32BE(jpegOffset, to: &rafData, at: 84)
+        writeUInt32BE(UInt32(jpeg.count), to: &rafData, at: 88)
+        rafData.append(jpeg)
+        return rafData
+    }
+
+    @Test("A temporary RAW failure cannot promote the paired JPEG into the RAW grid cache")
+    @MainActor
+    func pairedPreviewRecovery() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let raw = root.appendingPathComponent("pair.raf")
+        let jpeg = root.appendingPathComponent("pair.jpg")
+        try makeJPEGData(width: 800, height: 400).write(to: jpeg)
+        try makeRAF(embedding: makeJPEGData(width: 400, height: 800)).write(to: raw)
+        let items = try MediaDiscovery.discoverItems(inSingleDirectory: root, rootURL: root)
+        let item = try #require(items.first)
+        let pipeline = MediaPipeline(cacheDirectoryURL: root.appendingPathComponent("cache"))
+        await pipeline.applyStorageVolumeProfile(.networkShare)
+        let missing = root.appendingPathComponent("offline")
+        try FileManager.default.moveItem(at: raw, to: missing)
+        let fallback = try #require(await pipeline.loadPreviewImageData(for: item, previewSource: .preferRAW))
+        let rasterKey = pipeline.previewCacheKey(for: item, previewSource: .preferRaster)
+        #expect(await pipeline.cache.readData(forKey: rasterKey) == fallback)
+        #expect(await pipeline.cachedPreviewImage(for: item, previewSource: .preferRAW) == nil)
+        let fallbackGrid = try #require(await pipeline.loadThumbnailData(for: item, previewSource: .preferRAW))
+        let rasterGridKey = pipeline.thumbnailCacheKey(for: item, previewSource: .preferRaster)
+        #expect(await pipeline.cache.readData(forKey: rasterGridKey) == fallbackGrid)
+        #expect(await pipeline.cachedThumbnailImage(for: item, previewSource: .preferRAW) == nil)
+        try FileManager.default.moveItem(at: missing, to: raw)
+        let grid = try #require(await pipeline.loadThumbnailImage(for: item, previewSource: .preferRAW))
+        #expect(grid.height > grid.width)
+        let preview = try #require(await pipeline.loadPreviewImage(for: item, previewSource: .preferRAW))
+        #expect(preview.height > preview.width)
+        let raster = try #require(await pipeline.cachedPreviewImage(for: item, previewSource: .preferRaster))
+        #expect(raster.width > raster.height)
+    }
+
     @Test("RAWPreviewExtractor extracts Fujifilm .RAF orientation from embedded JPEG EXIF")
     func rawPreviewExtractorRAFOrientationFromEmbeddedJPEG() async throws {
         let root = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
 
-        // Landscape 400x200 JPEG tagged with EXIF orientation 6 (90 deg CW -> portrait 200x400)
-        let orientedJPEG = makeJPEGData(width: 400, height: 200, orientation: 6)
-        let jpegOffset: UInt32 = 256
-        var rafData = Data(count: Int(jpegOffset) + orientedJPEG.count)
-        let magic = Data("FUJIFILMCCD-RAW ".utf8)
-        rafData.replaceSubrange(0..<magic.count, with: magic)
-        writeUInt32BE(jpegOffset, to: &rafData, at: 84)
-        writeUInt32BE(UInt32(orientedJPEG.count), to: &rafData, at: 88)
-        rafData.replaceSubrange(Int(jpegOffset)..<(Int(jpegOffset) + orientedJPEG.count), with: orientedJPEG)
-
         let rafURL = root.appendingPathComponent("portrait.raf")
-        try rafData.write(to: rafURL)
+        try makeRAF(embedding: makeJPEGData(width: 400, height: 200, orientation: 6)).write(to: rafURL)
 
         let result = try #require(await RAWPreviewExtractor.extractEmbeddedPreview(from: rafURL, maxPixelSize: 1024))
         #expect(result.cgImage.height > result.cgImage.width)

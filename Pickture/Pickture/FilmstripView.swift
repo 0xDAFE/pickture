@@ -1275,7 +1275,7 @@ struct FilmstripImageCanvasView: View {
             return fullRaw
         }
         return previewImage
-            ?? session.inMemoryPreviewImage(for: item, maxPixelSize: 2048)
+            ?? session.inMemoryPreviewImage(for: item)
             ?? session.inMemoryThumbnailImage(for: item, maxPixelSize: 360)
     }
 
@@ -1551,7 +1551,7 @@ struct FilmstripImageCanvasView: View {
     }
 
     private func loadPreviewTask(in containerSize: CGSize) async {
-        if let inMemory = session.inMemoryPreviewImage(for: item, maxPixelSize: 2048) {
+        if let inMemory = session.inMemoryPreviewImage(for: item) {
             previewImage = inMemory
             updatePanOffsetForDecodedImage(inMemory, in: containerSize)
             return
@@ -1559,7 +1559,7 @@ struct FilmstripImageCanvasView: View {
         previewImage = nil
         isLoading = true
         defer { isLoading = false }
-        let decoded = await session.loadPreviewImage(for: item, maxPixelSize: 2048)
+        let decoded = await session.loadPreviewImage(for: item)
         if !Task.isCancelled {
             previewImage = decoded
             if let decoded {
