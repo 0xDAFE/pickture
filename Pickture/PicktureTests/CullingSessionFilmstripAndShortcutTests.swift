@@ -946,6 +946,65 @@ struct CullingSessionFilmstripAndShortcutTests {
     }
 
     #if canImport(UIKit)
+    private func makeRatingFixture(at root: URL) throws -> (CullingSession, MediaItem) {
+        try createTestJPEG(at: root.appendingPathComponent("photo.jpg"))
+        let session = CullingSession(storageRootURL: root.appendingPathComponent(".store"))
+        try session.openFolder(at: root)
+        let item = try #require(session.selectedItem)
+        return (session, item)
+    }
+
+    @Test("Automatic filmstrip ratings fit one row even when the full set would wrap")
+    func automaticRatingsFitOneRow() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (session, item) = try makeRatingFixture(at: root)
+        let defaults = try #require(UserDefaults(suiteName: UUID().uuidString))
+
+        for compact in [true, false] {
+            let bar = FilmstripCurationBarView(
+                item: item, session: session, isCompactLayout: compact, isCompactHeight: false
+            )
+            .defaultAppStorage(defaults)
+            let host = UIHostingController(rootView: bar)
+            let narrow = host.sizeThatFits(in: CGSize(width: 375, height: 400))
+            let wide = host.sizeThatFits(in: CGSize(width: 1024, height: 400))
+            #expect(narrow.height == wide.height)
+            #expect(wide.height >= 44)
+            if !compact {
+                #expect(wide.width > narrow.width)
+            }
+        }
+    }
+
+    @Test("Custom ratings can hide flags, stack stars and colors, or leave no bar")
+    func customFilmstripRatingTools() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (session, item) = try makeRatingFixture(at: root)
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(false, forKey: "filmstrip.ratings.automatic")
+        defaults.set(false, forKey: "filmstrip.ratings.flags")
+
+        func height(stars: Bool, colors: Bool) -> CGFloat {
+            defaults.set(stars, forKey: "filmstrip.ratings.stars")
+            defaults.set(colors, forKey: "filmstrip.ratings.colors")
+            let bar = FilmstripCurationBarView(
+                item: item, session: session, isCompactLayout: true, isCompactHeight: false
+            )
+            .defaultAppStorage(defaults)
+            return UIHostingController(rootView: bar).sizeThatFits(in: CGSize(width: 375, height: 400)).height
+        }
+
+        let starsOnly = height(stars: true, colors: false)
+        #expect(starsOnly > 0)
+        #expect(height(stars: false, colors: true) == starsOnly)
+        #expect(height(stars: true, colors: true) > starsOnly)
+        #expect(height(stars: false, colors: false) == 0)
+    }
+
     @Test("FilmstripImageCanvasView and FilmstripVideoCanvasView tear down cleanly on memory warning and disappear")
     func filmstripCanvasesHandleMemoryWarningAndDisappear() async throws {
         let root = try makeTemporaryDirectory()
