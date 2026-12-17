@@ -2,6 +2,9 @@ import CoreGraphics
 import Foundation
 import SwiftUI
 import Testing
+#if canImport(UIKit)
+import UIKit
+#endif
 @testable import Pickture
 
 @MainActor
@@ -23,6 +26,84 @@ struct DecoupledCellInvalidationTests {
             sidecarURL: nil
         )
     }
+
+    #if canImport(UIKit)
+    @Test("Scrolling mixed grid rows keeps the scroll extent stable and checks the cache once per load")
+    func gridScrollExtentStaysStable() async throws {
+        let items = (0..<120).map { index in
+            makeDummyMediaItem(
+                id: "item-\(index)",
+                baseName: "IMG_\(index)",
+                kind: index.isMultiple(of: 5) ? .video : .photo
+            )
+        }
+        func thumbnail(width: CGFloat, height: CGFloat) throws -> CGImage {
+            let renderer = UIGraphicsImageRenderer(size: CGSize(width: width, height: height))
+            return try #require(renderer.image { _ in }.cgImage)
+        }
+        let portrait = try thumbnail(width: 16, height: 24)
+        let landscape = try thumbnail(width: 24, height: 16)
+        var lookups = 0
+        var misses = 0
+        var loads = 0
+        var cache: [String: CGImage] = [:]
+        let grid = ScrollView {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 185, maximum: 260), spacing: 12)], spacing: 12) {
+                ForEach(items) { item in
+                    MediaGridCellView(
+                        item: item,
+                        curation: CurationMetadata(),
+                        syncState: .synced,
+                        isSelected: false,
+                        cachedThumbnailProvider: {
+                            lookups += 1
+                            if cache[item.id] == nil { misses += 1 }
+                            return cache[item.id]
+                        },
+                        loadThumbnail: {
+                            loads += 1
+                            // A cold load suspends while the cell's appearance handler runs.
+                            await Task.yield()
+                            return item.kind == .video ? landscape : portrait
+                        },
+                        onThumbnailLoaded: { image in
+                            cache[item.id] = image
+                        }
+                    )
+                }
+            }
+        }
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let host = UIHostingController(rootView: grid)
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true }
+        host.view.layoutIfNeeded()
+
+        func findScrollView(in view: UIView) -> UIScrollView? {
+            if let scroll = view as? UIScrollView { return scroll }
+            for child in view.subviews {
+                if let scroll = findScrollView(in: child) { return scroll }
+            }
+            return nil
+        }
+
+        let scroll = try #require(findScrollView(in: host.view))
+        let height = scroll.contentSize.height
+        #expect(height > scroll.bounds.height)
+        for fraction: CGFloat in [0, 0.25, 0.5, 0.75, 0.5, 0.25, 0] {
+            let target = (height - scroll.bounds.height) * fraction
+            scroll.contentOffset.y = target
+            try await Task.sleep(for: .milliseconds(80))
+            #expect(abs(scroll.contentSize.height - height) <= 1)
+            #expect(abs(scroll.contentOffset.y - target) <= 1)
+        }
+        #expect(loads > 0)
+        #expect(lookups > misses)
+        #expect(misses == loads)
+    }
+    #endif
 
     // MARK: - Acceptance Criterion 1: No Storage or Reference to CullingSession
 
