@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 
 nonisolated enum PreviewExtractionStrategy: String, Sendable {
     case embeddedPreview
+    case cachedPreview
     case fullDecodeFallback
     case videoFrameGenerator
 }

@@ -171,6 +171,7 @@ nonisolated enum SidecarCodec {
     // MARK: - XMP Round-Trip Serialization & Disk Persistence
 
     nonisolated struct WriteResult: Sendable {
+        /// Only targets that needed a write. The primary snapshot is also returned on a no-op.
         let writtenURLs: [URL]
         let primaryWrittenData: Data?
     }
@@ -236,6 +237,10 @@ nonisolated enum SidecarCodec {
             }
 
             let updatedData = try update(xmlData: existingData, with: curation)
+            if updatedData == existingData {
+                if index == 0 { primaryWrittenData = updatedData }
+                continue
+            }
 
             if !hasCachedListing {
                 let dir = stdURL.deletingLastPathComponent()
@@ -395,10 +400,14 @@ nonisolated enum SidecarCodec {
             throw CocoaError(.fileReadCorruptFile)
         }
 
-        // Apply curation changes across all description nodes
+        // Even matching ratings may require repairing missing or inconsistent
+        // companion tags. Compare the complete DOM before and after applying
+        // those repairs, retaining the original bytes (and digest) on a no-op.
+        let originalXML = tree.extractCurationMetadata() == curation ? tree.serialize() : nil
         tree.apply(curation: curation)
 
         let serializedXML = tree.serialize()
+        if serializedXML == originalXML { return xmlData }
         var outputData = Data()
         if tree.hasBOM {
             outputData.append(contentsOf: [0xEF, 0xBB, 0xBF])

@@ -20,10 +20,12 @@ actor ImageDecoderActor {
     /// Marked `@concurrent nonisolated` so parallel callers do not serialize behind the actor's
     /// mailbox or retain compressed `Data` buffers in queued suspensions.
     ///
-    /// - Parameter data: Encoded image data (JPEG, HEIC, PNG, etc.).
+    /// - Parameters:
+    ///   - data: Encoded image data (JPEG, HEIC, PNG, etc.).
+    ///   - maxPixelSize: Longest requested edge. Omit for full-resolution decoding.
     /// - Returns: The decompressed `CGImage`, or `nil` if decoding failed or the task was cancelled.
     @concurrent
-    nonisolated func decode(from data: Data) async -> CGImage? {
+    nonisolated func decode(from data: Data, maxPixelSize: Int? = nil) async -> CGImage? {
         guard !Task.isCancelled else { return nil }
 
         return autoreleasepool {
@@ -35,17 +37,22 @@ actor ImageDecoderActor {
 
             guard !Task.isCancelled else { return nil }
 
-            let options: [CFString: Any] = [
+            var options: [CFString: Any] = [
                 kCGImageSourceShouldCache: false,
                 kCGImageSourceShouldCacheImmediately: true,
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceCreateThumbnailWithTransform: true
             ]
 
+            // A small compressed JPEG may still contain a full-size embedded RAW preview.
+            if let maxPixelSize {
+                options[kCGImageSourceThumbnailMaxPixelSize] = max(1, maxPixelSize)
+            }
+
             let image: CGImage?
             if let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
                 image = thumbnail
-            } else if !Task.isCancelled {
+            } else if maxPixelSize == nil, !Task.isCancelled {
                 let fallbackOptions: [CFString: Any] = [
                     kCGImageSourceShouldCache: false,
                     kCGImageSourceShouldCacheImmediately: true

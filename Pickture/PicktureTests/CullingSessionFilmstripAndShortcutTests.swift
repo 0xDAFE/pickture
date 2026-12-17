@@ -10,6 +10,9 @@ import UIKit
 import UniformTypeIdentifiers
 @testable import Pickture
 
+// These tests clear the process-wide decoded image cache between RAW loads.
+// Main actor isolation alone allows another test to interleave at each await.
+@Suite(.serialized)
 @MainActor
 struct CullingSessionFilmstripAndShortcutTests {
 

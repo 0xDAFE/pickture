@@ -93,11 +93,12 @@ nonisolated enum MediaDiscovery {
         storagePathPrefix: String?,
         fileManager: FileManager
     ) throws -> (items: [MediaItem], subdirectories: [URL]) {
-        let propertyKeys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey, .isHiddenKey, .isPackageKey]
+        // Package detection can trigger several SMB round trips per file.
+        // Only a directory we might descend into needs that check.
         let contents = try fileManager.contentsOfDirectory(
             at: directoryURL,
-            includingPropertiesForKeys: propertyKeys,
-            options: [.skipsHiddenFiles, .skipsPackageDescendants]
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
         )
         DirectoryListingCache.shared.setContents(contents, for: directoryURL)
 
@@ -107,13 +108,14 @@ nonisolated enum MediaDiscovery {
         var subdirectories: [URL] = []
 
         for fileURL in contents {
-            let values = try? fileURL.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .isPackageKey])
+            let values = try? fileURL.resourceValues(forKeys: [.isDirectoryKey])
             if values?.isDirectory == true {
-                if let storagePathPrefix, values?.isPackage != true {
+                if let storagePathPrefix {
                     let standardized = fileURL.standardizedFileURL
                     let isStoragePath = standardized.path == storagePathPrefix
                         || standardized.path.hasPrefix(storagePathPrefix + "/")
-                    if !isStoragePath && !Self.isIgnoredNonMediaDirectory(name: standardized.lastPathComponent) {
+                    if !isStoragePath, !Self.isIgnoredNonMediaDirectory(name: standardized.lastPathComponent),
+                       (try? fileURL.resourceValues(forKeys: [.isPackageKey]).isPackage) != true {
                         subdirectories.append(standardized)
                     }
                 }

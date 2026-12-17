@@ -4,6 +4,38 @@ import Testing
 
 @Suite("MediaDiscovery Seam Tests")
 struct MediaDiscoveryTests {
+    private nonisolated final class ListingManager: FileManager, @unchecked Sendable {
+        override func contentsOfDirectory(
+            at url: URL, includingPropertiesForKeys keys: [URLResourceKey]?,
+            options mask: FileManager.DirectoryEnumerationOptions = []
+        ) throws -> [URL] {
+            #expect(keys?.contains(.isPackageKey) == false)
+            return try super.contentsOfDirectory(at: url, includingPropertiesForKeys: keys, options: mask)
+        }
+    }
+
+    @Test("Discovery checks packages only for subdirectories and excludes hidden files")
+    func leanDirectoryListing() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let manager = ListingManager()
+        let package = root.appendingPathComponent("Ignored.app", isDirectory: true)
+        let folder = root.appendingPathComponent("Folder.jpg", isDirectory: true)
+        for directory in [package, folder] {
+            try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+            try Data().write(to: directory.appendingPathComponent("inside.jpg"))
+        }
+        try Data().write(to: root.appendingPathComponent(".hidden.jpg"))
+        try Data().write(to: root.appendingPathComponent("visible.dng"))
+        let items = try MediaDiscovery.discoverItems(
+            in: root, mode: .recursive, storageRootURL: root.appendingPathComponent("store"),
+            fileManager: manager
+        )
+        #expect(Set(items.map(\.baseName)) == ["inside", "visible"])
+        #expect(items.count == 2)
+        #expect(items.first { $0.baseName == "inside" }?.relativeDirectoryPath == "Folder.jpg")
+    }
+
 
     private func makeTemporaryDirectory() throws -> URL {
         let base = FileManager.default.temporaryDirectory
