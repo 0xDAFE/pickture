@@ -85,10 +85,7 @@ struct PicktureCommands: Commands {
 
             Toggle("Include Subfolders", isOn: $session.isRecursiveSubfolderMode)
 
-            Picker("Filmstrip Dock Position", selection: $session.filmstripDockPosition) {
-                Text("Bottom").tag(FilmstripDockPosition.bottom)
-                Text("Right").tag(FilmstripDockPosition.right)
-            }
+            FilmstripDockPicker(session: session)
 
             Divider()
 

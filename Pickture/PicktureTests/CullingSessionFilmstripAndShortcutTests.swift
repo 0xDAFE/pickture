@@ -1057,4 +1057,26 @@ struct CullingSessionFilmstripAndShortcutTests {
     #endif
 }
 
+extension CullingSessionFilmstripAndShortcutTests {
+    @Test("Automatic drawer placement follows the available workspace and honors explicit choices")
+    func drawerPlacement() {
+        let wide = CGSize(width: 1133, height: 638)
+        let tall = CGSize(width: 402, height: 724)
+        #expect(CullingLayoutCalculator.drawerPosition(in: wide, override: nil) == .right)
+        #expect(CullingLayoutCalculator.drawerPosition(in: tall, override: nil) == .bottom)
+        #expect(CullingLayoutCalculator.drawerPosition(in: wide, override: .bottom) == .bottom)
+        #expect(CullingLayoutCalculator.drawerPosition(in: tall, override: .right) == .right)
+    }
 
+    @Test("Dragging outward closes the drawer, inward opens it, and small or cross-axis drags leave it alone")
+    func drawerDrag() {
+        let bottom = FilmstripDockPosition.bottom
+        let right = FilmstripDockPosition.right
+        #expect(bottom.expansionAfterDrag(CGSize(width: 0, height: 20)) == false)
+        #expect(bottom.expansionAfterDrag(CGSize(width: 0, height: -24)) == true)
+        #expect(right.expansionAfterDrag(CGSize(width: 30, height: 0)) == false)
+        #expect(right.expansionAfterDrag(CGSize(width: -23, height: 0)) == true)
+        #expect(right.expansionAfterDrag(CGSize(width: 18, height: 0)) == nil)
+        #expect(bottom.expansionAfterDrag(CGSize(width: 95, height: 22)) == nil)
+    }
+}

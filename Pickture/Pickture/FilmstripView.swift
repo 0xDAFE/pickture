@@ -12,52 +12,25 @@ import UIKit
 struct FilmstripView: View {
     let session: CullingSession
 
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @Environment(\.verticalSizeClass) private var verticalSizeClass
-
     @ScaledMetric(relativeTo: .caption) private var bottomDockHeight: CGFloat = 138
-    @ScaledMetric(relativeTo: .caption) private var compactBottomDockHeight: CGFloat = 112
     @ScaledMetric(relativeTo: .caption) private var rightDockWidth: CGFloat = 144
-    @ScaledMetric(relativeTo: .caption) private var compactRightDockWidth: CGFloat = 132
-
-    private var isCompactWidth: Bool {
-        horizontalSizeClass == .compact
-    }
-
-    private var isCompactHeight: Bool {
-        verticalSizeClass == .compact
-    }
-
-    private var effectiveDockPosition: FilmstripDockPosition {
-        isCompactHeight ? .right : session.filmstripDockPosition
-    }
 
     var body: some View {
         VStack(spacing: 0) {
             FilmstripConflictBannerView(session: session)
-
-            switch effectiveDockPosition {
-            case .bottom:
-                VStack(spacing: 0) {
-                    FilmstripMainCanvasSection(session: session)
-
-                    Divider()
-
-                    FilmstripThumbnailStripSection(session: session, position: .bottom)
-                        .frame(height: isCompactWidth ? max(112, compactBottomDockHeight) : max(138, bottomDockHeight))
-                        .background(.bar)
-                }
-            case .right:
-                HStack(spacing: 0) {
-                    FilmstripMainCanvasSection(session: session)
-
-                    Divider()
-
-                    FilmstripThumbnailStripSection(session: session, position: .right)
-                        .frame(width: isCompactHeight ? max(132, compactRightDockWidth) : max(144, rightDockWidth))
-                        .background(.bar)
-                }
+            #if os(iOS)
+            FilmstripDrawer(session: session)
+            #else
+            let side = session.filmstripDockPosition == .right
+            let layout = side ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
+            layout {
+                FilmstripMainCanvasSection(session: session) { EmptyView() }
+                Divider()
+                FilmstripThumbnailStripSection(session: session, position: session.filmstripDockPosition)
+                    .frame(width: side ? max(144, rightDockWidth) : nil, height: side ? nil : max(138, bottomDockHeight))
+                    .background(.bar)
             }
+            #endif
         }
     }
 }
@@ -115,8 +88,9 @@ private struct FilmstripConflictBannerView: View {
     }
 }
 
-private struct FilmstripMainCanvasSection: View {
+struct FilmstripMainCanvasSection<DrawerHandle: View>: View {
     let session: CullingSession
+    @ViewBuilder let drawerHandle: () -> DrawerHandle
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
@@ -130,7 +104,7 @@ private struct FilmstripMainCanvasSection: View {
     }
 
     private var usesDedicatedCurationFooter: Bool {
-        isCompactWidth || isCompactHeight || session.selectedItem?.kind == .video
+        session.selectedItem?.kind == .video
     }
 
     var body: some View {
@@ -145,15 +119,28 @@ private struct FilmstripMainCanvasSection: View {
                 .clipped()
 
             if usesDedicatedCurationFooter, let currentItem = session.selectedItem {
-                FilmstripCurationBarView(
-                    item: currentItem,
-                    session: session,
-                    isCompactLayout: isCompactWidth || isCompactHeight,
-                    isCompactHeight: isCompactHeight
-                )
+                curationRow(for: currentItem)
+                #if os(iOS)
+                .frame(minHeight: 56)
+                #endif
             }
         }
         .background(Color.black.opacity(0.92), ignoresSafeAreaEdges: [.leading, .bottom])
+    }
+
+    private func curationRow(for item: MediaItem) -> some View {
+        // Align both centers without taking the handle's width out of the canvas.
+        ZStack(alignment: .trailing) {
+            FilmstripCurationBarView(
+                item: item,
+                session: session,
+                isCompactLayout: isCompactWidth || isCompactHeight,
+                isCompactHeight: isCompactHeight
+            )
+            .frame(maxWidth: .infinity)
+            drawerHandle()
+        }
+        .frame(maxWidth: .infinity, alignment: .trailing)
     }
 
     // MARK: - Main Canvas Area
@@ -206,15 +193,13 @@ private struct FilmstripMainCanvasSection: View {
                         Spacer()
 
                         if !usesDedicatedCurationFooter {
-                            FilmstripCurationBarView(
-                                item: currentItem,
-                                session: session,
-                                isCompactLayout: false,
-                                isCompactHeight: isCompactHeight
-                            )
-                            .padding(.bottom, 12)
+                            curationRow(for: currentItem)
+                                .padding(.bottom, 12)
                         }
                     }
+                    .opacity(session.isPhotoFocusModeEnabled ? 0 : 1)
+                    .allowsHitTesting(!session.isPhotoFocusModeEnabled)
+                    .accessibilityHidden(session.isPhotoFocusModeEnabled)
                 }
             }
         } else {
@@ -223,6 +208,9 @@ private struct FilmstripMainCanvasSection: View {
                 systemImage: "photo.on.rectangle",
                 description: Text("Select an item in the filmstrip or grid to preview.")
             )
+            .overlay(alignment: .bottomTrailing) {
+                drawerHandle().padding(.bottom, 12)
+            }
         }
     }
 }
@@ -255,7 +243,7 @@ private struct FilmstripBorderTapOverlayView: View {
                 Color.white.opacity(0.001)
                     .frame(width: max(zoneWidth, 44))
                     .overlay(alignment: .leading) {
-                        if session.canSelectPreviousItem {
+                        if !session.isPhotoFocusModeEnabled && session.canSelectPreviousItem {
                             Image(systemName: "chevron.left")
                                 .font(.title3.weight(.bold))
                                 .foregroundStyle(.white.opacity(0.85))
@@ -281,7 +269,7 @@ private struct FilmstripBorderTapOverlayView: View {
                 Color.white.opacity(0.001)
                     .frame(width: max(zoneWidth, 44))
                     .overlay(alignment: .trailing) {
-                        if session.canSelectNextItem {
+                        if !session.isPhotoFocusModeEnabled && session.canSelectNextItem {
                             Image(systemName: "chevron.right")
                                 .font(.title3.weight(.bold))
                                 .foregroundStyle(.white.opacity(0.85))
@@ -303,6 +291,29 @@ private struct FilmstripBorderTapOverlayView: View {
     }
 }
 
+#if os(iOS)
+/// Keep the selected tool set centered until its trailing edge reaches the drawer handle.
+private struct RatingToolsLayout: Layout {
+    let clearance: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let tools = subviews.first else { return .zero }
+        let available = proposal.width.map { max(0, $0 - clearance) }
+        let size = tools.sizeThatFits(ProposedViewSize(width: available, height: proposal.height))
+        let centeredWidth = size.width + 2 * clearance
+        return CGSize(width: min(proposal.width ?? centeredWidth, centeredWidth), height: size.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let tools = subviews.first else { return }
+        let available = ProposedViewSize(width: max(0, bounds.width - clearance), height: bounds.height)
+        let width = tools.sizeThatFits(available).width
+        let center = min(bounds.midX, bounds.maxX - clearance - width / 2)
+        tools.place(at: CGPoint(x: center, y: bounds.midY), anchor: .center, proposal: available)
+    }
+}
+#endif
+
 struct FilmstripCurationBarView: View {
     let item: MediaItem
     let session: CullingSession
@@ -314,13 +325,9 @@ struct FilmstripCurationBarView: View {
 
     private var tools = FilmstripRatingPreferences()
 
-    private var buttonWidth: CGFloat {
-        isCompactLayout ? (isCompactHeight ? 34 : 36) : 44
-    }
+    private let buttonWidth: CGFloat = 44
 
-    private var buttonHeight: CGFloat {
-        isCompactHeight ? 38 : 44
-    }
+    private let buttonHeight: CGFloat = 44
 
     private var isFooter: Bool {
         isCompactLayout || item.kind == .video
@@ -328,10 +335,19 @@ struct FilmstripCurationBarView: View {
 
     var body: some View {
         if tools.automatic || tools.stars || tools.flags || tools.colors {
-            controls
-                .frame(maxWidth: isFooter ? .infinity : nil)
-                .padding(.horizontal, isCompactLayout ? 8 : 6)
-                .padding(.vertical, isFooter ? (isCompactHeight ? 4 : 6) : 0)
+            let inset: CGFloat = isCompactLayout ? 8 : 6
+            Group {
+                #if os(iOS)
+                RatingToolsLayout(clearance: FilmstripDrawer.handleClearance - inset) {
+                    controls
+                }
+                #else
+                controls
+                #endif
+            }
+            .frame(maxWidth: isFooter ? .infinity : nil)
+            .padding(.horizontal, inset)
+            .padding(.vertical, isFooter ? (isCompactHeight ? 4 : 6) : 0)
         }
     }
 
@@ -341,12 +357,14 @@ struct FilmstripCurationBarView: View {
         let flags = pickFlagCapsule(for: item, curation: curation, minButtonWidth: buttonWidth, minButtonHeight: buttonHeight)
         let colors = colorLabelCapsule(for: item, curation: curation, minButtonWidth: buttonWidth, minButtonHeight: buttonHeight)
 
+        @ViewBuilder var selectedTools: some View {
+            if tools.automatic || tools.stars { stars }
+            if tools.automatic || tools.flags { flags }
+            if tools.automatic || tools.colors { colors }
+        }
+
         return ViewThatFits(in: .horizontal) {
-            HStack(spacing: isCompactLayout ? 8 : 12) {
-                if tools.automatic || tools.stars { stars }
-                if tools.automatic || tools.flags { flags }
-                if tools.automatic || tools.colors { colors }
-            }
+            HStack(spacing: isCompactLayout ? 8 : 12) { selectedTools }
 
             if tools.automatic {
                 flags
@@ -361,11 +379,13 @@ struct FilmstripCurationBarView: View {
                     }
                 }
 
-                VStack(spacing: 6) {
-                    if tools.stars { stars }
-                    if tools.flags { flags }
-                    if tools.colors { colors }
+                VStack(spacing: 6) { selectedTools }
+
+                // Explicit tool selections may be wider than a compact canvas.
+                ScrollView(.horizontal) {
+                    HStack(spacing: 8) { selectedTools }
                 }
+                .fixedSize(horizontal: false, vertical: true)
             }
         }
         .accessibilityElement(children: .contain)
@@ -622,7 +642,7 @@ struct FilmstripCurationBarView: View {
     }
 }
 
-private struct FilmstripThumbnailStripSection: View {
+struct FilmstripThumbnailStripSection: View {
     let session: CullingSession
     let position: FilmstripDockPosition
 
@@ -663,6 +683,7 @@ private struct FilmstripThumbnailStripSection: View {
             .scrollIndicators(.visible, axes: axis)
             .background {
                 FilmstripScrollSyncView(session: session, proxy: proxy, reduceMotion: reduceMotion)
+                    .id(position)
             }
         }
     }
@@ -711,9 +732,9 @@ private struct FilmstripScrollSyncView: View {
 
     var body: some View {
         Color.clear
-            .onChange(of: session.selectedItemID) { _, newID in
+            .onChange(of: session.selectedItemID, initial: true) { oldID, newID in
                 if let newID {
-                    if reduceMotion {
+                    if reduceMotion || oldID == newID {
                         proxy.scrollTo(newID, anchor: .center)
                     } else {
                         withAnimation(.easeInOut(duration: 0.2)) {
@@ -1355,8 +1376,14 @@ struct FilmstripImageCanvasView: View {
             previewContent(containerSize: geo.size, resolvedImage: resolvedImage, currentPan: currentPan, tiltAngle: tiltAngle, isSwipeOffsetActive: isSwipeCullingActive || isSwipeNavActive)
                 .gesture(
                     SpatialTapGesture(count: 2)
+                        .exclusively(before: TapGesture())
                         .onEnded { event in
-                            handleDoubleTap(at: event.location, in: geo.size)
+                            switch event {
+                            case .first(let tap):
+                                handleDoubleTap(at: tap.location, in: geo.size)
+                            case .second:
+                                session.isPhotoFocusModeEnabled = false
+                            }
                         }
                 )
                 .modifier(
@@ -1385,6 +1412,9 @@ struct FilmstripImageCanvasView: View {
                     )
                 )
                 .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.6), trigger: zoomScale > 1.0)
+                .onChange(of: geo.size) { _, size in
+                    if let resolvedImage { updatePanOffsetForDecodedImage(resolvedImage, in: size) }
+                }
                 .onChange(of: session.zoomLockState) { _, newValue in
                     if newValue == nil && (zoomScale > 1.0 || panOffset != .zero || dragOffset != .zero) {
                         let resetZoom = {
@@ -1574,6 +1604,11 @@ private struct FilmstripImageAccessibilityModifier: ViewModifier {
                     : "Double-tap to zoom, or pinch to return to grid"
             )
             .accessibilityAction(named: effectiveScale > 1.0 ? "Reset Zoom" : "Zoom In", onToggleZoom)
+            .accessibilityActions {
+                if session.isPhotoFocusModeEnabled {
+                    Button("Show controls") { session.isPhotoFocusModeEnabled = false }
+                }
+            }
             .modifier(FilmstripPreviewAccessibilityActionsModifier(item: item, session: session))
     }
 }

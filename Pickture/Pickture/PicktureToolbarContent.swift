@@ -6,6 +6,7 @@ struct PicktureToolbarContent: ToolbarContent {
     @Binding var isFolderImporterPresented: Bool
     @Binding var isSettingsPresented: Bool
     @Binding var isRatingToolsPresented: Bool
+    @Binding var showFilmstripFilters: Bool
     var horizontalSizeClass: UserInterfaceSizeClass?
     var onReopenRecentFolder: (RecentFolder) -> Void
 
@@ -15,6 +16,7 @@ struct PicktureToolbarContent: ToolbarContent {
         isFolderImporterPresented: Binding<Bool> = .constant(false),
         isSettingsPresented: Binding<Bool> = .constant(false),
         isRatingToolsPresented: Binding<Bool> = .constant(false),
+        showFilmstripFilters: Binding<Bool> = .constant(false),
         onReopenRecentFolder: @escaping (RecentFolder) -> Void = { _ in }
     ) {
         self.session = session
@@ -22,6 +24,7 @@ struct PicktureToolbarContent: ToolbarContent {
         self._isFolderImporterPresented = isFolderImporterPresented
         self._isSettingsPresented = isSettingsPresented
         self._isRatingToolsPresented = isRatingToolsPresented
+        self._showFilmstripFilters = showFilmstripFilters
         self.onReopenRecentFolder = onReopenRecentFolder
     }
 
@@ -38,13 +41,10 @@ struct PicktureToolbarContent: ToolbarContent {
 
         if effectiveHorizontalSizeClass == .compact {
             if session.currentFolderURL != nil {
-                ToolbarItemGroup(placement: .primaryAction) {
-                    if session.viewMode == .filmstrip && (session.isSwipeModeEnabled || session.canUndoSwipe) {
-                        undoSwipeButton
-                    }
-                    viewModePicker
+                if session.viewMode == .filmstrip && (session.isSwipeModeEnabled || session.canUndoSwipe) {
+                    ToolbarItem(placement: .primaryAction) { undoSwipeButton }
                 }
-                .highVisibilityPriorityIfAvailable()
+                modeSwitcher
 
                 if #available(macOS 26, iOS 26, *) {
                     ToolbarSpacer(.fixed, placement: .primaryAction)
@@ -63,10 +63,7 @@ struct PicktureToolbarContent: ToolbarContent {
             }
         } else {
             if session.currentFolderURL != nil {
-                ToolbarItem(placement: .primaryAction) {
-                    viewModePicker
-                }
-                .highVisibilityPriorityIfAvailable()
+                modeSwitcher
 
                 if #available(macOS 26, iOS 26, *) {
                     ToolbarSpacer(.fixed, placement: .primaryAction)
@@ -114,29 +111,12 @@ struct PicktureToolbarContent: ToolbarContent {
     @ViewBuilder
     private var moreMenu: some View {
         Menu("More", systemImage: "ellipsis") {
+            filmstripDisplayActions
             if session.currentFolderURL != nil {
                 if session.viewMode == .filmstrip {
                     ratingToolsButton
 
-                    Menu {
-                        Picker(
-                            "Dock Position",
-                            selection: Binding(
-                                get: { session.filmstripDockPosition },
-                                set: { session.setFilmstripDockPosition($0) }
-                            )
-                        ) {
-                            ForEach(FilmstripDockPosition.allCases, id: \.self) { position in
-                                Text(position == .bottom ? "Bottom Dock" : "Right Dock").tag(position)
-                            }
-                        }
-                        .pickerStyle(.inline)
-                    } label: {
-                        Label(
-                            "Dock: \(session.filmstripDockPosition.displayName)",
-                            systemImage: session.filmstripDockPosition == .bottom ? "dock.rectangle" : "sidebar.right"
-                        )
-                    }
+                    FilmstripDockPicker(session: session)
 
                     Button {
                         session.toggleBorderTapNavigation()
@@ -215,6 +195,42 @@ struct PicktureToolbarContent: ToolbarContent {
             #endif
         }
         .help("More session options")
+    }
+
+    @ToolbarContentBuilder
+    private var modeSwitcher: some ToolbarContent {
+        #if os(iOS)
+        if #available(iOS 26, *) {
+            ToolbarItem(placement: .primaryAction) { viewModePicker }
+                .sharedBackgroundVisibility(.hidden)
+                .highVisibilityPriorityIfAvailable()
+        } else {
+            ToolbarItem(placement: .primaryAction) { viewModePicker }
+        }
+        #else
+        ToolbarItem(placement: .primaryAction) { viewModePicker }
+            .highVisibilityPriorityIfAvailable()
+        #endif
+    }
+
+    @ViewBuilder
+    private var filmstripDisplayActions: some View {
+        #if os(iOS)
+        if session.viewMode == .filmstrip {
+            if !session.filterCriteria.isActive {
+                Button(showFilmstripFilters ? "Hide Filters" : "Show Filters", systemImage: "line.3.horizontal.decrease.circle") {
+                    session.isSearchFieldFocused = false
+                    showFilmstripFilters.toggle()
+                }
+            }
+            if session.selectedItem?.kind == .photo {
+                Button("Focus", systemImage: "arrow.up.left.and.arrow.down.right") {
+                    session.isSearchFieldFocused = false
+                    session.isPhotoFocusModeEnabled = true
+                }
+            }
+        }
+        #endif
     }
 
     // MARK: - Shared Controls
@@ -296,6 +312,7 @@ struct PicktureToolbarContent: ToolbarContent {
     @ViewBuilder
     private var regularMoreMenu: some View {
         Menu("More", systemImage: "ellipsis") {
+            filmstripDisplayActions
             workspaceMenuItems
         }
         #if os(macOS)
@@ -384,11 +401,7 @@ struct PicktureToolbarContent: ToolbarContent {
         if session.viewMode == .filmstrip {
             Divider()
 
-            Picker("Filmstrip Dock Position", selection: $session.filmstripDockPosition) {
-                ForEach(FilmstripDockPosition.allCases, id: \.self) { position in
-                    Text(position == .bottom ? "Bottom Dock" : "Right Dock").tag(position)
-                }
-            }
+            FilmstripDockPicker(session: session)
         }
 
         Divider()

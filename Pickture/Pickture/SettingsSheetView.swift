@@ -108,11 +108,7 @@ struct SettingsSheetView: View {
                 }
 
                 Section {
-                    Picker("Filmstrip Dock Position", selection: $session.filmstripDockPosition) {
-                        ForEach(FilmstripDockPosition.allCases, id: \.self) { pos in
-                            Text(pos.displayName).tag(pos)
-                        }
-                    }
+                    FilmstripDockPicker(session: session)
 
                     Toggle("Edge Tap Navigation", isOn: $session.isBorderTapNavigationEnabled)
                 } header: {
@@ -429,5 +425,26 @@ struct SwipeActionDetailEditorView: View {
             strokeColor: .primary.opacity(0.25),
             showMonogramInline: true
         )
+    }
+}
+
+struct FilmstripDockPicker: View {
+    @Bindable var session: CullingSession
+
+    var body: some View {
+        #if os(iOS)
+        Picker("Filmstrip Dock Position", selection: $session.filmstripDockOverride) {
+            Text("Automatic").tag(FilmstripDockPosition?.none)
+            ForEach(FilmstripDockPosition.allCases, id: \.self) { edge in
+                Text(edge.displayName).tag(Optional(edge))
+            }
+        }
+        #else
+        Picker("Filmstrip Dock Position", selection: $session.filmstripDockPosition) {
+            ForEach(FilmstripDockPosition.allCases, id: \.self) { edge in
+                Text(edge.displayName).tag(edge)
+            }
+        }
+        #endif
     }
 }
