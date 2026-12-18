@@ -282,6 +282,29 @@ private struct FilmstripBorderTapOverlayView: View {
     }
 }
 
+#if os(iOS)
+/// Keep the selected tool set centered until its trailing edge reaches the drawer handle.
+private struct RatingToolsLayout: Layout {
+    let clearance: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let tools = subviews.first else { return .zero }
+        let available = proposal.width.map { max(0, $0 - clearance) }
+        let size = tools.sizeThatFits(ProposedViewSize(width: available, height: proposal.height))
+        let centeredWidth = size.width + 2 * clearance
+        return CGSize(width: min(proposal.width ?? centeredWidth, centeredWidth), height: size.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let tools = subviews.first else { return }
+        let available = ProposedViewSize(width: max(0, bounds.width - clearance), height: bounds.height)
+        let width = tools.sizeThatFits(available).width
+        let center = min(bounds.midX, bounds.maxX - clearance - width / 2)
+        tools.place(at: CGPoint(x: center, y: bounds.midY), anchor: .center, proposal: available)
+    }
+}
+#endif
+
 struct FilmstripCurationBarView: View {
     let item: MediaItem
     let session: CullingSession
@@ -303,13 +326,19 @@ struct FilmstripCurationBarView: View {
 
     var body: some View {
         if tools.automatic || tools.stars || tools.flags || tools.colors {
-            controls
-                .frame(maxWidth: isFooter ? .infinity : nil)
-                .padding(.horizontal, isCompactLayout ? 8 : 6)
-                .padding(.vertical, isFooter ? (isCompactHeight ? 4 : 6) : 0)
+            let inset: CGFloat = isCompactLayout ? 8 : 6
+            Group {
                 #if os(iOS)
-                .padding(.trailing, FilmstripDrawer.handleClearance)
+                RatingToolsLayout(clearance: FilmstripDrawer.handleClearance - inset) {
+                    controls
+                }
+                #else
+                controls
                 #endif
+            }
+            .frame(maxWidth: isFooter ? .infinity : nil)
+            .padding(.horizontal, inset)
+            .padding(.vertical, isFooter ? (isCompactHeight ? 4 : 6) : 0)
         }
     }
 
