@@ -23,14 +23,12 @@ struct FilmstripDrawer: View {
             let reveal = min(extent, max(0, amount))
             let layout = side ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
             layout {
-                FilmstripMainCanvasSection(session: session)
-                    .overlay(alignment: .bottomTrailing) {
-                        if !session.isPhotoFocusModeEnabled {
-                            handle(for: position)
-                                .padding(.trailing, 8)
-                                .padding(.bottom, session.selectedItem?.kind == .video ? 6 : 16)
-                        }
+                FilmstripMainCanvasSection(session: session) {
+                    if !session.isPhotoFocusModeEnabled {
+                        handle(for: position)
+                            .padding(.trailing, 8)
                     }
+                }
 
                 // Clip a fixed-size strip so thumbnail cells don't reflow during a drag.
                 if !session.isPhotoFocusModeEnabled && (expanded || reveal > 0) {

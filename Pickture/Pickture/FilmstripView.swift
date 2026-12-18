@@ -24,7 +24,7 @@ struct FilmstripView: View {
             let side = session.filmstripDockPosition == .right
             let layout = side ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
             layout {
-                FilmstripMainCanvasSection(session: session)
+                FilmstripMainCanvasSection(session: session) { EmptyView() }
                 Divider()
                 FilmstripThumbnailStripSection(session: session, position: session.filmstripDockPosition)
                     .frame(width: side ? max(144, rightDockWidth) : nil, height: side ? nil : max(138, bottomDockHeight))
@@ -88,8 +88,9 @@ private struct FilmstripConflictBannerView: View {
     }
 }
 
-struct FilmstripMainCanvasSection: View {
+struct FilmstripMainCanvasSection<DrawerHandle: View>: View {
     let session: CullingSession
+    @ViewBuilder let drawerHandle: () -> DrawerHandle
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
@@ -118,18 +119,28 @@ struct FilmstripMainCanvasSection: View {
                 .clipped()
 
             if usesDedicatedCurationFooter, let currentItem = session.selectedItem {
-                FilmstripCurationBarView(
-                    item: currentItem,
-                    session: session,
-                    isCompactLayout: isCompactWidth || isCompactHeight,
-                    isCompactHeight: isCompactHeight
-                )
+                curationRow(for: currentItem)
                 #if os(iOS)
                 .frame(minHeight: 56)
                 #endif
             }
         }
         .background(Color.black.opacity(0.92), ignoresSafeAreaEdges: [.leading, .bottom])
+    }
+
+    private func curationRow(for item: MediaItem) -> some View {
+        // Align both centers without taking the handle's width out of the canvas.
+        ZStack(alignment: .trailing) {
+            FilmstripCurationBarView(
+                item: item,
+                session: session,
+                isCompactLayout: isCompactWidth || isCompactHeight,
+                isCompactHeight: isCompactHeight
+            )
+            .frame(maxWidth: .infinity)
+            drawerHandle()
+        }
+        .frame(maxWidth: .infinity, alignment: .trailing)
     }
 
     // MARK: - Main Canvas Area
@@ -182,13 +193,8 @@ struct FilmstripMainCanvasSection: View {
                         Spacer()
 
                         if !usesDedicatedCurationFooter {
-                            FilmstripCurationBarView(
-                                item: currentItem,
-                                session: session,
-                                isCompactLayout: isCompactWidth || isCompactHeight,
-                                isCompactHeight: isCompactHeight
-                            )
-                            .padding(.bottom, 12)
+                            curationRow(for: currentItem)
+                                .padding(.bottom, 12)
                         }
                     }
                     .opacity(session.isPhotoFocusModeEnabled ? 0 : 1)
@@ -202,6 +208,9 @@ struct FilmstripMainCanvasSection: View {
                 systemImage: "photo.on.rectangle",
                 description: Text("Select an item in the filmstrip or grid to preview.")
             )
+            .overlay(alignment: .bottomTrailing) {
+                drawerHandle().padding(.bottom, 12)
+            }
         }
     }
 }
