@@ -352,7 +352,12 @@ final class CullingSession: CullingInteractionTarget {
             }
         }
     }
-    var filmstripDockPosition: FilmstripDockPosition = .bottom
+    /// A nil preference lets the touch workspace choose the drawer edge as it resizes.
+    var filmstripDockOverride: FilmstripDockPosition?
+    var filmstripDockPosition: FilmstripDockPosition {
+        get { filmstripDockOverride ?? .bottom }
+        set { filmstripDockOverride = newValue }
+    }
     var isAutoAdvanceEnabled: Bool = false
     var isSwipeModeEnabled: Bool = false
     private(set) var zoomLockState: ZoomLockState? = nil

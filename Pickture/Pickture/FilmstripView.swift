@@ -12,52 +12,37 @@ import UIKit
 struct FilmstripView: View {
     let session: CullingSession
 
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @Environment(\.verticalSizeClass) private var verticalSizeClass
-
+    @Binding var focusPhoto: Bool
     @ScaledMetric(relativeTo: .caption) private var bottomDockHeight: CGFloat = 138
-    @ScaledMetric(relativeTo: .caption) private var compactBottomDockHeight: CGFloat = 112
     @ScaledMetric(relativeTo: .caption) private var rightDockWidth: CGFloat = 144
-    @ScaledMetric(relativeTo: .caption) private var compactRightDockWidth: CGFloat = 132
-
-    private var isCompactWidth: Bool {
-        horizontalSizeClass == .compact
-    }
-
-    private var isCompactHeight: Bool {
-        verticalSizeClass == .compact
-    }
-
-    private var effectiveDockPosition: FilmstripDockPosition {
-        isCompactHeight ? .right : session.filmstripDockPosition
-    }
 
     var body: some View {
         VStack(spacing: 0) {
             FilmstripConflictBannerView(session: session)
-
-            switch effectiveDockPosition {
-            case .bottom:
-                VStack(spacing: 0) {
-                    FilmstripMainCanvasSection(session: session)
-
-                    Divider()
-
-                    FilmstripThumbnailStripSection(session: session, position: .bottom)
-                        .frame(height: isCompactWidth ? max(112, compactBottomDockHeight) : max(138, bottomDockHeight))
-                        .background(.bar)
-                }
-            case .right:
-                HStack(spacing: 0) {
-                    FilmstripMainCanvasSection(session: session)
-
-                    Divider()
-
-                    FilmstripThumbnailStripSection(session: session, position: .right)
-                        .frame(width: isCompactHeight ? max(132, compactRightDockWidth) : max(144, rightDockWidth))
-                        .background(.bar)
-                }
+            #if os(iOS)
+            if focusPhoto, let item = session.selectedItem {
+                FilmstripActiveMediaCanvas(item: item, session: session)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
+                    .background(.black)
+                    .contentShape(Rectangle())
+                    .onTapGesture { focusPhoto = false }
+                    .accessibilityAction(named: "Show controls") { focusPhoto = false }
+                    .accessibilityAction(.escape) { focusPhoto = false }
+            } else {
+                FilmstripDrawer(session: session)
             }
+            #else
+            let side = session.filmstripDockPosition == .right
+            let layout = side ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
+            layout {
+                FilmstripMainCanvasSection(session: session)
+                Divider()
+                FilmstripThumbnailStripSection(session: session, position: session.filmstripDockPosition)
+                    .frame(width: side ? max(144, rightDockWidth) : nil, height: side ? nil : max(138, bottomDockHeight))
+                    .background(.bar)
+            }
+            #endif
         }
     }
 }
@@ -115,7 +100,7 @@ private struct FilmstripConflictBannerView: View {
     }
 }
 
-private struct FilmstripMainCanvasSection: View {
+struct FilmstripMainCanvasSection: View {
     let session: CullingSession
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -130,7 +115,7 @@ private struct FilmstripMainCanvasSection: View {
     }
 
     private var usesDedicatedCurationFooter: Bool {
-        isCompactWidth || isCompactHeight || session.selectedItem?.kind == .video
+        session.selectedItem?.kind == .video
     }
 
     var body: some View {
@@ -151,6 +136,9 @@ private struct FilmstripMainCanvasSection: View {
                     isCompactLayout: isCompactWidth || isCompactHeight,
                     isCompactHeight: isCompactHeight
                 )
+                #if os(iOS)
+                .frame(minHeight: 56)
+                #endif
             }
         }
         .background(Color.black.opacity(0.92), ignoresSafeAreaEdges: [.leading, .bottom])
@@ -209,7 +197,7 @@ private struct FilmstripMainCanvasSection: View {
                             FilmstripCurationBarView(
                                 item: currentItem,
                                 session: session,
-                                isCompactLayout: false,
+                                isCompactLayout: isCompactWidth || isCompactHeight,
                                 isCompactHeight: isCompactHeight
                             )
                             .padding(.bottom, 12)
@@ -314,13 +302,9 @@ struct FilmstripCurationBarView: View {
 
     private var tools = FilmstripRatingPreferences()
 
-    private var buttonWidth: CGFloat {
-        isCompactLayout ? (isCompactHeight ? 34 : 36) : 44
-    }
+    private let buttonWidth: CGFloat = 44
 
-    private var buttonHeight: CGFloat {
-        isCompactHeight ? 38 : 44
-    }
+    private let buttonHeight: CGFloat = 44
 
     private var isFooter: Bool {
         isCompactLayout || item.kind == .video
@@ -332,6 +316,9 @@ struct FilmstripCurationBarView: View {
                 .frame(maxWidth: isFooter ? .infinity : nil)
                 .padding(.horizontal, isCompactLayout ? 8 : 6)
                 .padding(.vertical, isFooter ? (isCompactHeight ? 4 : 6) : 0)
+                #if os(iOS)
+                .padding(.trailing, FilmstripDrawer.handleClearance)
+                #endif
         }
     }
 
@@ -366,6 +353,16 @@ struct FilmstripCurationBarView: View {
                     if tools.flags { flags }
                     if tools.colors { colors }
                 }
+
+                // Explicit tool selections may be wider than a compact canvas.
+                ScrollView(.horizontal) {
+                    HStack(spacing: 8) {
+                        if tools.stars { stars }
+                        if tools.flags { flags }
+                        if tools.colors { colors }
+                    }
+                }
+                .fixedSize(horizontal: false, vertical: true)
             }
         }
         .accessibilityElement(children: .contain)
@@ -622,7 +619,7 @@ struct FilmstripCurationBarView: View {
     }
 }
 
-private struct FilmstripThumbnailStripSection: View {
+struct FilmstripThumbnailStripSection: View {
     let session: CullingSession
     let position: FilmstripDockPosition
 
@@ -663,6 +660,7 @@ private struct FilmstripThumbnailStripSection: View {
             .scrollIndicators(.visible, axes: axis)
             .background {
                 FilmstripScrollSyncView(session: session, proxy: proxy, reduceMotion: reduceMotion)
+                    .id(position)
             }
         }
     }
@@ -711,9 +709,9 @@ private struct FilmstripScrollSyncView: View {
 
     var body: some View {
         Color.clear
-            .onChange(of: session.selectedItemID) { _, newID in
+            .onChange(of: session.selectedItemID, initial: true) { oldID, newID in
                 if let newID {
-                    if reduceMotion {
+                    if reduceMotion || oldID == newID {
                         proxy.scrollTo(newID, anchor: .center)
                     } else {
                         withAnimation(.easeInOut(duration: 0.2)) {

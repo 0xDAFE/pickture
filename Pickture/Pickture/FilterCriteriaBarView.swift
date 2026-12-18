@@ -891,7 +891,7 @@ private struct FilterSearchFieldView: View {
                 .onChange(of: isSearchFocused) { _, newValue in
                     session.isSearchFieldFocused = newValue
                 }
-                .onChange(of: session.isSearchFieldFocused) { _, newValue in
+                .onChange(of: session.isSearchFieldFocused, initial: true) { _, newValue in
                     if isSearchFocused != newValue {
                         isSearchFocused = newValue
                     }

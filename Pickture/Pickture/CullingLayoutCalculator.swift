@@ -7,6 +7,10 @@ nonisolated enum BorderTapDirection: Sendable, Equatable {
 }
 
 nonisolated enum CullingLayoutCalculator {
+    static func drawerPosition(in size: CGSize, override: FilmstripDockPosition?) -> FilmstripDockPosition {
+        override ?? (size.width > size.height ? .right : .bottom)
+    }
+
     static let defaultGridMetadataDeckHeight: CGFloat = 48.0
 
     static func borderTapZoneWidth(for containerWidth: CGFloat) -> CGFloat {
@@ -290,5 +294,19 @@ nonisolated enum CullingLayoutCalculator {
             width: min(maxPanX, max(-maxPanX, rawOffset.width)),
             height: min(maxPanY, max(-maxPanY, rawOffset.height))
         )
+    }
+}
+
+extension FilmstripDockPosition {
+    nonisolated func drawerTravel(_ translation: CGSize) -> CGFloat {
+        let outward = self == .bottom ? translation.height : translation.width
+        let across = self == .bottom ? translation.width : translation.height
+        return abs(outward) > abs(across) ? outward : 0
+    }
+
+    nonisolated func expansionAfterDrag(_ translation: CGSize) -> Bool? {
+        let travel = drawerTravel(translation)
+        guard abs(travel) > 18 else { return nil }
+        return travel < 0
     }
 }

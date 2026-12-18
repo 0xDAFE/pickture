@@ -12,7 +12,8 @@ import UniformTypeIdentifiers
 
 struct ContentView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @State private var showFilmstripFilters = false
+    @State private var focusPhoto = false
     @Bindable var session: CullingSession
     let openFolderRequestID: Int
     let closeFolderRequestID: Int
@@ -145,11 +146,14 @@ struct ContentView: View {
             }
         }
         .onChange(of: session.currentFolderURL) { _, newURL in
+            showFilmstripFilters = false
+            focusPhoto = false
             if newURL != nil && !session.isSearchFieldFocused {
                 isWorkspaceFocused = true
             }
         }
         .onChange(of: session.viewMode) { _, mode in
+            focusPhoto = false
             if mode == .grid && session.currentFolderURL != nil {
                 showWorkspace()
             }
@@ -194,6 +198,14 @@ struct ContentView: View {
         }
     }
 
+    private var filterBarVisible: Bool {
+        #if os(iOS)
+        session.viewMode == .grid || showFilmstripFilters || session.filterCriteria.isActive || session.isSearchFieldFocused
+        #else
+        true
+        #endif
+    }
+
     @ViewBuilder
     private var detailContent: some View {
         VStack(spacing: 0) {
@@ -214,13 +226,7 @@ struct ContentView: View {
                     emptyFolderView
                 }
             } else {
-                let hideFilterBarForCompactLandscapeFilmstrip =
-                    verticalSizeClass == .compact
-                    && session.viewMode == .filmstrip
-                    && !session.filterCriteria.isActive
-                    && !session.isSearchFieldFocused
-
-                if !hideFilterBarForCompactLandscapeFilmstrip {
+                if filterBarVisible && !focusPhoto {
                     FilterCriteriaBarView(session: session)
                 }
 
@@ -229,7 +235,7 @@ struct ContentView: View {
                 } else if session.viewMode == .grid {
                     GridContentView(session: session)
                 } else {
-                    FilmstripView(session: session)
+                    FilmstripView(session: session, focusPhoto: $focusPhoto)
                 }
             }
         }
@@ -259,6 +265,7 @@ struct ContentView: View {
             }
             if press.modifiers == .command && press.characters.lowercased() == "f" {
                 if session.currentFolderURL != nil && !session.items.isEmpty {
+                    focusPhoto = false
                     session.isSearchFieldFocused = true
                     return .handled
                 }
@@ -289,6 +296,13 @@ struct ContentView: View {
             }
             return .ignored
         }
+        #if os(iOS)
+        .toolbarTitleDisplayMode(session.viewMode == .filmstrip ? .inline : .automatic)
+        .toolbar(focusPhoto ? .hidden : .automatic, for: .navigationBar)
+        .onChange(of: session.selectedItem?.kind) {
+            if session.selectedItem?.kind != .photo { focusPhoto = false }
+        }
+        #endif
         .navigationTitle(session.currentFolderURL?.lastPathComponent ?? "Pickture")
         .modifier(AdaptiveNavigationSubtitleModifier(session: session))
         .toolbar {
@@ -298,6 +312,8 @@ struct ContentView: View {
                 isFolderImporterPresented: $isFolderImporterPresented,
                 isSettingsPresented: $isSettingsPresented,
                 isRatingToolsPresented: $isRatingToolsPresented,
+                showFilmstripFilters: $showFilmstripFilters,
+                focusPhoto: $focusPhoto,
                 onReopenRecentFolder: handleReopenRecentFolder
             )
         }
