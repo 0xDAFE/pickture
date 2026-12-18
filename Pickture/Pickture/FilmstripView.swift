@@ -130,7 +130,7 @@ private struct FilmstripMainCanvasSection: View {
     }
 
     private var usesDedicatedCurationFooter: Bool {
-        isCompactWidth || isCompactHeight
+        isCompactWidth || isCompactHeight || session.selectedItem?.kind == .video
     }
 
     var body: some View {
@@ -145,11 +145,10 @@ private struct FilmstripMainCanvasSection: View {
                 .clipped()
 
             if usesDedicatedCurationFooter, let currentItem = session.selectedItem {
-                Divider()
                 FilmstripCurationBarView(
                     item: currentItem,
                     session: session,
-                    isCompactLayout: true,
+                    isCompactLayout: isCompactWidth || isCompactHeight,
                     isCompactHeight: isCompactHeight
                 )
             }
@@ -213,7 +212,6 @@ private struct FilmstripMainCanvasSection: View {
                                 isCompactLayout: false,
                                 isCompactHeight: isCompactHeight
                             )
-                            .padding(.horizontal, 12)
                             .padding(.bottom, 12)
                         }
                     }
@@ -305,7 +303,7 @@ private struct FilmstripBorderTapOverlayView: View {
     }
 }
 
-private struct FilmstripCurationBarView: View {
+struct FilmstripCurationBarView: View {
     let item: MediaItem
     let session: CullingSession
     let isCompactLayout: Bool
@@ -314,80 +312,65 @@ private struct FilmstripCurationBarView: View {
     @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
     @State private var curationFeedbackCounter = 0
 
-    var body: some View {
-        Group {
-            if isCompactLayout {
-                compactCurationFooterBar(for: item)
-            } else {
-                floatingCurationBar(for: item)
-            }
-        }
-        .sensoryFeedback(.selection, trigger: curationFeedbackCounter)
+    private var tools = FilmstripRatingPreferences()
+
+    private var buttonWidth: CGFloat {
+        isCompactLayout ? (isCompactHeight ? 34 : 36) : 44
     }
 
-    // MARK: - Floating Curation Bar
+    private var buttonHeight: CGFloat {
+        isCompactHeight ? 38 : 44
+    }
 
-    private func floatingCurationBar(for item: MediaItem) -> some View {
+    private var isFooter: Bool {
+        isCompactLayout || item.kind == .video
+    }
+
+    var body: some View {
+        if tools.automatic || tools.stars || tools.flags || tools.colors {
+            controls
+                .frame(maxWidth: isFooter ? .infinity : nil)
+                .padding(.horizontal, isCompactLayout ? 8 : 6)
+                .padding(.vertical, isFooter ? (isCompactHeight ? 4 : 6) : 0)
+        }
+    }
+
+    private var controls: some View {
         let curation = session.curationMetadata(for: item)
+        let stars = starRatingCapsule(for: item, curation: curation, minButtonWidth: buttonWidth, minButtonHeight: buttonHeight)
+        let flags = pickFlagCapsule(for: item, curation: curation, minButtonWidth: buttonWidth, minButtonHeight: buttonHeight)
+        let colors = colorLabelCapsule(for: item, curation: curation, minButtonWidth: buttonWidth, minButtonHeight: buttonHeight)
 
         return ViewThatFits(in: .horizontal) {
-            HStack(spacing: 12) {
-                starRatingCapsule(for: item, curation: curation)
-                pickFlagCapsule(for: item, curation: curation)
-                colorLabelCapsule(for: item, curation: curation)
+            HStack(spacing: isCompactLayout ? 8 : 12) {
+                if tools.automatic || tools.stars { stars }
+                if tools.automatic || tools.flags { flags }
+                if tools.automatic || tools.colors { colors }
             }
 
-            VStack(spacing: 8) {
-                starRatingCapsule(for: item, curation: curation)
-                HStack(spacing: 10) {
-                    pickFlagCapsule(for: item, curation: curation)
-                    colorLabelCapsule(for: item, curation: curation)
+            if tools.automatic {
+                flags
+            } else {
+                if tools.stars && tools.flags && tools.colors {
+                    VStack(spacing: 6) {
+                        stars
+                        HStack(spacing: 8) {
+                            flags
+                            colors
+                        }
+                    }
                 }
-            }
 
-            VStack(spacing: 8) {
-                starRatingCapsule(for: item, curation: curation)
-                pickFlagCapsule(for: item, curation: curation)
-                colorLabelCapsule(for: item, curation: curation)
+                VStack(spacing: 6) {
+                    if tools.stars { stars }
+                    if tools.flags { flags }
+                    if tools.colors { colors }
+                }
             }
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Curation Controls")
-    }
-
-    @ViewBuilder
-    private func compactCurationFooterBar(for item: MediaItem) -> some View {
-        let curation = session.curationMetadata(for: item)
-        let buttonWidth: CGFloat = isCompactHeight ? 34 : 36
-        let buttonHeight: CGFloat = isCompactHeight ? 38 : 44
-
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 8) {
-                starRatingCapsule(for: item, curation: curation, minButtonWidth: buttonWidth, minButtonHeight: buttonHeight)
-                pickFlagCapsule(for: item, curation: curation, minButtonWidth: buttonWidth, minButtonHeight: buttonHeight)
-                colorLabelCapsule(for: item, curation: curation, minButtonWidth: buttonWidth, minButtonHeight: buttonHeight)
-            }
-
-            VStack(spacing: 6) {
-                starRatingCapsule(for: item, curation: curation, minButtonWidth: buttonWidth, minButtonHeight: buttonHeight)
-                HStack(spacing: 8) {
-                    pickFlagCapsule(for: item, curation: curation, minButtonWidth: buttonWidth, minButtonHeight: buttonHeight)
-                    colorLabelCapsule(for: item, curation: curation, minButtonWidth: buttonWidth, minButtonHeight: buttonHeight)
-                }
-            }
-
-            VStack(spacing: 6) {
-                starRatingCapsule(for: item, curation: curation, minButtonWidth: buttonWidth, minButtonHeight: buttonHeight)
-                pickFlagCapsule(for: item, curation: curation, minButtonWidth: buttonWidth, minButtonHeight: buttonHeight)
-                colorLabelCapsule(for: item, curation: curation, minButtonWidth: buttonWidth, minButtonHeight: buttonHeight)
-            }
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.horizontal, 8)
-        .padding(.vertical, isCompactHeight ? 4 : 6)
-        .background(Color.black.opacity(0.92))
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Curation Controls")
+        .sensoryFeedback(.selection, trigger: curationFeedbackCounter)
     }
 
     private func starRatingCapsule(

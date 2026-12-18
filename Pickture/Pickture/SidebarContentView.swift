@@ -4,7 +4,7 @@ struct SidebarContentView: View {
     @Bindable var session: CullingSession
     @Binding var isFolderImporterPresented: Bool
     @Binding var isSettingsPresented: Bool
-    @Binding var preferredCompactColumn: NavigationSplitViewColumn
+    let onReturnToWorkspace: () -> Void
     let onCloseFolder: () -> Void
     let onReopenRecentFolder: (RecentFolder) -> Void
 
@@ -12,39 +12,21 @@ struct SidebarContentView: View {
         session: CullingSession,
         isFolderImporterPresented: Binding<Bool> = .constant(false),
         isSettingsPresented: Binding<Bool> = .constant(false),
-        preferredCompactColumn: Binding<NavigationSplitViewColumn> = .constant(.sidebar),
+        onReturnToWorkspace: @escaping () -> Void = {},
         onCloseFolder: @escaping () -> Void = {},
         onReopenRecentFolder: @escaping (RecentFolder) -> Void = { _ in }
     ) {
         self.session = session
         self._isFolderImporterPresented = isFolderImporterPresented
         self._isSettingsPresented = isSettingsPresented
-        self._preferredCompactColumn = preferredCompactColumn
+        self.onReturnToWorkspace = onReturnToWorkspace
         self.onCloseFolder = onCloseFolder
         self.onReopenRecentFolder = onReopenRecentFolder
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            if let errorMessage = session.lastErrorMessage {
-                HStack {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                        .accessibilityHidden(true)
-                    Text(errorMessage)
-                        .font(.caption)
-                    Spacer()
-                    Button("Dismiss") {
-                        session.lastErrorMessage = nil
-                    }
-                    .font(.caption.weight(.semibold))
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(.orange.opacity(0.15))
-            }
+            WorkspaceErrorBanner(session: session)
 
             List {
                 if let folderURL = session.currentFolderURL {
@@ -65,9 +47,7 @@ struct SidebarContentView: View {
                             }
                             .padding(.vertical, 2)
 
-                            Button {
-                                preferredCompactColumn = .detail
-                            } label: {
+                            Button(action: onReturnToWorkspace) {
                                 HStack(spacing: 6) {
                                     Image(systemName: "arrow.right.circle")
                                     Text(session.viewMode == .filmstrip ? "Return to Filmstrip" : "Return to Grid")
@@ -181,5 +161,31 @@ struct SidebarContentView: View {
             }
         }
         #endif
+    }
+}
+
+struct WorkspaceErrorBanner: View {
+    let session: CullingSession
+
+    var body: some View {
+        if let errorMessage = session.lastErrorMessage {
+            HStack {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                    .accessibilityHidden(true)
+                Text(errorMessage)
+                    .font(.caption)
+                Spacer()
+                Button("Dismiss") {
+                    session.lastErrorMessage = nil
+                }
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(.orange.opacity(0.15))
+        }
     }
 }

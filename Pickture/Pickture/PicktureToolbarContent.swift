@@ -5,6 +5,7 @@ struct PicktureToolbarContent: ToolbarContent {
     @Bindable var session: CullingSession
     @Binding var isFolderImporterPresented: Bool
     @Binding var isSettingsPresented: Bool
+    @Binding var isRatingToolsPresented: Bool
     var horizontalSizeClass: UserInterfaceSizeClass?
     var onReopenRecentFolder: (RecentFolder) -> Void
 
@@ -13,12 +14,14 @@ struct PicktureToolbarContent: ToolbarContent {
         horizontalSizeClass: UserInterfaceSizeClass? = nil,
         isFolderImporterPresented: Binding<Bool> = .constant(false),
         isSettingsPresented: Binding<Bool> = .constant(false),
+        isRatingToolsPresented: Binding<Bool> = .constant(false),
         onReopenRecentFolder: @escaping (RecentFolder) -> Void = { _ in }
     ) {
         self.session = session
         self.horizontalSizeClass = horizontalSizeClass
         self._isFolderImporterPresented = isFolderImporterPresented
         self._isSettingsPresented = isSettingsPresented
+        self._isRatingToolsPresented = isRatingToolsPresented
         self.onReopenRecentFolder = onReopenRecentFolder
     }
 
@@ -100,6 +103,12 @@ struct PicktureToolbarContent: ToolbarContent {
         }
     }
 
+    private var ratingToolsButton: some View {
+        Button("Rating Tools", systemImage: "star") {
+            isRatingToolsPresented = true
+        }
+    }
+
     // MARK: - Compact Menus
 
     @ViewBuilder
@@ -107,6 +116,8 @@ struct PicktureToolbarContent: ToolbarContent {
         Menu("More", systemImage: "ellipsis") {
             if session.currentFolderURL != nil {
                 if session.viewMode == .filmstrip {
+                    ratingToolsButton
+
                     Menu {
                         Picker(
                             "Dock Position",
@@ -295,6 +306,10 @@ struct PicktureToolbarContent: ToolbarContent {
 
     @ViewBuilder
     private var workspaceMenuItems: some View {
+        if session.viewMode == .filmstrip {
+            ratingToolsButton
+        }
+
         Button {
             isFolderImporterPresented = true
         } label: {

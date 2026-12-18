@@ -1,5 +1,31 @@
 import SwiftUI
 
+struct FilmstripRatingPreferences: DynamicProperty {
+    @AppStorage("filmstrip.ratings.automatic") var automatic = true
+    @AppStorage("filmstrip.ratings.flags") var flags = true
+    @AppStorage("filmstrip.ratings.stars") var stars = false
+    @AppStorage("filmstrip.ratings.colors") var colors = false
+}
+
+struct FilmstripRatingSection: View {
+    private var ratings = FilmstripRatingPreferences()
+
+    var body: some View {
+        Section {
+            Toggle("Fit Automatically", isOn: ratings.$automatic)
+            if !ratings.automatic {
+                Toggle("Flags", isOn: ratings.$flags)
+                Toggle("Stars", isOn: ratings.$stars)
+                Toggle("Color Labels", isOn: ratings.$colors)
+            }
+        } header: {
+            Text("Filmstrip Rating Tools")
+        } footer: {
+            Text("Automatic shows all three tools when they fit in one row and only flags otherwise. Turn it off to choose which tools to show.")
+        }
+    }
+}
+
 struct SettingsSheetView: View {
     @Bindable var session: CullingSession
     var showsDismissButton: Bool = true
@@ -94,6 +120,8 @@ struct SettingsSheetView: View {
                 } footer: {
                     Text("When enabled, tapping the left or right edge of a photo navigates to the previous or next item. Turn off to avoid accidental taps while holding your device.")
                 }
+
+                FilmstripRatingSection()
 
                 Section {
                     Toggle("Swipe Culling", isOn: $session.isSwipeModeEnabled)

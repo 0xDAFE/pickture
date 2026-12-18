@@ -19,7 +19,9 @@ struct ContentView: View {
     /// Intentional one-time state seed: on compact screens (iPhone / Slide Over), the app
     /// always launches anchored to the sidebar (.sidebar) per ADR 0004.
     @State private var preferredCompactColumn: NavigationSplitViewColumn = .sidebar
+    @State private var columnVisibility: NavigationSplitViewVisibility = .detailOnly
     @State private var isFolderImporterPresented = false
+    @State private var isRatingToolsPresented = false
     @State private var isSettingsPresented = false
     @State private var isCloseConfirmationPresented = false
     @State private var pendingWritesCountForClose = 0
@@ -37,12 +39,15 @@ struct ContentView: View {
     }
 
     var body: some View {
-        NavigationSplitView(preferredCompactColumn: $preferredCompactColumn) {
+        NavigationSplitView(
+            columnVisibility: $columnVisibility,
+            preferredCompactColumn: $preferredCompactColumn
+        ) {
             SidebarContentView(
                 session: session,
                 isFolderImporterPresented: $isFolderImporterPresented,
                 isSettingsPresented: $isSettingsPresented,
-                preferredCompactColumn: $preferredCompactColumn,
+                onReturnToWorkspace: showWorkspace,
                 onCloseFolder: { handleCloseFolder(force: false) },
                 onReopenRecentFolder: handleReopenRecentFolder
             )
@@ -63,17 +68,30 @@ struct ContentView: View {
                         try await session.openFolderAsync(at: folderURL, lazySidecars: true)
                         guard !Task.isCancelled else { return }
                         session.lastErrorMessage = nil
-                        preferredCompactColumn = .detail
+                        showWorkspace()
                     } catch {
                         guard !Task.isCancelled, !(error is CancellationError) else { return }
                         session.lastErrorMessage = error.localizedDescription
-                        preferredCompactColumn = .sidebar
                     }
                 }
             case .failure(let error):
                 session.lastErrorMessage = error.localizedDescription
-                preferredCompactColumn = .sidebar
             }
+        }
+        .sheet(isPresented: $isRatingToolsPresented) {
+            NavigationStack {
+                Form {
+                    FilmstripRatingSection()
+                }
+                .formStyle(.grouped)
+                .navigationTitle("Rating Tools")
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { isRatingToolsPresented = false }
+                    }
+                }
+            }
+            .presentationDetents([.medium, .large])
         }
         .confirmationDialog(
             "Pending Writes in Progress",
@@ -131,11 +149,19 @@ struct ContentView: View {
                 isWorkspaceFocused = true
             }
         }
-        .onChange(of: session.viewMode) { _, _ in
+        .onChange(of: session.viewMode) { _, mode in
+            if mode == .grid && session.currentFolderURL != nil {
+                showWorkspace()
+            }
             if !session.isSearchFieldFocused {
                 isWorkspaceFocused = true
             }
         }
+    }
+
+    private func showWorkspace() {
+        preferredCompactColumn = .detail
+        columnVisibility = .detailOnly
     }
 
     private func handleReopenRecentFolder(_ recent: RecentFolder) {
@@ -145,11 +171,10 @@ struct ContentView: View {
                 try await session.reopenRecentFolderAsync(recent, lazySidecars: true)
                 guard !Task.isCancelled else { return }
                 session.lastErrorMessage = nil
-                preferredCompactColumn = .detail
+                showWorkspace()
             } catch {
                 guard !Task.isCancelled, !(error is CancellationError) else { return }
                 session.lastErrorMessage = error.localizedDescription
-                preferredCompactColumn = .sidebar
             }
         }
     }
@@ -172,6 +197,10 @@ struct ContentView: View {
     @ViewBuilder
     private var detailContent: some View {
         VStack(spacing: 0) {
+            if columnVisibility == .detailOnly {
+                WorkspaceErrorBanner(session: session)
+            }
+
             if session.currentFolderURL == nil {
                 EmptyWorkspaceView(
                     session: session,
@@ -268,6 +297,7 @@ struct ContentView: View {
                 horizontalSizeClass: horizontalSizeClass,
                 isFolderImporterPresented: $isFolderImporterPresented,
                 isSettingsPresented: $isSettingsPresented,
+                isRatingToolsPresented: $isRatingToolsPresented,
                 onReopenRecentFolder: handleReopenRecentFolder
             )
         }
