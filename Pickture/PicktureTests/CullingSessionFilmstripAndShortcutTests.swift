@@ -10,6 +10,8 @@ import UIKit
 import UniformTypeIdentifiers
 @testable import Pickture
 
+// The memory warning test broadcasts a process-wide notification.
+@Suite(.serialized)
 @MainActor
 struct CullingSessionFilmstripAndShortcutTests {
 
@@ -631,7 +633,7 @@ struct CullingSessionFilmstripAndShortcutTests {
         try rawData.write(to: rawURL)
 
         let storeRoot = root.appendingPathComponent(".test-store", isDirectory: true)
-        let session = CullingSession(storageRootURL: storeRoot)
+        let session = CullingSession(storageRootURL: storeRoot, decodedCache: DecodedImageCache())
         try session.openFolder(at: root)
 
         let item = try #require(session.items.first)
@@ -681,7 +683,7 @@ struct CullingSessionFilmstripAndShortcutTests {
         try rawData.write(to: standaloneRawURL)
 
         let storeRoot = root.appendingPathComponent(".test-store", isDirectory: true)
-        let session = CullingSession(storageRootURL: storeRoot)
+        let session = CullingSession(storageRootURL: storeRoot, decodedCache: DecodedImageCache())
         try session.openFolder(at: root)
 
         let pairItem = try #require(session.items.first { $0.isMediaPair })
@@ -749,7 +751,7 @@ struct CullingSessionFilmstripAndShortcutTests {
         try rawData.write(to: rawURL)
 
         let storeRoot = root.appendingPathComponent(".test-store", isDirectory: true)
-        let session = CullingSession(storageRootURL: storeRoot)
+        let session = CullingSession(storageRootURL: storeRoot, decodedCache: DecodedImageCache())
         try session.openFolder(at: root)
         session.setPreviewSource(.preferRAW)
 
@@ -814,7 +816,7 @@ struct CullingSessionFilmstripAndShortcutTests {
         try rawData.write(to: rawURL)
 
         let storeRoot = root.appendingPathComponent(".test-store", isDirectory: true)
-        let session = CullingSession(storageRootURL: storeRoot)
+        let session = CullingSession(storageRootURL: storeRoot, decodedCache: DecodedImageCache())
         try session.openFolder(at: root)
         session.setPreviewSource(.preferRAW)
 

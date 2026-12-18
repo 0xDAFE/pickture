@@ -1,0 +1,4 @@
+interface:
+  display_name: "Pickture SMB Performance"
+  short_description: "Benchmark SMB browsing and iPad mini cache behavior"
+  default_prompt: "Use $smb-performance to benchmark Pickture on slow SMB shares and check iPad mini cache behavior."

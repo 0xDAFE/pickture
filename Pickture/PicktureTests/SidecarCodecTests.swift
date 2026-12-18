@@ -3,6 +3,31 @@ import Testing
 @testable import Pickture
 
 struct SidecarCodecTests {
+    @Test("A repeated edit preserves the original XMP bytes and still updates a stale extension sidecar")
+    func skipsUnchangedTargetsIndependently() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let primary = root.appendingPathComponent("image.xmp")
+        let secondary = root.appendingPathComponent("image.jpg.xmp")
+        let desired = CurationMetadata(starRating: 4)
+        let original = try SidecarCodec.update(xmlData: nil, with: desired)
+        try Data().write(to: root.appendingPathComponent("image.jpg"))
+        try original.write(to: primary)
+        try SidecarCodec.update(xmlData: nil, with: CurationMetadata(starRating: 2)).write(to: secondary)
+        let items = try MediaDiscovery.discoverItems(inSingleDirectory: root, rootURL: root)
+        let item = try #require(items.first)
+        let result = try await SidecarCodec.writeWithResult(
+            curation: desired, for: item, prefetchedReadURL: primary, prefetchedReadData: original
+        )
+        #expect(result.writtenURLs.map(\.lastPathComponent) == ["image.jpg.xmp"])
+        #expect(result.primaryWrittenData == original)
+        #expect(try Data(contentsOf: primary) == original)
+        #expect(try SidecarCodec.parse(data: Data(contentsOf: secondary)).curation == desired)
+        let repeatWrite = try await SidecarCodec.writeWithResult(curation: desired, for: item)
+        #expect(repeatWrite.writtenURLs.isEmpty)
+        #expect(repeatWrite.primaryWrittenData == original)
+    }
+
 
     private func makeTemporaryDirectory() throws -> URL {
         let base = FileManager.default.temporaryDirectory

@@ -1,0 +1,15 @@
+# Keep the Samba password out of process arguments and output.
+log_user 0
+set timeout 20
+set pass [exec podman exec pickture-smb cat /run/secrets/pickture-smb-password]
+set port [lindex $argv 0]
+spawn /sbin/mount_smbfs -s -o nobrowse "//pickture@127.0.0.1:$port/photos" [lindex $argv 1]
+expect {
+    -nocase "password*" {send -- "$pass\r"}
+    eof {exit [lindex [wait] 3]}
+    timeout {exit 2}
+}
+expect {
+    eof {exit [lindex [wait] 3]}
+    timeout {exit 2}
+}

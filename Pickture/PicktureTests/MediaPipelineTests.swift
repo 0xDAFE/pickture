@@ -71,6 +71,56 @@ struct MediaPipelineTests {
         )
     }
 
+    @Test("Disk hits honor the requested pixel bounds even when the cached JPEG is a larger RAW preview")
+    func boundedDiskDecoding() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("embedded.jpg")
+        try writeSampleRasterImage(to: url, width: 1920, height: 1080)
+        let item = makeStandaloneMediaItem(fileURL: url)
+        let bytes = try Data(contentsOf: url)
+        try FileManager.default.removeItem(at: url)
+        let pipeline = MediaPipeline(cacheDirectoryURL: root.appendingPathComponent("cache"))
+        let thumb = pipeline.thumbnailCacheKey(for: item, previewSource: .preferRaster)
+        let preview = pipeline.previewCacheKey(for: item, previewSource: .preferRaster, maxPixelSize: 1024)
+        for key in [thumb, preview] {
+            await pipeline.cache.storeData(bytes, forKey: key)
+        }
+        let grid = await pipeline.loadThumbnailImage(for: item, previewSource: .preferRaster)
+        let large = await pipeline.loadPreviewImage(for: item, previewSource: .preferRaster, maxPixelSize: 1024)
+        #expect(grid?.width == 360)
+        #expect(large?.width == 1024)
+        DecodedImageCache.shared.removeImage(forKey: thumb)
+        DecodedImageCache.shared.removeImage(forKey: preview)
+        let cachedGrid = await pipeline.cachedThumbnailImage(for: item, previewSource: .preferRaster)
+        let cachedLarge = await pipeline.cachedPreviewImage(for: item, previewSource: .preferRaster, maxPixelSize: 1024)
+        #expect(cachedGrid?.width == 360)
+        #expect(cachedLarge?.width == 1024)
+        #expect(await pipeline.cache.readData(forKey: thumb) == bytes)
+    }
+
+    @Test("Network grid reuses the matching filmstrip preview when the original is offline")
+    func networkGridReusesPreview() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("preview.jpg")
+        try writeSampleRasterImage(to: url, width: 1200, height: 800)
+        let item = makeStandaloneMediaItem(fileURL: url)
+        let bytes = try Data(contentsOf: url)
+        try FileManager.default.removeItem(at: url)
+        let pipeline = MediaPipeline(cacheDirectoryURL: root.appendingPathComponent("cache"))
+        await pipeline.applyStorageVolumeProfile(.networkShare)
+        let key = pipeline.previewCacheKey(for: item, previewSource: .preferRaster)
+        await pipeline.cache.storeData(bytes, forKey: key)
+        let grid = await pipeline.loadThumbnailImage(for: item, previewSource: .preferRaster)
+        #expect(grid?.width == 360)
+        let data = try #require(await pipeline.loadThumbnailData(for: item, previewSource: .preferRaster, maxPixelSize: 240))
+        let thumbnail = await ImageDecoderActor.shared.decode(from: data)
+        #expect(thumbnail?.width == 240)
+        #expect(await pipeline.isThumbnailCached(for: item, previewSource: .preferRaster, maxPixelSize: 240))
+        #expect(await pipeline.cache.readData(forKey: key) == bytes)
+    }
+
     @Test("MediaPipeline initializes with default quota, 0 cached bytes, and custom parameters")
     func pipelineInitializationAndLimits() throws {
         let tempDir = try makeTemporaryDirectory()

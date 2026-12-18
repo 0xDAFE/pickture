@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 
 nonisolated enum PreviewExtractionStrategy: String, Sendable {
     case embeddedPreview
+    case cachedPreview
     case fullDecodeFallback
     case videoFrameGenerator
 }
@@ -14,6 +15,7 @@ nonisolated struct PreviewExtractionResult: Sendable {
     let image: CGImage?
     let jpegData: Data
     let strategy: PreviewExtractionStrategy
+    var fallbackSource: PreviewSource?
 
     init(image: CGImage? = nil, jpegData: Data, strategy: PreviewExtractionStrategy) {
         self.image = image
@@ -155,14 +157,16 @@ nonisolated enum PreviewLoader {
             }
             guard !Task.isCancelled else { return nil }
             // If preferred file fails in a MediaPair, try the alternate paired MediaFile
-            if let pair = item.mediaPair {
-                let fallbackURL = (file.id == pair.rawFile.id) ? pair.rasterFile.url : pair.rawFile.url
-                return await extractImageThumbnailAsync(
-                    from: fallbackURL,
+            if item.isMediaPair {
+                let alternate: PreviewSource = previewSource == .preferRAW ? .preferRaster : .preferRAW
+                var result = await extractImageThumbnailAsync(
+                    from: item.preferredFile(for: alternate).url,
                     maxPixelSize: maxPixelSize,
                     allowFullDecodeFallback: allowFullDecodeFallback,
                     useHeavyDecodeLimiter: useHeavyDecodeLimiter
                 )
+                result?.fallbackSource = alternate
+                return result
             }
             return nil
 

@@ -149,6 +149,7 @@ actor ThumbnailQueueActor {
 final class MediaPipeline {
     @ObservationIgnored
     let cache: MediaCache
+    nonisolated let decodedCache: DecodedImageCache
     @ObservationIgnored
     let thumbnailQueue: ThumbnailQueueActor
     @ObservationIgnored
@@ -158,6 +159,7 @@ final class MediaPipeline {
         let task: Task<Void, Never>
     }
 
+    nonisolated static let filmstripPreviewSize = 2048
     private static let maxPendingPersistenceTasks = 24
     #if os(iOS)
     private static let fullRAWMaxConcurrent = 1
@@ -199,10 +201,12 @@ final class MediaPipeline {
         cacheDirectoryURL: URL,
         initialLimitBytes: Int64 = MediaCache.defaultQuotaBytes,
         maxConcurrentThumbnailWorkers: Int = 4,
-        heavyDecodeLimiter: HeavyDecodeLimiter = HeavyDecodeLimiter.shared
+        heavyDecodeLimiter: HeavyDecodeLimiter = HeavyDecodeLimiter.shared,
+        decodedCache: DecodedImageCache = .shared
     ) {
         let cache = MediaCache(cacheDirectoryURL: cacheDirectoryURL, initialLimitBytes: initialLimitBytes)
         self.cache = cache
+        self.decodedCache = decodedCache
         self.thumbnailQueue = ThumbnailQueueActor(maxConcurrentWorkers: maxConcurrentThumbnailWorkers)
         self.heavyDecodeLimiter = heavyDecodeLimiter
         self.totalCachedBytes = 0
@@ -290,7 +294,7 @@ final class MediaPipeline {
         for task in cancelledPersistenceTasks {
             _ = await task.value
         }
-        DecodedImageCache.shared.clear()
+        decodedCache.clear()
         MetalDownsampler.clearCaches()
         await cache.clear()
         self.totalCachedBytes = 0
@@ -300,14 +304,32 @@ final class MediaPipeline {
         await cache.flushIndexImmediately()
     }
 
-    nonisolated func thumbnailCacheKey(for item: MediaItem, previewSource: PreviewSource, maxPixelSize: Int = 360) -> String {
-        let file = item.preferredFile(for: previewSource)
-        return "\(file.id)#\(previewSource.rawValue)#\(maxPixelSize)"
+    // In-flight work belongs to the request. Cache entries belong to the file
+    // that decoded successfully, which can be the other half of a MediaPair.
+    private nonisolated struct ImageRequest: Sendable {
+        enum Kind { case thumbnail, preview }
+
+        let item: MediaItem
+        let source: PreviewSource
+        let maxPixelSize: Int
+        let kind: Kind
+
+        func cacheKey(for result: PreviewExtractionResult? = nil) -> String {
+            let actual = result?.fallbackSource ?? source
+            let file = item.preferredFile(for: actual)
+            // Earlier paired keys could contain either representation.
+            let pair = item.isMediaPair ? "#pair-v2" : ""
+            let preview = kind == .preview ? "#preview" : ""
+            return "\(file.id)\(pair)\(preview)#\(actual.rawValue)#\(maxPixelSize)"
+        }
     }
 
-    nonisolated func previewCacheKey(for item: MediaItem, previewSource: PreviewSource, maxPixelSize: Int = 2048) -> String {
-        let file = item.preferredFile(for: previewSource)
-        return "\(file.id)#preview#\(previewSource.rawValue)#\(maxPixelSize)"
+    nonisolated func thumbnailCacheKey(for item: MediaItem, previewSource: PreviewSource, maxPixelSize: Int = 360) -> String {
+        ImageRequest(item: item, source: previewSource, maxPixelSize: maxPixelSize, kind: .thumbnail).cacheKey()
+    }
+
+    nonisolated func previewCacheKey(for item: MediaItem, previewSource: PreviewSource, maxPixelSize: Int = MediaPipeline.filmstripPreviewSize) -> String {
+        ImageRequest(item: item, source: previewSource, maxPixelSize: maxPixelSize, kind: .preview).cacheKey()
     }
 
     nonisolated func fullRAWCacheKey(for item: MediaItem) -> String {
@@ -322,66 +344,50 @@ final class MediaPipeline {
 
     func inMemoryThumbnailImage(for item: MediaItem, previewSource: PreviewSource, maxPixelSize: Int = 360) -> CGImage? {
         let key = thumbnailCacheKey(for: item, previewSource: previewSource, maxPixelSize: maxPixelSize)
-        return DecodedImageCache.shared.image(forKey: key)
+        return decodedCache.image(forKey: key)
     }
 
-    func inMemoryPreviewImage(for item: MediaItem, previewSource: PreviewSource, maxPixelSize: Int = 2048) -> CGImage? {
+    func inMemoryPreviewImage(for item: MediaItem, previewSource: PreviewSource, maxPixelSize: Int = MediaPipeline.filmstripPreviewSize) -> CGImage? {
         let key = previewCacheKey(for: item, previewSource: previewSource, maxPixelSize: maxPixelSize)
-        return DecodedImageCache.shared.image(forKey: key)
+        return decodedCache.image(forKey: key)
     }
 
     func inMemoryFullRAWImage(for item: MediaItem) -> CGImage? {
         let key = fullRAWCacheKey(for: item)
-        return DecodedImageCache.shared.image(forKey: key)
+        return decodedCache.image(forKey: key)
     }
 
     func cachedThumbnailImage(for item: MediaItem, previewSource: PreviewSource, maxPixelSize: Int = 360) async -> CGImage? {
         let key = thumbnailCacheKey(for: item, previewSource: previewSource, maxPixelSize: maxPixelSize)
-        if let inMemory = DecodedImageCache.shared.image(forKey: key) {
+        if let inMemory = decodedCache.image(forKey: key) {
             return inMemory
         }
         guard let cachedData = await cache.readData(forKey: key) else {
             return nil
         }
-        return await decodeAndCache(data: cachedData, forKey: key)
+        return await decodedCache.decodeAndCache(data: cachedData, forKey: key, maxPixelSize: maxPixelSize)
     }
 
-    func cachedPreviewImage(for item: MediaItem, previewSource: PreviewSource, maxPixelSize: Int = 2048) async -> CGImage? {
+    func cachedPreviewImage(for item: MediaItem, previewSource: PreviewSource, maxPixelSize: Int = MediaPipeline.filmstripPreviewSize) async -> CGImage? {
         let key = previewCacheKey(for: item, previewSource: previewSource, maxPixelSize: maxPixelSize)
-        if let inMemory = DecodedImageCache.shared.image(forKey: key) {
+        if let inMemory = decodedCache.image(forKey: key) {
             return inMemory
         }
         guard let cachedData = await cache.readData(forKey: key) else {
             return nil
         }
-        return await decodeAndCache(data: cachedData, forKey: key)
+        return await decodedCache.decodeAndCache(data: cachedData, forKey: key, maxPixelSize: maxPixelSize)
     }
 
     func cachedFullRAWImage(for item: MediaItem) async -> CGImage? {
         let key = fullRAWCacheKey(for: item)
-        if let inMemory = DecodedImageCache.shared.image(forKey: key) {
+        if let inMemory = decodedCache.image(forKey: key) {
             return inMemory
         }
         guard let cachedData = await cache.readData(forKey: key) else {
             return nil
         }
-        return await decodeAndCache(data: cachedData, forKey: key)
-    }
-
-    private func decodeAndCache(data: Data, forKey key: String) async -> CGImage? {
-        guard let image = await ImageDecoderActor.shared.decode(from: data) else {
-            return nil
-        }
-        DecodedImageCache.shared.setImage(image, forKey: key)
-        return image
-    }
-
-    private func resolveAndCacheImage(from extracted: PreviewExtractionResult, forKey key: String) async -> CGImage? {
-        if let img = extracted.image {
-            DecodedImageCache.shared.setImage(img, forKey: key)
-            return img
-        }
-        return await decodeAndCache(data: extracted.jpegData, forKey: key)
+        return await decodedCache.decodeAndCache(data: cachedData, forKey: key, maxPixelSize: nil)
     }
 
     private func persistExtractedDataAsync(data: Data, forKey key: String, pixelWidth: Int? = nil, pixelHeight: Int? = nil) {
@@ -424,63 +430,78 @@ final class MediaPipeline {
         persistenceOrder.append(key)
     }
 
-    func loadThumbnailImage(for item: MediaItem, previewSource: PreviewSource, maxPixelSize: Int = 360) async -> CGImage? {
-        let key = thumbnailCacheKey(for: item, previewSource: previewSource, maxPixelSize: maxPixelSize)
-        if let inMemory = DecodedImageCache.shared.image(forKey: key) {
-            return inMemory
-        }
-        if let cachedData = await cache.readData(forKey: key),
-           let decoded = await decodeAndCache(data: cachedData, forKey: key) {
-            return decoded
-        }
+    private func queuedThumbnail(for request: ImageRequest, key: String) async -> PreviewExtractionResult? {
         guard !Task.isCancelled else { return nil }
-        let queue = thumbnailQueue
         let allowFallback = allowsRawFullDecodeFallback
-        let extracted = await queue.enqueue(id: key) { () -> PreviewExtractionResult? in
+        let diskCache = cache
+        let maxPixelSize = request.maxPixelSize
+        let previewKey = storageVolumeProfile == .networkShare && maxPixelSize <= Self.filmstripPreviewSize
+            ? previewCacheKey(for: request.item, previewSource: request.source)
+            : nil
+
+        return await thumbnailQueue.enqueue(id: key) { [decodedCache] in
             guard !Task.isCancelled else { return nil }
+            // A filmstrip visit can populate the preview before the grid ever
+            // requests a thumbnail. Keep this work inside the grid worker limit.
+            if let previewKey {
+                let thumbnail: CGImage?
+                if let preview = decodedCache.image(forKey: previewKey) {
+                    thumbnail = MetalDownsampler.downsample(cgImage: preview, maxPixelSize: maxPixelSize)
+                } else if let bytes = await diskCache.readData(forKey: previewKey) {
+                    thumbnail = await ImageDecoderActor.shared.decode(from: bytes, maxPixelSize: maxPixelSize)
+                } else {
+                    thumbnail = nil
+                }
+                guard !Task.isCancelled else { return nil }
+                if let thumbnail, let data = PreviewLoader.encodeToJPEG(cgImage: thumbnail) {
+                    return PreviewExtractionResult(image: thumbnail, jpegData: data, strategy: .cachedPreview)
+                }
+            }
             return await PreviewLoader.extractThumbnail(
-                for: item,
-                previewSource: previewSource,
+                for: request.item,
+                previewSource: request.source,
                 maxPixelSize: maxPixelSize,
                 allowFullDecodeFallback: allowFallback,
                 useHeavyDecodeLimiter: true
             )
         }
+    }
+
+    func loadThumbnailImage(for item: MediaItem, previewSource: PreviewSource, maxPixelSize: Int = 360) async -> CGImage? {
+        let request = ImageRequest(item: item, source: previewSource, maxPixelSize: maxPixelSize, kind: .thumbnail)
+        let key = request.cacheKey()
+        if let inMemory = decodedCache.image(forKey: key) {
+            return inMemory
+        }
+        if let cachedData = await cache.readData(forKey: key),
+           let decoded = await decodedCache.decodeAndCache(data: cachedData, forKey: key, maxPixelSize: maxPixelSize) {
+            return decoded
+        }
+        let extracted = await queuedThumbnail(for: request, key: key)
         guard let extracted, !Task.isCancelled else {
             return nil
         }
-        let finalImage = await resolveAndCacheImage(from: extracted, forKey: key)
-        if let finalImage {
-            persistExtractedDataAsync(data: extracted.jpegData, forKey: key, pixelWidth: finalImage.width, pixelHeight: finalImage.height)
-        } else {
-            persistExtractedDataAsync(data: extracted.jpegData, forKey: key)
-        }
+        let storageKey = request.cacheKey(for: extracted)
+        let finalImage = await decodedCache.resolveAndCacheImage(from: extracted, forKey: storageKey, maxPixelSize: maxPixelSize)
+        persistExtractedDataAsync(
+            data: extracted.jpegData, forKey: storageKey, pixelWidth: finalImage?.width, pixelHeight: finalImage?.height
+        )
         return finalImage
     }
 
     func loadThumbnailData(for item: MediaItem, previewSource: PreviewSource, maxPixelSize: Int = 360) async -> Data? {
-        let key = thumbnailCacheKey(for: item, previewSource: previewSource, maxPixelSize: maxPixelSize)
+        let request = ImageRequest(item: item, source: previewSource, maxPixelSize: maxPixelSize, kind: .thumbnail)
+        let key = request.cacheKey()
         if let cached = await cache.readData(forKey: key) {
             return cached
         }
-        guard !Task.isCancelled else { return nil }
-        let queue = thumbnailQueue
-        let allowFallback = allowsRawFullDecodeFallback
-        let extracted = await queue.enqueue(id: key) { () -> PreviewExtractionResult? in
-            guard !Task.isCancelled else { return nil }
-            return await PreviewLoader.extractThumbnail(
-                for: item,
-                previewSource: previewSource,
-                maxPixelSize: maxPixelSize,
-                allowFullDecodeFallback: allowFallback,
-                useHeavyDecodeLimiter: true
-            )
-        }
+        let extracted = await queuedThumbnail(for: request, key: key)
         guard let extracted, !Task.isCancelled else {
             return nil
         }
-        let finalImage = await resolveAndCacheImage(from: extracted, forKey: key)
-        await cache.storeData(extracted.jpegData, forKey: key, pixelWidth: finalImage?.width, pixelHeight: finalImage?.height)
+        let storageKey = request.cacheKey(for: extracted)
+        let finalImage = await decodedCache.resolveAndCacheImage(from: extracted, forKey: storageKey, maxPixelSize: maxPixelSize)
+        await cache.storeData(extracted.jpegData, forKey: storageKey, pixelWidth: finalImage?.width, pixelHeight: finalImage?.height)
         await syncCacheMetrics()
         return extracted.jpegData
     }
@@ -544,7 +565,7 @@ final class MediaPipeline {
         forKey key: String,
         makeTask: (_ token: UUID) -> Task<Void, Never>
     ) async -> CGImage? {
-        if let inMemory = DecodedImageCache.shared.image(forKey: key) {
+        if let inMemory = decodedCache.image(forKey: key) {
             return inMemory
         }
         guard !Task.isCancelled else { return nil }
@@ -574,7 +595,7 @@ final class MediaPipeline {
                     return
                 }
                 guard var entry = currentMap[key], entry.token == entryToken else {
-                    continuation.resume(returning: DecodedImageCache.shared.image(forKey: key))
+                    continuation.resume(returning: decodedCache.image(forKey: key))
                     return
                 }
                 entry.waiters[waiterID] = continuation
@@ -588,51 +609,45 @@ final class MediaPipeline {
         }
     }
 
-    func loadPreviewImage(for item: MediaItem, previewSource: PreviewSource, maxPixelSize: Int = 2048) async -> CGImage? {
-        let key = previewCacheKey(for: item, previewSource: previewSource, maxPixelSize: maxPixelSize)
+    func loadPreviewImage(for item: MediaItem, previewSource: PreviewSource, maxPixelSize: Int = MediaPipeline.filmstripPreviewSize) async -> CGImage? {
+        let request = ImageRequest(item: item, source: previewSource, maxPixelSize: maxPixelSize, kind: .preview)
+        let key = request.cacheKey()
         let diskCache = self.cache
+        let decodedCache = self.decodedCache
         let limiter = self.heavyDecodeLimiter
         let allowFallback = self.allowsRawFullDecodeFallback
         return await awaitDeduplicatedLoad(in: .preview, forKey: key) { token in
-            Task.detached(priority: .userInitiated) { [weak self, diskCache, limiter, item, previewSource, maxPixelSize, key, allowFallback, token] in
-                var finalImage: CGImage? = DecodedImageCache.shared.image(forKey: key)
-                if finalImage == nil, !Task.isCancelled {
-                    if let cachedData = await diskCache.readData(forKey: key) {
-                        if let decoded = await ImageDecoderActor.shared.decode(from: cachedData) {
-                            DecodedImageCache.shared.setImage(decoded, forKey: key)
-                            finalImage = decoded
-                        }
-                    }
+            Task.detached(priority: .userInitiated) { [weak self, diskCache, limiter, request, key, allowFallback, token] in
+                var finalImage: CGImage? = decodedCache.image(forKey: key)
+                if finalImage == nil, !Task.isCancelled, let cachedData = await diskCache.readData(forKey: key) {
+                    finalImage = await decodedCache.decodeAndCache(data: cachedData, forKey: key, maxPixelSize: request.maxPixelSize)
                 }
                 if finalImage == nil, !Task.isCancelled {
                     let extracted = await limiter.withPermitIfNotCancelled { () -> PreviewExtractionResult? in
                         guard !Task.isCancelled else { return nil }
                         // Post-permit RAM cache re-check avoids duplicate SMB downloads
-                        if let inMemory = DecodedImageCache.shared.image(forKey: key) {
+                        if let inMemory = decodedCache.image(forKey: key) {
                             return PreviewExtractionResult(image: inMemory, jpegData: Data(), strategy: .embeddedPreview)
                         }
                         // Pass useHeavyDecodeLimiter: false because we already hold the permit
                         return await PreviewLoader.extractThumbnail(
-                            for: item,
-                            previewSource: previewSource,
-                            maxPixelSize: maxPixelSize,
+                            for: request.item,
+                            previewSource: request.source,
+                            maxPixelSize: request.maxPixelSize,
                             allowFullDecodeFallback: allowFallback,
                             useHeavyDecodeLimiter: false
                         )
                     }
                     if let extracted, !Task.isCancelled {
-                        if let img = extracted.image {
-                            DecodedImageCache.shared.setImage(img, forKey: key)
-                            finalImage = img
-                        } else if let decoded = await ImageDecoderActor.shared.decode(from: extracted.jpegData) {
-                            DecodedImageCache.shared.setImage(decoded, forKey: key)
-                            finalImage = decoded
-                        }
+                        let storageKey = request.cacheKey(for: extracted)
+                        finalImage = await decodedCache.resolveAndCacheImage(
+                            from: extracted, forKey: storageKey, maxPixelSize: request.maxPixelSize
+                        )
                         if !extracted.jpegData.isEmpty {
                             let width = finalImage?.width
                             let height = finalImage?.height
                             await MainActor.run { [weak self] in
-                                self?.persistExtractedDataAsync(data: extracted.jpegData, forKey: key, pixelWidth: width, pixelHeight: height)
+                                self?.persistExtractedDataAsync(data: extracted.jpegData, forKey: storageKey, pixelWidth: width, pixelHeight: height)
                             }
                         }
                     }
@@ -645,8 +660,9 @@ final class MediaPipeline {
         }
     }
 
-    func loadPreviewImageData(for item: MediaItem, previewSource: PreviewSource, maxPixelSize: Int = 2048) async -> Data? {
-        let key = previewCacheKey(for: item, previewSource: previewSource, maxPixelSize: maxPixelSize)
+    func loadPreviewImageData(for item: MediaItem, previewSource: PreviewSource, maxPixelSize: Int = MediaPipeline.filmstripPreviewSize) async -> Data? {
+        let request = ImageRequest(item: item, source: previewSource, maxPixelSize: maxPixelSize, kind: .preview)
+        let key = request.cacheKey()
         if let cached = await cache.readData(forKey: key) {
             return cached
         }
@@ -666,8 +682,9 @@ final class MediaPipeline {
         guard let extracted, !Task.isCancelled else {
             return nil
         }
-        _ = await resolveAndCacheImage(from: extracted, forKey: key)
-        await cache.storeData(extracted.jpegData, forKey: key)
+        let storageKey = request.cacheKey(for: extracted)
+        _ = await decodedCache.resolveAndCacheImage(from: extracted, forKey: storageKey, maxPixelSize: maxPixelSize)
+        await cache.storeData(extracted.jpegData, forKey: storageKey)
         await syncCacheMetrics()
         return extracted.jpegData
     }
@@ -676,15 +693,16 @@ final class MediaPipeline {
         let key = fullRAWCacheKey(for: item)
         let rawFile = item.mediaPair?.rawFile ?? item.primaryFile
         let diskCache = self.cache
+        let decodedCache = self.decodedCache
         let rawLimiter = self.fullRAWLimiter
         let heavyLimiter = self.heavyDecodeLimiter
         return await awaitDeduplicatedLoad(in: .fullRAW, forKey: key) { token in
             Task.detached(priority: .userInitiated) { [weak self, diskCache, rawLimiter, heavyLimiter, rawFile, key, token] in
-                var finalImage: CGImage? = DecodedImageCache.shared.image(forKey: key)
+                var finalImage: CGImage? = decodedCache.image(forKey: key)
                 if finalImage == nil, !Task.isCancelled {
                     if let cachedData = await diskCache.readData(forKey: key),
                        let decoded = await ImageDecoderActor.shared.decode(from: cachedData) {
-                        DecodedImageCache.shared.setImage(decoded, forKey: key)
+                        decodedCache.setImage(decoded, forKey: key)
                         finalImage = decoded
                     }
                 }
@@ -693,14 +711,14 @@ final class MediaPipeline {
                         guard !Task.isCancelled else { return nil }
                         return await heavyLimiter.withPermitIfNotCancelled { () -> (image: CGImage, data: Data)? in
                             guard !Task.isCancelled else { return nil }
-                            if let inMemory = DecodedImageCache.shared.image(forKey: key) {
+                            if let inMemory = decodedCache.image(forKey: key) {
                                 return (image: inMemory, data: Data())
                             }
                             return await PreviewLoader.extractFullRAWAsync(from: rawFile.url)
                         }
                     }
                     if let result, !Task.isCancelled {
-                        DecodedImageCache.shared.setImage(result.image, forKey: key)
+                        decodedCache.setImage(result.image, forKey: key)
                         finalImage = result.image
                         if !result.data.isEmpty {
                             await MainActor.run { [weak self] in
@@ -737,5 +755,23 @@ final class MediaPipeline {
         activePersistenceTasks.removeValue(forKey: key)?.task.cancel()
         persistenceOrder.removeAll { $0 == key }
         await thumbnailQueue.cancel(id: key)
+    }
+}
+
+private extension DecodedImageCache {
+    func decodeAndCache(data: Data, forKey key: String, maxPixelSize: Int?) async -> CGImage? {
+        guard let image = await ImageDecoderActor.shared.decode(from: data, maxPixelSize: maxPixelSize) else {
+            return nil
+        }
+        setImage(image, forKey: key)
+        return image
+    }
+
+    func resolveAndCacheImage(from extracted: PreviewExtractionResult, forKey key: String, maxPixelSize: Int) async -> CGImage? {
+        if let img = extracted.image {
+            setImage(img, forKey: key)
+            return img
+        }
+        return await decodeAndCache(data: extracted.jpegData, forKey: key, maxPixelSize: maxPixelSize)
     }
 }
