@@ -13,7 +13,6 @@ import UniformTypeIdentifiers
 struct ContentView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var showFilmstripFilters = false
-    @State private var focusPhoto = false
     @Bindable var session: CullingSession
     let openFolderRequestID: Int
     let closeFolderRequestID: Int
@@ -147,13 +146,11 @@ struct ContentView: View {
         }
         .onChange(of: session.currentFolderURL) { _, newURL in
             showFilmstripFilters = false
-            focusPhoto = false
             if newURL != nil && !session.isSearchFieldFocused {
                 isWorkspaceFocused = true
             }
         }
         .onChange(of: session.viewMode) { _, mode in
-            focusPhoto = false
             if mode == .grid && session.currentFolderURL != nil {
                 showWorkspace()
             }
@@ -226,7 +223,7 @@ struct ContentView: View {
                     emptyFolderView
                 }
             } else {
-                if filterBarVisible && !focusPhoto {
+                if filterBarVisible && !session.isPhotoFocusModeEnabled {
                     FilterCriteriaBarView(session: session)
                 }
 
@@ -235,7 +232,7 @@ struct ContentView: View {
                 } else if session.viewMode == .grid {
                     GridContentView(session: session)
                 } else {
-                    FilmstripView(session: session, focusPhoto: $focusPhoto)
+                    FilmstripView(session: session)
                 }
             }
         }
@@ -251,6 +248,10 @@ struct ContentView: View {
         .defaultFocus($isWorkspaceFocused, true)
         .onKeyPress(phases: .down) { press in
             // When search field is focused, do not intercept single-key curation shortcuts
+            if session.isPhotoFocusModeEnabled && press.key == .escape {
+                session.isPhotoFocusModeEnabled = false
+                return .handled
+            }
             if session.isSearchFieldFocused {
                 if press.key == .escape {
                     session.filterCriteria.searchQuery = ""
@@ -265,7 +266,6 @@ struct ContentView: View {
             }
             if press.modifiers == .command && press.characters.lowercased() == "f" {
                 if session.currentFolderURL != nil && !session.items.isEmpty {
-                    focusPhoto = false
                     session.isSearchFieldFocused = true
                     return .handled
                 }
@@ -298,9 +298,9 @@ struct ContentView: View {
         }
         #if os(iOS)
         .toolbarTitleDisplayMode(session.viewMode == .filmstrip ? .inline : .automatic)
-        .toolbar(focusPhoto ? .hidden : .automatic, for: .navigationBar)
+        .toolbar(session.isPhotoFocusModeEnabled ? .hidden : .automatic, for: .navigationBar)
         .onChange(of: session.selectedItem?.kind) {
-            if session.selectedItem?.kind != .photo { focusPhoto = false }
+            if session.selectedItem?.kind != .photo { session.isPhotoFocusModeEnabled = false }
         }
         #endif
         .navigationTitle(session.currentFolderURL?.lastPathComponent ?? "Pickture")
@@ -313,7 +313,6 @@ struct ContentView: View {
                 isSettingsPresented: $isSettingsPresented,
                 isRatingToolsPresented: $isRatingToolsPresented,
                 showFilmstripFilters: $showFilmstripFilters,
-                focusPhoto: $focusPhoto,
                 onReopenRecentFolder: handleReopenRecentFolder
             )
         }

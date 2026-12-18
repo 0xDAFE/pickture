@@ -432,11 +432,19 @@ struct FilmstripDockPicker: View {
     @Bindable var session: CullingSession
 
     var body: some View {
+        #if os(iOS)
         Picker("Filmstrip Dock Position", selection: $session.filmstripDockOverride) {
             Text("Automatic").tag(FilmstripDockPosition?.none)
             ForEach(FilmstripDockPosition.allCases, id: \.self) { edge in
                 Text(edge.displayName).tag(Optional(edge))
             }
         }
+        #else
+        Picker("Filmstrip Dock Position", selection: $session.filmstripDockPosition) {
+            ForEach(FilmstripDockPosition.allCases, id: \.self) { edge in
+                Text(edge.displayName).tag(edge)
+            }
+        }
+        #endif
     }
 }

@@ -242,7 +242,12 @@ final class CullingSession: CullingInteractionTarget {
             triggerPrefetch()
         }
     }
-    var isSearchFieldFocused: Bool = false
+    var isPhotoFocusModeEnabled = false
+    var isSearchFieldFocused: Bool = false {
+        didSet {
+            if isSearchFieldFocused { isPhotoFocusModeEnabled = false }
+        }
+    }
     @ObservationIgnored
     private var exifByItemID: [String: ExifMetadata] = [:]
     @ObservationIgnored
@@ -345,6 +350,7 @@ final class CullingSession: CullingInteractionTarget {
         didSet {
             guard viewMode != oldValue else { return }
             if viewMode == .grid {
+                isPhotoFocusModeEnabled = false
                 clearZoomLock()
                 cancelPendingPrefetch()
             } else {
@@ -1660,6 +1666,7 @@ final class CullingSession: CullingInteractionTarget {
         filterCriteria.reset()
         sortOption = SortOption(field: .fileName, order: .ascending)
         isSearchFieldFocused = false
+        isPhotoFocusModeEnabled = false
         refreshDerivedCounts()
     }
 

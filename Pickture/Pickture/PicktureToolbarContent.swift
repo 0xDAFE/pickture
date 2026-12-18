@@ -7,7 +7,6 @@ struct PicktureToolbarContent: ToolbarContent {
     @Binding var isSettingsPresented: Bool
     @Binding var isRatingToolsPresented: Bool
     @Binding var showFilmstripFilters: Bool
-    @Binding var focusPhoto: Bool
     var horizontalSizeClass: UserInterfaceSizeClass?
     var onReopenRecentFolder: (RecentFolder) -> Void
 
@@ -18,7 +17,6 @@ struct PicktureToolbarContent: ToolbarContent {
         isSettingsPresented: Binding<Bool> = .constant(false),
         isRatingToolsPresented: Binding<Bool> = .constant(false),
         showFilmstripFilters: Binding<Bool> = .constant(false),
-        focusPhoto: Binding<Bool> = .constant(false),
         onReopenRecentFolder: @escaping (RecentFolder) -> Void = { _ in }
     ) {
         self.session = session
@@ -27,7 +25,6 @@ struct PicktureToolbarContent: ToolbarContent {
         self._isSettingsPresented = isSettingsPresented
         self._isRatingToolsPresented = isRatingToolsPresented
         self._showFilmstripFilters = showFilmstripFilters
-        self._focusPhoto = focusPhoto
         self.onReopenRecentFolder = onReopenRecentFolder
     }
 
@@ -202,13 +199,18 @@ struct PicktureToolbarContent: ToolbarContent {
 
     @ToolbarContentBuilder
     private var modeSwitcher: some ToolbarContent {
-        if #available(iOS 26, macOS 26, *) {
+        #if os(iOS)
+        if #available(iOS 26, *) {
             ToolbarItem(placement: .primaryAction) { viewModePicker }
                 .sharedBackgroundVisibility(.hidden)
                 .highVisibilityPriorityIfAvailable()
         } else {
             ToolbarItem(placement: .primaryAction) { viewModePicker }
         }
+        #else
+        ToolbarItem(placement: .primaryAction) { viewModePicker }
+            .highVisibilityPriorityIfAvailable()
+        #endif
     }
 
     @ViewBuilder
@@ -224,7 +226,7 @@ struct PicktureToolbarContent: ToolbarContent {
             if session.selectedItem?.kind == .photo {
                 Button("Focus", systemImage: "arrow.up.left.and.arrow.down.right") {
                     session.isSearchFieldFocused = false
-                    focusPhoto = true
+                    session.isPhotoFocusModeEnabled = true
                 }
             }
         }

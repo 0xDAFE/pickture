@@ -12,7 +12,6 @@ import UIKit
 struct FilmstripView: View {
     let session: CullingSession
 
-    @Binding var focusPhoto: Bool
     @ScaledMetric(relativeTo: .caption) private var bottomDockHeight: CGFloat = 138
     @ScaledMetric(relativeTo: .caption) private var rightDockWidth: CGFloat = 144
 
@@ -20,18 +19,7 @@ struct FilmstripView: View {
         VStack(spacing: 0) {
             FilmstripConflictBannerView(session: session)
             #if os(iOS)
-            if focusPhoto, let item = session.selectedItem {
-                FilmstripActiveMediaCanvas(item: item, session: session)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .clipped()
-                    .background(.black)
-                    .contentShape(Rectangle())
-                    .onTapGesture { focusPhoto = false }
-                    .accessibilityAction(named: "Show controls") { focusPhoto = false }
-                    .accessibilityAction(.escape) { focusPhoto = false }
-            } else {
-                FilmstripDrawer(session: session)
-            }
+            FilmstripDrawer(session: session)
             #else
             let side = session.filmstripDockPosition == .right
             let layout = side ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
@@ -203,6 +191,9 @@ struct FilmstripMainCanvasSection: View {
                             .padding(.bottom, 12)
                         }
                     }
+                    .opacity(session.isPhotoFocusModeEnabled ? 0 : 1)
+                    .allowsHitTesting(!session.isPhotoFocusModeEnabled)
+                    .accessibilityHidden(session.isPhotoFocusModeEnabled)
                 }
             }
         } else {
@@ -243,7 +234,7 @@ private struct FilmstripBorderTapOverlayView: View {
                 Color.white.opacity(0.001)
                     .frame(width: max(zoneWidth, 44))
                     .overlay(alignment: .leading) {
-                        if session.canSelectPreviousItem {
+                        if !session.isPhotoFocusModeEnabled && session.canSelectPreviousItem {
                             Image(systemName: "chevron.left")
                                 .font(.title3.weight(.bold))
                                 .foregroundStyle(.white.opacity(0.85))
@@ -269,7 +260,7 @@ private struct FilmstripBorderTapOverlayView: View {
                 Color.white.opacity(0.001)
                     .frame(width: max(zoneWidth, 44))
                     .overlay(alignment: .trailing) {
-                        if session.canSelectNextItem {
+                        if !session.isPhotoFocusModeEnabled && session.canSelectNextItem {
                             Image(systemName: "chevron.right")
                                 .font(.title3.weight(.bold))
                                 .foregroundStyle(.white.opacity(0.85))
@@ -328,12 +319,14 @@ struct FilmstripCurationBarView: View {
         let flags = pickFlagCapsule(for: item, curation: curation, minButtonWidth: buttonWidth, minButtonHeight: buttonHeight)
         let colors = colorLabelCapsule(for: item, curation: curation, minButtonWidth: buttonWidth, minButtonHeight: buttonHeight)
 
+        @ViewBuilder var selectedTools: some View {
+            if tools.automatic || tools.stars { stars }
+            if tools.automatic || tools.flags { flags }
+            if tools.automatic || tools.colors { colors }
+        }
+
         return ViewThatFits(in: .horizontal) {
-            HStack(spacing: isCompactLayout ? 8 : 12) {
-                if tools.automatic || tools.stars { stars }
-                if tools.automatic || tools.flags { flags }
-                if tools.automatic || tools.colors { colors }
-            }
+            HStack(spacing: isCompactLayout ? 8 : 12) { selectedTools }
 
             if tools.automatic {
                 flags
@@ -348,19 +341,11 @@ struct FilmstripCurationBarView: View {
                     }
                 }
 
-                VStack(spacing: 6) {
-                    if tools.stars { stars }
-                    if tools.flags { flags }
-                    if tools.colors { colors }
-                }
+                VStack(spacing: 6) { selectedTools }
 
                 // Explicit tool selections may be wider than a compact canvas.
                 ScrollView(.horizontal) {
-                    HStack(spacing: 8) {
-                        if tools.stars { stars }
-                        if tools.flags { flags }
-                        if tools.colors { colors }
-                    }
+                    HStack(spacing: 8) { selectedTools }
                 }
                 .fixedSize(horizontal: false, vertical: true)
             }
@@ -1353,8 +1338,14 @@ struct FilmstripImageCanvasView: View {
             previewContent(containerSize: geo.size, resolvedImage: resolvedImage, currentPan: currentPan, tiltAngle: tiltAngle, isSwipeOffsetActive: isSwipeCullingActive || isSwipeNavActive)
                 .gesture(
                     SpatialTapGesture(count: 2)
+                        .exclusively(before: TapGesture())
                         .onEnded { event in
-                            handleDoubleTap(at: event.location, in: geo.size)
+                            switch event {
+                            case .first(let tap):
+                                handleDoubleTap(at: tap.location, in: geo.size)
+                            case .second:
+                                session.isPhotoFocusModeEnabled = false
+                            }
                         }
                 )
                 .modifier(
@@ -1383,6 +1374,9 @@ struct FilmstripImageCanvasView: View {
                     )
                 )
                 .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.6), trigger: zoomScale > 1.0)
+                .onChange(of: geo.size) { _, size in
+                    if let resolvedImage { updatePanOffsetForDecodedImage(resolvedImage, in: size) }
+                }
                 .onChange(of: session.zoomLockState) { _, newValue in
                     if newValue == nil && (zoomScale > 1.0 || panOffset != .zero || dragOffset != .zero) {
                         let resetZoom = {
@@ -1572,6 +1566,11 @@ private struct FilmstripImageAccessibilityModifier: ViewModifier {
                     : "Double-tap to zoom, or pinch to return to grid"
             )
             .accessibilityAction(named: effectiveScale > 1.0 ? "Reset Zoom" : "Zoom In", onToggleZoom)
+            .accessibilityActions {
+                if session.isPhotoFocusModeEnabled {
+                    Button("Show controls") { session.isPhotoFocusModeEnabled = false }
+                }
+            }
             .modifier(FilmstripPreviewAccessibilityActionsModifier(item: item, session: session))
     }
 }
