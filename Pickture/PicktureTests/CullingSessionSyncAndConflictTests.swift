@@ -268,8 +268,9 @@ struct CullingSessionSyncAndConflictTests {
           <rdf:Description rdf:about=""
             xmlns:xmp="http://ns.adobe.com/xap/1.0/"
             xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+            xmlns:xmpDM="http://ns.adobe.com/xmp/1.0/DynamicMedia/"
             xmp:Rating="2"
-            crs:Pick="-1"
+            xmpDM:pick="-1"
             xmp:Label="Blue"
             crs:Exposure2012="+1.00"/>
          </rdf:RDF>

@@ -1,0 +1,93 @@
+<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="Adobe XMP Core 5.6-c128 79.159124, 2016/03/18-14:01:55        ">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about=""
+    xmlns:tiff="http://ns.adobe.com/tiff/1.0/"
+    xmlns:exif="http://ns.adobe.com/exif/1.0/"
+    xmlns:dc="http://purl.org/dc/elements/1.1/"
+    xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+    xmlns:aux="http://ns.adobe.com/exif/1.0/aux/"
+    xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/"
+    xmlns:xmpMM="http://ns.adobe.com/xap/1.0/mm/"
+    xmlns:stEvt="http://ns.adobe.com/xap/1.0/sType/ResourceEvent#"
+    xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+   tiff:Make="OLYMPUS CORPORATION"
+   tiff:Model="E-M1MarkII"
+   tiff:Orientation="1"
+   tiff:ImageWidth="5184"
+   tiff:ImageLength="3888"
+   exif:ExifVersion="0230"
+   exif:ExposureTime="1/125"
+   exif:ShutterSpeedValue="6965784/1000000"
+   exif:FNumber="8/1"
+   exif:ApertureValue="6/1"
+   exif:ExposureProgram="3"
+   exif:SensitivityType="1"
+   exif:ExposureBiasValue="0/10"
+   exif:MaxApertureValue="1024/256"
+   exif:MeteringMode="5"
+   exif:LightSource="0"
+   exif:FocalLength="70/1"
+   exif:FileSource="3"
+   exif:FocalLengthIn35mmFilm="140"
+   exif:CustomRendered="0"
+   exif:ExposureMode="0"
+   exif:WhiteBalance="0"
+   exif:SceneCaptureType="0"
+   exif:GainControl="0"
+   exif:Contrast="0"
+   exif:Saturation="0"
+   exif:Sharpness="0"
+   exif:DigitalZoomRatio="100/100"
+   exif:FocalPlaneXResolution="98643552/32768"
+   exif:FocalPlaneYResolution="98643552/32768"
+   exif:FocalPlaneResolutionUnit="3"
+   exif:DateTimeOriginal="2026-11-29T16:04:55"
+   exif:PixelXDimension="5184"
+   exif:PixelYDimension="3888"
+   dc:format="image/x-olympus-raw"
+   xmp:CreatorTool="Version 3.7"
+   xmp:ModifyDate="2026-11-29T16:04:55"
+   xmp:CreateDate="2026-11-29T16:04:55"
+   xmp:Label="Red"
+   xmp:MetadataDate="2026-12-19T12:33:17+09:00"
+   aux:SerialNumber="TEST-CAMERA"
+   aux:LensInfo="40/1 150/1 40/10 56/10"
+   aux:Lens="OLYMPUS M.40-150mm F4.0-5.6 R"
+   aux:LensSerialNumber="TEST-LENS"
+   aux:FlashCompensation="0/256"
+   photoshop:DateCreated="2026-11-29T16:04:55"
+   photoshop:SidecarForExtension="ORF"
+   photoshop:EmbeddedXMPDigest="00000000000000000000000000000000"
+   xmpMM:DocumentID="CDFAC692D6A3C8EB66A7F8D84671EC6B"
+   xmpMM:OriginalDocumentID="CDFAC692D6A3C8EB66A7F8D84671EC6B"
+   xmpMM:InstanceID="xmp.iid:482f9de8-377e-3841-8c97-59ff76a58b1b"
+   crs:RawFileName="PB298220.ORF">
+   <exif:ISOSpeedRatings>
+    <rdf:Seq>
+     <rdf:li>200</rdf:li>
+    </rdf:Seq>
+   </exif:ISOSpeedRatings>
+   <exif:Flash
+    exif:Fired="False"
+    exif:Return="0"
+    exif:Mode="1"
+    exif:Function="False"
+    exif:RedEyeMode="False"/>
+   <dc:description>
+    <rdf:Alt>
+     <rdf:li xml:lang="x-default">OLYMPUS DIGITAL CAMERA</rdf:li>
+    </rdf:Alt>
+   </dc:description>
+   <xmpMM:History>
+    <rdf:Seq>
+     <rdf:li
+      stEvt:action="saved"
+      stEvt:instanceID="xmp.iid:482f9de8-377e-3841-8c97-59ff76a58b1b"
+      stEvt:when="2026-12-19T12:33:17+09:00"
+      stEvt:softwareAgent="Adobe Photoshop Lightroom 6.14 (Windows)"
+      stEvt:changed="/metadata"/>
+    </rdf:Seq>
+   </xmpMM:History>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>

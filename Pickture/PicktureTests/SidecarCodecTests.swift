@@ -3,6 +3,55 @@ import Testing
 @testable import Pickture
 
 struct SidecarCodecTests {
+    private final class FixtureBundle {}
+
+    private func fixture(_ name: String) throws -> Data {
+        let bundle = Bundle(for: FixtureBundle.self)
+        let url = try #require(bundle.url(forResource: name, withExtension: "xmp"))
+        return try Data(contentsOf: url)
+    }
+
+    // The Lightroom labels are normalized to English.
+    // Lightroom 6.14 recorded the flag in its catalog only. Neither export contains a pick field.
+    @Test("Desktop XMP imports ratings and labels without inferring flags", arguments: [
+        ("PB298220_CO_green_stars", CurationMetadata(starRating: 3, colorLabel: .green)),
+        ("PB298220_CO_red", CurationMetadata(starRating: 0, colorLabel: .red)),
+        ("PB298220_LR_picked_green_stars", CurationMetadata(starRating: 3, colorLabel: .green)),
+        ("PB298220_LR_rejected_red", CurationMetadata(starRating: 0, colorLabel: .red))
+    ])
+    func desktopSidecar(name: String, expected: CurationMetadata) throws {
+        let curation = try SidecarCodec.parse(data: fixture(name)).curation
+        #expect(curation.starRating == expected.starRating)
+        #expect(curation.colorLabel == expected.colorLabel)
+        #expect(curation.pickFlag == expected.pickFlag)
+    }
+
+    @Test("Explicit Lightroom flags are independent of stars and labels", arguments: [
+        ("PB298220_LR_picked_green_stars", 1, CurationMetadata(starRating: 3, pickFlag: .picked, colorLabel: .green)),
+        ("PB298220_LR_rejected_red", -1, CurationMetadata(starRating: 0, pickFlag: .rejected, colorLabel: .red))
+    ])
+    func explicitLightroomFlag(name: String, pick: Int, expected: CurationMetadata) throws {
+        // Add only the newer Lightroom flag to an in-memory copy of the 6.14 export.
+        let xml = String(decoding: try fixture(name), as: UTF8.self)
+        let flagged = xml.replacingOccurrences(
+            of: "<rdf:Description ",
+            with: #"<rdf:Description xmlns:xmpDM="http://ns.adobe.com/xmp/1.0/DynamicMedia/" xmpDM:pick="\#(pick)" "#
+        )
+        let curation = try SidecarCodec.parse(data: Data(flagged.utf8)).curation
+        #expect(curation == expected)
+    }
+
+    @Test("Lightroom's updated label wins over stale Capture One urgency")
+    func lightroomEditsCaptureOneSidecar() throws {
+        let original = try fixture("PB298220_CO_green_stars")
+        // Capture One's urgency is still 2 (green) after an editor updates only the XMP fields.
+        let edited = String(decoding: original, as: UTF8.self)
+            .replacingOccurrences(of: "<xmp:Label>Green</xmp:Label>", with: "<xmp:Label>Red</xmp:Label>")
+            .replacingOccurrences(of: "<xmp:Rating>3</xmp:Rating>", with: "<xmp:Rating>4</xmp:Rating>")
+        let curation = try SidecarCodec.parse(data: Data(edited.utf8)).curation
+        #expect(curation == CurationMetadata(starRating: 4, pickFlag: .unflagged, colorLabel: .red))
+    }
+
     @Test("A repeated edit preserves the original XMP bytes and still updates a stale extension sidecar")
     func skipsUnchangedTargetsIndependently() async throws {
         let root = try makeTemporaryDirectory()
@@ -158,16 +207,16 @@ struct SidecarCodecTests {
 
     // MARK: - CurationMetadata Parsing & Dialect Normalization
 
-    @Test("Parse Lightroom attribute-style CurationMetadata (crs:Pick, xmp:Rating, xmp:Label)")
+    @Test("Parse Lightroom attribute-style CurationMetadata (xmpDM:pick, xmp:Rating, xmp:Label)")
     func parseLightroomAttributeStyleCurationMetadata() throws {
         let xml = """
         <x:xmpmeta xmlns:x="adobe:ns:meta/">
          <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
           <rdf:Description rdf:about=""
             xmlns:xmp="http://ns.adobe.com/xap/1.0/"
-            xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+            xmlns:xmpDM="http://ns.adobe.com/xmp/1.0/DynamicMedia/"
             xmp:Rating="4"
-            crs:Pick="1"
+            xmpDM:pick="1"
             xmp:Label="Red">
           </rdf:Description>
          </rdf:RDF>
@@ -202,7 +251,7 @@ struct SidecarCodecTests {
         #expect(parsed.curation.colorLabel == .green)
     }
 
-    @Test("Incoming xmp:Rating='-1' without explicit crs:Pick is normalized to PickFlag.rejected and StarRating(0)")
+    @Test("Incoming xmp:Rating='-1' without explicit xmpDM:pick is normalized to PickFlag.rejected and StarRating(0)")
     func legacyBridgeRatingMinusOneNormalization() throws {
         let xml = """
         <x:xmpmeta xmlns:x="adobe:ns:meta/">
@@ -292,11 +341,12 @@ struct SidecarCodecTests {
             xmlns:xmp="http://ns.adobe.com/xap/1.0/"
             xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
             xmlns:exif="http://ns.adobe.com/exif/1.0/"
+            xmlns:xmpDM="http://ns.adobe.com/xmp/1.0/DynamicMedia/"
             xmlns:custom="http://example.com/desktop/develop"
             crs:Exposure2012="+0.75"
             crs:Temperature="6200"
             crs:Tint="+10"
-            crs:Pick="0"
+            xmpDM:pick="0"
             xmp:Rating="1"
             xmp:Label="Blue">
            <crs:ToneCurve>
@@ -334,7 +384,7 @@ struct SidecarCodecTests {
         #expect(updatedString.contains("custom:Param"))
 
         // 3. Curation metadata updated
-        #expect(updatedString.contains("crs:Pick=\"1\""))
+        #expect(!updatedString.contains("crs:Pick"))
         #expect(updatedString.contains("xmp:Rating=\"5\""))
         #expect(updatedString.contains("xmp:Label=\"Yellow\""))
         #expect(updatedString.contains("xmpDM:pick=\"1\""))
@@ -363,7 +413,8 @@ struct SidecarCodecTests {
         #expect(parsed.curation.colorLabel == .purple)
 
         let xmlString = String(decoding: generatedData, as: UTF8.self)
-        #expect(xmlString.contains("crs:Pick=\"-1\""))
+        #expect(!xmlString.contains("crs:Pick"))
+        #expect(!xmlString.contains("xmlns:crs="))
         #expect(xmlString.contains("xmpDM:pick=\"-1\""))
         #expect(xmlString.contains("xmp:Rating=\"4\""))
         #expect(xmlString.contains("xmp:Label=\"Purple\""))
@@ -400,8 +451,9 @@ struct SidecarCodecTests {
           <rdf:Description rdf:about=""
             xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
             xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+            xmlns:xmpDM="http://ns.adobe.com/xmp/1.0/DynamicMedia/"
             crs:Exposure2012="+2.00"
-            crs:Pick="0"
+            xmpDM:pick="0"
             xmp:Rating="1"/>
          </rdf:RDF>
         </x:xmpmeta>
@@ -423,7 +475,7 @@ struct SidecarCodecTests {
         let extData = try Data(contentsOf: rawExtXmp)
         let extString = String(decoding: extData, as: UTF8.self)
         #expect(extString.contains("crs:Exposure2012=\"+2.00\""))
-        #expect(extString.contains("crs:Pick=\"1\""))
+        #expect(extString.contains("xmpDM:pick=\"1\""))
         #expect(extString.contains("xmp:Rating=\"5\""))
         let extParsed = try SidecarCodec.parse(data: extData)
         #expect(extParsed.curation == newCuration)
@@ -647,7 +699,7 @@ struct SidecarCodecTests {
         #expect(mutatedXML.contains("<xmp:Rating>5</xmp:Rating>"))
         #expect(mutatedXML.contains("<xmp:Label>Blue</xmp:Label>"))
         #expect(mutatedXML.contains("<photoshop:Urgency>4</photoshop:Urgency>"))
-        #expect(mutatedXML.contains("<crs:Pick>1</crs:Pick>"))
+        #expect(!mutatedXML.contains("crs:Pick"))
         #expect(mutatedXML.contains("<xmpDM:pick>1</xmpDM:pick>"))
 
         // Verify preservation of non-curation nodes and whitespace within child elements
@@ -701,7 +753,7 @@ struct SidecarCodecTests {
             let parsedA = try SidecarCodec.parse(data: Data(xmlMissingLabel.utf8))
             #expect(parsedA.curation.colorLabel == expectedLabel)
 
-            // Case B: Non-English or unrecognized xmp:Label (e.g. German "Grün", French "Vert")
+            // Case B: Unrecognized xmp:Label
             let xmlForeignLabel = """
             <x:xmpmeta xmlns:x="adobe:ns:meta/">
              <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
