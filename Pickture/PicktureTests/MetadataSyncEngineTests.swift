@@ -300,6 +300,14 @@ struct MetadataSyncEngineTests {
         #expect(engine.conflictedItemsCount == 0)
     }
 
+    private func hydratedEngine(for items: [MediaItem], in root: URL) async -> MetadataSyncEngine {
+        let engine = MetadataSyncEngine(storeDirectoryURL: root.appendingPathComponent("store"))
+        engine.isSyncSuspended = true
+        engine.initializeMetadata(for: items)
+        await engine.waitForBackgroundHydration()
+        return engine
+    }
+
     @Test("Resolution chooses only the contested rating and keeps independent flag and label edits",
           arguments: [ConflictResolutionStrategy.useLocal, .useRemote, .cherryPick(CurationMetadata(starRating: 4))])
     func mixedConflictResolution(strategy: ConflictResolutionStrategy) async throws {
@@ -309,10 +317,7 @@ struct MetadataSyncEngineTests {
         let url = root.appendingPathComponent("mixed.xmp")
         let base = CurationMetadata(starRating: 1, pickFlag: .picked)
         try SidecarCodec.update(xmlData: nil, with: base).write(to: url)
-        let engine = MetadataSyncEngine(storeDirectoryURL: root.appendingPathComponent("store"))
-        engine.isSyncSuspended = true
-        engine.initializeMetadata(for: [item])
-        await engine.waitForBackgroundHydration()
+        let engine = await hydratedEngine(for: [item], in: root)
 
         let local = CurationMetadata(starRating: 5, pickFlag: .rejected)
         let remote = CurationMetadata(starRating: 2, pickFlag: .picked, colorLabel: .blue)
@@ -353,10 +358,7 @@ struct MetadataSyncEngineTests {
         let storeURL = root.appendingPathComponent("store")
         let base = CurationMetadata(starRating: 1)
         try SidecarCodec.update(xmlData: nil, with: base).write(to: url)
-        let engine = MetadataSyncEngine(storeDirectoryURL: storeURL)
-        engine.isSyncSuspended = true
-        engine.initializeMetadata(for: [item])
-        await engine.waitForBackgroundHydration()
+        let engine = await hydratedEngine(for: [item], in: root)
 
         let local = CurationMetadata(starRating: 5, pickFlag: .picked)
         engine.stagePendingMetadata(local, for: item)
@@ -396,10 +398,7 @@ struct MetadataSyncEngineTests {
         for url in urls {
             try SidecarCodec.update(xmlData: nil, with: base).write(to: url)
         }
-        let engine = MetadataSyncEngine(storeDirectoryURL: root.appendingPathComponent("store"))
-        engine.isSyncSuspended = true
-        engine.initializeMetadata(for: items)
-        await engine.waitForBackgroundHydration()
+        let engine = await hydratedEngine(for: items, in: root)
         let local = CurationMetadata(starRating: 5, pickFlag: .picked)
         for (item, url) in zip(items, urls) {
             engine.stagePendingMetadata(local, for: item)
@@ -428,11 +427,8 @@ struct MetadataSyncEngineTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let item = try createTestItem(in: root, fileName: "deleted.jpg")
         let url = root.appendingPathComponent("deleted.xmp")
-        let engine = MetadataSyncEngine(storeDirectoryURL: root.appendingPathComponent("store"))
-        engine.isSyncSuspended = true
         try SidecarCodec.update(xmlData: nil, with: CurationMetadata(starRating: 1)).write(to: url)
-        engine.initializeMetadata(for: [item])
-        await engine.waitForBackgroundHydration()
+        let engine = await hydratedEngine(for: [item], in: root)
         engine.stagePendingMetadata(CurationMetadata(starRating: 5, pickFlag: .picked), for: item)
         try SidecarCodec.update(xmlData: nil, with: CurationMetadata(starRating: 2, colorLabel: .blue)).write(to: url)
         await engine.flushPendingWrites()
@@ -464,10 +460,7 @@ struct MetadataSyncEngineTests {
         DirectoryListingCache.shared.setContents(try FileManager.default.contentsOfDirectory(
             at: root, includingPropertiesForKeys: nil
         ), for: root)
-        let engine = MetadataSyncEngine(storeDirectoryURL: root.appendingPathComponent("store"))
-        engine.isSyncSuspended = true
-        engine.initializeMetadata(for: [item])
-        await engine.waitForBackgroundHydration()
+        let engine = await hydratedEngine(for: [item], in: root)
         engine.stagePendingMetadata(CurationMetadata(starRating: 5), for: item)
         try FileManager.default.removeItem(at: primary)
         let remote = try SidecarCodec.update(xmlData: nil, with: CurationMetadata(starRating: 3))
@@ -514,10 +507,7 @@ struct MetadataSyncEngineTests {
         let item = try createTestItem(in: root, fileName: "successive.jpg")
         let url = root.appendingPathComponent("successive.xmp")
         try SidecarCodec.update(xmlData: nil, with: CurationMetadata(starRating: 1)).write(to: url)
-        let engine = MetadataSyncEngine(storeDirectoryURL: root.appendingPathComponent("store"))
-        engine.isSyncSuspended = true
-        engine.initializeMetadata(for: [item])
-        await engine.waitForBackgroundHydration()
+        let engine = await hydratedEngine(for: [item], in: root)
         engine.stagePendingMetadata(CurationMetadata(starRating: 1, colorLabel: .green), for: item)
         await engine.waitForPendingStoreWrites()
 
@@ -545,10 +535,7 @@ struct MetadataSyncEngineTests {
         let item = try createTestItem(in: root, fileName: "resolve.jpg")
         let url = root.appendingPathComponent("resolve.xmp")
         try SidecarCodec.update(xmlData: nil, with: CurationMetadata(starRating: 1)).write(to: url)
-        let engine = MetadataSyncEngine(storeDirectoryURL: root.appendingPathComponent("store"))
-        engine.isSyncSuspended = true
-        engine.initializeMetadata(for: [item])
-        await engine.waitForBackgroundHydration()
+        let engine = await hydratedEngine(for: [item], in: root)
         engine.stagePendingMetadata(CurationMetadata(starRating: 5), for: item)
         try SidecarCodec.update(xmlData: nil, with: CurationMetadata(starRating: 2)).write(to: url)
         try await engine.flushPendingWrite(for: item)
@@ -588,10 +575,7 @@ struct MetadataSyncEngineTests {
         let url = root.appendingPathComponent("queued.xmp")
         let original = CurationMetadata(starRating: 1)
         try SidecarCodec.update(xmlData: nil, with: original).write(to: url)
-        let engine = MetadataSyncEngine(storeDirectoryURL: root.appendingPathComponent("store"))
-        engine.isSyncSuspended = true
-        engine.initializeMetadata(for: [item])
-        await engine.waitForBackgroundHydration()
+        let engine = await hydratedEngine(for: [item], in: root)
         let base = try #require(engine.baseSnapshot(for: item))
 
         let remote = try SidecarCodec.update(xmlData: nil, with: CurationMetadata(starRating: 2))
@@ -615,10 +599,7 @@ struct MetadataSyncEngineTests {
         let item = try createTestItem(in: root, fileName: "broken.jpg")
         let url = root.appendingPathComponent("broken.xmp")
         try SidecarCodec.update(xmlData: nil, with: CurationMetadata(starRating: 1)).write(to: url)
-        let engine = MetadataSyncEngine(storeDirectoryURL: root.appendingPathComponent("store"))
-        engine.isSyncSuspended = true
-        engine.initializeMetadata(for: [item])
-        await engine.waitForBackgroundHydration()
+        let engine = await hydratedEngine(for: [item], in: root)
         let base = try #require(engine.baseSnapshot(for: item))
         let local = CurationMetadata(starRating: 1, pickFlag: .picked)
         engine.stagePendingMetadata(local, for: item)
@@ -641,10 +622,7 @@ struct MetadataSyncEngineTests {
         let item = try createTestItem(in: root, fileName: "reedit.jpg")
         let url = root.appendingPathComponent("reedit.xmp")
         try SidecarCodec.update(xmlData: nil, with: CurationMetadata(starRating: 1)).write(to: url)
-        let engine = MetadataSyncEngine(storeDirectoryURL: root.appendingPathComponent("store"))
-        engine.isSyncSuspended = true
-        engine.initializeMetadata(for: [item])
-        await engine.waitForBackgroundHydration()
+        let engine = await hydratedEngine(for: [item], in: root)
         engine.stagePendingMetadata(CurationMetadata(starRating: 1, colorLabel: .red), for: item)
         try SidecarCodec.update(xmlData: nil, with: CurationMetadata(starRating: 4)).write(to: url)
         engine.onStateChange = { [weak engine] in
@@ -1076,11 +1054,11 @@ struct MetadataSyncEngineTests {
         // Seed pendingHydrationBatch with pre-processed result to simulate background worker finishing
         let pendingResult = MetadataSyncEngine.HydrationResult(
             itemID: item.id,
-            metadata: expected,
-            syncState: .synced,
-            baseSnapshot: BaseSnapshot(metadata: expected, fileDigest: "fake"),
-            conflict: nil,
-            discoveredExif: nil
+            source: .init(syncState: .loading, metadata: CurationMetadata()),
+            state: .init(
+                syncState: .synced, metadata: expected,
+                baseSnapshot: BaseSnapshot(metadata: expected, fileDigest: "fake")
+            )
         )
         engine.recordBatchHydrationResult(pendingResult)
         #expect(engine.pendingHydrationBatch.count == 1)

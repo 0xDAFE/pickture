@@ -1088,20 +1088,17 @@ final class MetadataSyncEngine {
     }
 
     struct LocalItemSyncState: Equatable, Sendable {
-        var syncState: SyncState?
-        var metadata: CurationMetadata?
+        var syncState: SyncState
+        var metadata: CurationMetadata
         var baseSnapshot: BaseSnapshot?
         var conflict: MetadataConflict?
     }
 
     struct HydrationResult: Sendable {
         let itemID: String
-        var metadata: CurationMetadata
-        var syncState: SyncState
-        var baseSnapshot: BaseSnapshot?
-        var conflict: MetadataConflict?
+        let source: LocalItemSyncState?
+        var state: LocalItemSyncState
         var discoveredExif: ExifMetadata?
-        var source: LocalItemSyncState? = nil
         var needsPersistence = false
     }
 
@@ -1126,7 +1123,7 @@ final class MetadataSyncEngine {
         // Compute a proposal only. The item can change before this read reaches
         // the main actor, especially while a background batch is queued.
         let state: LocalItemSyncState
-        if let localState, let status = localState.syncState, status != .loading {
+        if let localState, localState.syncState != .loading {
             state = localState
         } else if let persisted {
             state = LocalItemSyncState(
@@ -1134,21 +1131,18 @@ final class MetadataSyncEngine {
                 baseSnapshot: persisted.baseSnapshot, conflict: persisted.conflict
             )
         } else {
-            state = LocalItemSyncState()
+            state = LocalItemSyncState(syncState: .synced, metadata: CurationMetadata())
         }
-        let local = state.metadata ?? CurationMetadata()
+        let local = state.metadata
         let base = state.baseSnapshot
-        var result = HydrationResult(
-            itemID: item.id, metadata: local, syncState: state.syncState ?? .synced,
-            baseSnapshot: base, conflict: state.conflict, discoveredExif: nil, source: localState
-        )
+        var result = HydrationResult(itemID: item.id, source: localState, state: state)
         let snapshot: BaseSnapshot
         switch outcome {
         case .unreadable:
             // A failed read or parse is not evidence of deletion.
             return result
         case .none:
-            guard result.syncState == .synced else { return result }
+            guard result.state.syncState == .synced else { return result }
             snapshot = BaseSnapshot(metadata: CurationMetadata(), fileDigest: "")
         case .sidecar(let curation, let exif, let digest, let date):
             let fallback = existingExif ?? persisted?.exif
@@ -1160,7 +1154,7 @@ final class MetadataSyncEngine {
             snapshot = BaseSnapshot(metadata: curation, fileDigest: digest, modificationDate: date)
         }
 
-        switch result.syncState {
+        switch result.state.syncState {
         case .pendingWrite, .syncError:
             let merge = XMPConflictEngine.evaluateThreeWay(
                 itemID: item.id, base: base, local: local, remote: snapshot.metadata,
@@ -1168,12 +1162,12 @@ final class MetadataSyncEngine {
             )
             switch merge {
             case .conflict(let conflict):
-                result.syncState = .conflicted
-                result.conflict = conflict
+                result.state.syncState = .conflicted
+                result.state.conflict = conflict
             case .cleanMerge(let merged):
                 // Only edits still different from disk are local on the next comparison.
-                result.metadata = merged
-                result.baseSnapshot = snapshot
+                result.state.metadata = merged
+                result.state.baseSnapshot = snapshot
             case .noChange:
                 return result
             }
@@ -1181,9 +1175,9 @@ final class MetadataSyncEngine {
         case .conflicted:
             break
         case .loading, .synced:
-            result.metadata = snapshot.metadata
-            result.syncState = .synced
-            result.baseSnapshot = snapshot
+            result.state.metadata = snapshot.metadata
+            result.state.syncState = .synced
+            result.state.baseSnapshot = snapshot
             result.needsPersistence = !snapshot.fileDigest.isEmpty || base?.fileDigest.isEmpty == false
         }
         return result
@@ -1191,9 +1185,10 @@ final class MetadataSyncEngine {
 
     private func localItemState(for itemID: String) -> (existingExif: ExifMetadata?, localState: LocalItemSyncState?) {
         let exif = existingExifProvider?(itemID)
+        guard let syncState = syncStateByItemID[itemID] else { return (exif, nil) }
         let state = LocalItemSyncState(
-            syncState: syncStateByItemID[itemID],
-            metadata: metadataByItemID[itemID],
+            syncState: syncState,
+            metadata: metadataByItemID[itemID] ?? CurationMetadata(),
             baseSnapshot: baseSnapshotByItemID[itemID],
             conflict: conflictsByItemID[itemID]
         )
@@ -1233,27 +1228,28 @@ final class MetadataSyncEngine {
         for result in results {
             let id = result.itemID
             guard !flushingItemIDs.contains(id) else { continue }
-            if let source = result.source, source != localItemState(for: id).localState {
+            if result.source != localItemState(for: id).localState {
                 continue
             }
 
-            metadataByItemID[id] = result.metadata
-            setSyncState(result.syncState, for: id)
-            baseSnapshotByItemID[id] = result.baseSnapshot
-            conflictsByItemID[id] = result.conflict
+            let state = result.state
+            metadataByItemID[id] = state.metadata
+            setSyncState(state.syncState, for: id)
+            baseSnapshotByItemID[id] = state.baseSnapshot
+            conflictsByItemID[id] = state.conflict
 
             if result.needsPersistence {
-                if let conflict = result.conflict {
+                if let conflict = state.conflict {
                     enqueueStoreOperation { [syncStore] in
-                        await syncStore.recordConflict(conflict, for: id, baseSnapshot: result.baseSnapshot)
+                        await syncStore.recordConflict(conflict, for: id, baseSnapshot: state.baseSnapshot)
                     }
-                } else if result.syncState == .pendingWrite || result.syncState == .syncError {
+                } else if state.syncState == .pendingWrite || state.syncState == .syncError {
                     enqueueStoreOperation { [syncStore] in
                         await syncStore.stagePendingWrite(
-                            result.metadata, baseSnapshot: result.baseSnapshot, for: id, syncState: result.syncState
+                            state.metadata, baseSnapshot: state.baseSnapshot, for: id, syncState: state.syncState
                         )
                     }
-                } else if let snapshot = result.baseSnapshot {
+                } else if let snapshot = state.baseSnapshot {
                     snapshots.append((id, snapshot, result.discoveredExif))
                 }
             }

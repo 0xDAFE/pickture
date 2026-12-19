@@ -303,8 +303,21 @@ struct ConflictResolutionSheetView: View {
         }
     }
 
+    private enum ConflictField {
+        case rating, flag, label
+
+        static func disputed(in conflict: MetadataConflict) -> [Self] {
+            var fields: [Self] = []
+            if conflict.starRatingDiff.isConflicted { fields.append(.rating) }
+            if conflict.pickFlagDiff.isConflicted { fields.append(.flag) }
+            if conflict.colorLabelDiff.isConflicted { fields.append(.label) }
+            return fields
+        }
+    }
+
     private func cherryPickingSection(conflict: MetadataConflict) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let fields = ConflictField.disputed(in: conflict)
+        return VStack(alignment: .leading, spacing: 12) {
             Text("Choose Values for Conflicting Fields")
                 .font(.headline)
             Text("Pickture keeps edits to other fields from both sides automatically.")
@@ -312,27 +325,17 @@ struct ConflictResolutionSheetView: View {
                 .foregroundStyle(.secondary)
 
             VStack(spacing: isCompact ? 16 : 12) {
-                if conflict.starRatingDiff.isConflicted {
-                    if isCompact {
-                        compactStarRatingSelector(conflict: conflict)
-                    } else {
-                        regularStarRatingSelector(conflict: conflict)
-                    }
-                }
-                if conflict.pickFlagDiff.isConflicted {
-                    if isCompact {
-                        if conflict.starRatingDiff.isConflicted { Divider() }
-                        compactPickFlagSelector(conflict: conflict)
-                    } else {
-                        regularPickFlagSelector(conflict: conflict)
-                    }
-                }
-                if conflict.colorLabelDiff.isConflicted {
-                    if isCompact {
-                        if conflict.starRatingDiff.isConflicted || conflict.pickFlagDiff.isConflicted { Divider() }
-                        compactColorLabelSelector(conflict: conflict)
-                    } else {
-                        regularColorLabelSelector(conflict: conflict)
+                ForEach(fields, id: \.self) { field in
+                    VStack(spacing: 16) {
+                        if isCompact && field != fields.first { Divider() }
+                        switch (field, isCompact) {
+                        case (.rating, true): compactStarRatingSelector(conflict: conflict)
+                        case (.rating, false): regularStarRatingSelector(conflict: conflict)
+                        case (.flag, true): compactPickFlagSelector(conflict: conflict)
+                        case (.flag, false): regularPickFlagSelector(conflict: conflict)
+                        case (.label, true): compactColorLabelSelector(conflict: conflict)
+                        case (.label, false): regularColorLabelSelector(conflict: conflict)
+                        }
                     }
                 }
             }

@@ -625,15 +625,25 @@ actor MetadataSyncStore {
         WHERE sync_records.sync_state IN ('synced', 'loading');
         """
 
-    func recordBaseSnapshot(_ snapshot: BaseSnapshot, exif: ExifMetadata? = nil, for itemID: String) {
-        let existing = existingRecordForMerge(itemID: itemID)
+    private func prepareSnapshotRecord(
+        for itemID: String, snapshot: BaseSnapshot, exif: ExifMetadata?,
+        existing: MetadataSyncRecord?, now: Date
+    ) -> MetadataSyncRecord? {
         if let existing, existing.syncState != .synced && existing.syncState != .loading {
             if let exif { recordExif(exif, for: itemID) }
-            return
+            return nil
         }
-        let updated = MetadataSyncRecord(
-            itemID: itemID, metadata: snapshot.metadata, baseSnapshot: snapshot, exif: exif ?? existing?.exif
+        return MetadataSyncRecord(
+            itemID: itemID, metadata: snapshot.metadata, baseSnapshot: snapshot,
+            exif: exif ?? existing?.exif, updatedAt: now
         )
+    }
+
+    func recordBaseSnapshot(_ snapshot: BaseSnapshot, exif: ExifMetadata? = nil, for itemID: String) {
+        guard let updated = prepareSnapshotRecord(
+            for: itemID, snapshot: snapshot, exif: exif,
+            existing: existingRecordForMerge(itemID: itemID), now: Date()
+        ) else { return }
         executeStatement(Self.recordSnapshotSQL, params: [
             .text(itemID),
             .text(encodeJSON(snapshot.metadata) ?? "{}"),
@@ -807,15 +817,10 @@ actor MetadataSyncStore {
         encodedRows.reserveCapacity(entries.count)
 
         for entry in entries {
-            let existing = existingByID[entry.itemID]
-            if let existing, existing.syncState != .synced && existing.syncState != .loading {
-                if let exif = entry.exif { recordExif(exif, for: entry.itemID) }
-                continue
-            }
-            let updated = MetadataSyncRecord(
-                itemID: entry.itemID, metadata: entry.snapshot.metadata, baseSnapshot: entry.snapshot,
-                exif: entry.exif ?? existing?.exif, updatedAt: now
-            )
+            guard let updated = prepareSnapshotRecord(
+                for: entry.itemID, snapshot: entry.snapshot, exif: entry.exif,
+                existing: existingByID[entry.itemID], now: now
+            ) else { continue }
             let metaJSON = encodeJSON(entry.snapshot.metadata) ?? "{}"
             let baseJSON = encodeJSON(entry.snapshot) ?? "{}"
             let exifJSON = updated.exif.flatMap { encodeJSON($0) }
