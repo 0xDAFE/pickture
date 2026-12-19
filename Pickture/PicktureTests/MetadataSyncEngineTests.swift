@@ -300,6 +300,319 @@ struct MetadataSyncEngineTests {
         #expect(engine.conflictedItemsCount == 0)
     }
 
+    @Test("Resolution chooses only the contested rating and keeps independent flag and label edits",
+          arguments: [ConflictResolutionStrategy.useLocal, .useRemote, .cherryPick(CurationMetadata(starRating: 4))])
+    func mixedConflictResolution(strategy: ConflictResolutionStrategy) async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let item = try createTestItem(in: root, fileName: "mixed.jpg")
+        let url = root.appendingPathComponent("mixed.xmp")
+        let base = CurationMetadata(starRating: 1, pickFlag: .picked)
+        try SidecarCodec.update(xmlData: nil, with: base).write(to: url)
+        let engine = MetadataSyncEngine(storeDirectoryURL: root.appendingPathComponent("store"))
+        engine.isSyncSuspended = true
+        engine.initializeMetadata(for: [item])
+        await engine.waitForBackgroundHydration()
+
+        let local = CurationMetadata(starRating: 5, pickFlag: .rejected)
+        let remote = CurationMetadata(starRating: 2, pickFlag: .picked, colorLabel: .blue)
+        engine.stagePendingMetadata(local, for: item)
+        let bytes = try SidecarCodec.update(xmlData: nil, with: remote)
+        try bytes.write(to: url)
+        await engine.flushPendingWrites()
+        let conflict = try #require(engine.conflict(for: item))
+        let rating: StarRating
+        switch strategy {
+        case .useLocal: rating = 5
+        case .useRemote: rating = 2
+        case .cherryPick: rating = 4
+        }
+        let expected = CurationMetadata(starRating: rating, pickFlag: .rejected, colorLabel: .blue)
+        let result = try XMPConflictEngine.resolve(conflict: conflict, strategy: strategy, latestRemoteXMLData: bytes)
+        #expect(result.mergedMetadata == expected)
+        #expect(try SidecarCodec.parse(data: result.mergedXMLData).curation == expected)
+
+        try await engine.resolveAllConflicts(strategy: strategy)
+        let written = try Data(contentsOf: url)
+        #expect(try SidecarCodec.parse(data: written).curation == expected)
+        #expect(engine.curationMetadata(for: item) == expected)
+        #expect(engine.syncState(for: item) == .synced)
+        let record = try #require(await engine.syncStore.record(for: item.id))
+        #expect(record.metadata == expected)
+        #expect(record.baseSnapshot?.fileDigest == SidecarCodec.computeDigest(for: written))
+        #expect(record.conflict == nil)
+    }
+
+    @Test("A second conflicting edit refreshes the comparison before writing",
+          arguments: [ConflictResolutionStrategy.useLocal, .cherryPick(CurationMetadata(starRating: 4))])
+    func confirmAgainstLatestConflict(strategy: ConflictResolutionStrategy) async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let item = try createTestItem(in: root, fileName: "review.jpg")
+        let url = root.appendingPathComponent("review.xmp")
+        let storeURL = root.appendingPathComponent("store")
+        let base = CurationMetadata(starRating: 1)
+        try SidecarCodec.update(xmlData: nil, with: base).write(to: url)
+        let engine = MetadataSyncEngine(storeDirectoryURL: storeURL)
+        engine.isSyncSuspended = true
+        engine.initializeMetadata(for: [item])
+        await engine.waitForBackgroundHydration()
+
+        let local = CurationMetadata(starRating: 5, pickFlag: .picked)
+        engine.stagePendingMetadata(local, for: item)
+        try SidecarCodec.update(xmlData: nil, with: CurationMetadata(starRating: 2)).write(to: url)
+        await engine.flushPendingWrites()
+        let displayed = try #require(engine.conflict(for: item))
+
+        let latest = CurationMetadata(starRating: 3, colorLabel: .green)
+        let bytes = try SidecarCodec.update(xmlData: nil, with: latest)
+        try bytes.write(to: url)
+        #expect(throws: XMPConflictEngine.ReviewRequired.self) {
+            try XMPConflictEngine.resolve(conflict: displayed, strategy: strategy, latestRemoteXMLData: bytes)
+        }
+        try await engine.resolveConflict(for: item, strategy: strategy)
+        #expect(try Data(contentsOf: url) == bytes)
+        #expect(engine.syncState(for: item) == .conflicted)
+        let refreshed = MetadataConflict(itemID: item.id, base: base, local: local, remote: latest)
+        #expect(engine.conflict(for: item) == refreshed)
+        let reopened = MetadataSyncStore(storeDirectoryURL: storeURL)
+        #expect(await reopened.record(for: item.id)?.conflict == refreshed)
+
+        try await engine.resolveConflict(for: item, strategy: strategy)
+        let expected = CurationMetadata(starRating: strategy == .useLocal ? 5 : 4, pickFlag: .picked, colorLabel: .green)
+        #expect(engine.syncState(for: item) == .synced)
+        #expect(try SidecarCodec.parse(data: Data(contentsOf: url)).curation == expected)
+    }
+
+    @Test("Bulk resolution skips newly disputed fields and merges unrelated edits on the remaining items")
+    func bulkReviewOnlyNewConflicts() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let items = try ["changed", "unrelated", "converged"].map {
+            try createTestItem(in: root, fileName: $0 + ".jpg")
+        }
+        let urls = items.map { root.appendingPathComponent($0.baseName + ".xmp") }
+        let base = CurationMetadata(starRating: 1)
+        for url in urls {
+            try SidecarCodec.update(xmlData: nil, with: base).write(to: url)
+        }
+        let engine = MetadataSyncEngine(storeDirectoryURL: root.appendingPathComponent("store"))
+        engine.isSyncSuspended = true
+        engine.initializeMetadata(for: items)
+        await engine.waitForBackgroundHydration()
+        let local = CurationMetadata(starRating: 5, pickFlag: .picked)
+        for (item, url) in zip(items, urls) {
+            engine.stagePendingMetadata(local, for: item)
+            try SidecarCodec.update(xmlData: nil, with: CurationMetadata(starRating: 2)).write(to: url)
+        }
+        await engine.flushPendingWrites()
+        #expect(engine.conflictedItemsCount == 3)
+        let changed = CurationMetadata(starRating: 2, pickFlag: .rejected)
+        let bytes = try SidecarCodec.update(xmlData: nil, with: changed)
+        try bytes.write(to: urls[0])
+        try SidecarCodec.update(xmlData: nil, with: CurationMetadata(starRating: 2, colorLabel: .blue)).write(to: urls[1])
+        try SidecarCodec.update(xmlData: nil, with: local).write(to: urls[2])
+
+        try await engine.resolveAllConflictsWithLocal()
+        #expect(engine.conflictedItems.map(\.id) == [items[0].id])
+        #expect(engine.conflict(for: items[0])?.pickFlagDiff.isConflicted == true)
+        #expect(try Data(contentsOf: urls[0]) == bytes)
+        let expected = CurationMetadata(starRating: 5, pickFlag: .picked, colorLabel: .blue)
+        #expect(try SidecarCodec.parse(data: Data(contentsOf: urls[1])).curation == expected)
+        #expect(engine.curationMetadata(for: items[2]) == local)
+    }
+
+    @Test("A new sidecar can conflict even when the folder listing predates it")
+    func newRemoteAfterDiscovery() async throws {
+        let root = try makeTemporaryDirectory()
+        defer {
+            DirectoryListingCache.shared.clear(for: root)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let item = try createTestItem(in: root, fileName: "new.jpg")
+        DirectoryListingCache.shared.setContents([item.primaryFile.url], for: root)
+        let engine = MetadataSyncEngine(storeDirectoryURL: root.appendingPathComponent("store"))
+        engine.isSyncSuspended = true
+        engine.initializeMetadata(for: [item], isLazy: true)
+        #expect(engine.baseSnapshot(for: item)?.fileDigest == "")
+        engine.stagePendingMetadata(CurationMetadata(starRating: 5), for: item)
+        let url = root.appendingPathComponent("new.xmp")
+        let remote = try SidecarCodec.update(xmlData: nil, with: CurationMetadata(starRating: 2))
+        try remote.write(to: url)
+
+        try await engine.flushPendingWrite(for: item)
+        #expect(engine.conflict(for: item)?.remote.starRating == 2)
+        #expect(try Data(contentsOf: url) == remote)
+
+        try await engine.resolveConflict(for: item, strategy: .useRemote)
+        await engine.hydrateMetadata(for: item)
+        #expect(engine.curationMetadata(for: item).starRating == 2)
+        #expect(engine.baseSnapshot(for: item)?.fileDigest == SidecarCodec.computeDigest(for: remote))
+    }
+
+    @Test("Clean hydration advances the disk base so a second desktop edit still merges")
+    func successiveRemoteEditsDuringPendingWrite() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let item = try createTestItem(in: root, fileName: "successive.jpg")
+        let url = root.appendingPathComponent("successive.xmp")
+        try SidecarCodec.update(xmlData: nil, with: CurationMetadata(starRating: 1)).write(to: url)
+        let engine = MetadataSyncEngine(storeDirectoryURL: root.appendingPathComponent("store"))
+        engine.isSyncSuspended = true
+        engine.initializeMetadata(for: [item])
+        await engine.waitForBackgroundHydration()
+        engine.stagePendingMetadata(CurationMetadata(starRating: 1, colorLabel: .green), for: item)
+        await engine.waitForPendingStoreWrites()
+
+        let first = CurationMetadata(starRating: 3)
+        let bytes = try SidecarCodec.update(xmlData: nil, with: first)
+        try bytes.write(to: url)
+        await engine.hydrateMetadata(for: item)
+        let expectedBase = BaseSnapshot(metadata: first, fileDigest: SidecarCodec.computeDigest(for: bytes))
+        #expect(engine.baseSnapshot(for: item) == expectedBase)
+        #expect(await engine.syncStore.record(for: item.id)?.baseSnapshot == expectedBase)
+
+        try SidecarCodec.update(xmlData: nil, with: CurationMetadata(starRating: 4)).write(to: url)
+        try await engine.flushPendingWrite(for: item)
+        let merged = CurationMetadata(starRating: 4, colorLabel: .green)
+        #expect(engine.syncState(for: item) == .synced)
+        #expect(engine.curationMetadata(for: item) == merged)
+        #expect(try SidecarCodec.parse(data: Data(contentsOf: url)).curation == merged)
+    }
+
+    @Test("Use Remote accepts the latest edit or deletion and preserves conflicts on parse failure",
+          arguments: [false, true])
+    func remoteChangesAfterConflict(deleted: Bool) async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let item = try createTestItem(in: root, fileName: "resolve.jpg")
+        let url = root.appendingPathComponent("resolve.xmp")
+        try SidecarCodec.update(xmlData: nil, with: CurationMetadata(starRating: 1)).write(to: url)
+        let engine = MetadataSyncEngine(storeDirectoryURL: root.appendingPathComponent("store"))
+        engine.isSyncSuspended = true
+        engine.initializeMetadata(for: [item])
+        await engine.waitForBackgroundHydration()
+        engine.stagePendingMetadata(CurationMetadata(starRating: 5), for: item)
+        try SidecarCodec.update(xmlData: nil, with: CurationMetadata(starRating: 2)).write(to: url)
+        try await engine.flushPendingWrite(for: item)
+        let conflict = try #require(engine.conflict(for: item))
+
+        try Data("<<<broken>>>".utf8).write(to: url)
+        await #expect(throws: (any Error).self) {
+            try await engine.resolveConflict(for: item, strategy: .useRemote)
+        }
+        #expect(engine.conflict(for: item) == conflict)
+        #expect(await engine.syncStore.record(for: item.id)?.syncState == .conflicted)
+
+        if deleted {
+            try FileManager.default.removeItem(at: url)
+            try await engine.resolveConflict(for: item, strategy: .useRemote)
+            #expect(engine.baseSnapshot(for: item) == BaseSnapshot(metadata: CurationMetadata(), fileDigest: ""))
+            #expect(!FileManager.default.fileExists(atPath: url.path))
+            return
+        }
+
+        let latest = CurationMetadata(starRating: 4, pickFlag: .picked)
+        let bytes = try SidecarCodec.update(xmlData: nil, with: latest)
+        try bytes.write(to: url)
+        try await engine.resolveConflict(for: item, strategy: .useRemote)
+        let snapshot = BaseSnapshot(metadata: latest, fileDigest: SidecarCodec.computeDigest(for: bytes))
+        #expect(engine.baseSnapshot(for: item) == snapshot)
+        #expect(engine.curationMetadata(for: item) == latest)
+        #expect(await engine.syncStore.record(for: item.id)?.baseSnapshot == snapshot)
+        #expect(try Data(contentsOf: url) == bytes)
+    }
+
+    @Test("A queued refresh cannot hide a conflict by advancing only the base")
+    func delayedRefreshDuringEdit() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let item = try createTestItem(in: root, fileName: "queued.jpg")
+        let url = root.appendingPathComponent("queued.xmp")
+        let original = CurationMetadata(starRating: 1)
+        try SidecarCodec.update(xmlData: nil, with: original).write(to: url)
+        let engine = MetadataSyncEngine(storeDirectoryURL: root.appendingPathComponent("store"))
+        engine.isSyncSuspended = true
+        engine.initializeMetadata(for: [item])
+        await engine.waitForBackgroundHydration()
+        let base = try #require(engine.baseSnapshot(for: item))
+
+        let remote = try SidecarCodec.update(xmlData: nil, with: CurationMetadata(starRating: 2))
+        try remote.write(to: url)
+        let state = MetadataSyncEngine.LocalItemSyncState(syncState: .synced, metadata: original, baseSnapshot: base)
+        let read = await MetadataSyncEngine.processHydration(
+            for: item, syncStore: engine.syncStore, existingExif: nil, localState: state
+        )
+        engine.recordBatchHydrationResult(try #require(read))
+        engine.stagePendingMetadata(CurationMetadata(starRating: 5), for: item)
+        engine.flushHydrationBatch()
+        try await engine.flushPendingWrite(for: item)
+        #expect(engine.syncState(for: item) == .conflicted)
+        #expect(try Data(contentsOf: url) == remote)
+    }
+
+    @Test("Corrupt remote bytes must not be interpreted as a reset during refresh")
+    func malformedRemoteDuringEdit() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let item = try createTestItem(in: root, fileName: "broken.jpg")
+        let url = root.appendingPathComponent("broken.xmp")
+        try SidecarCodec.update(xmlData: nil, with: CurationMetadata(starRating: 1)).write(to: url)
+        let engine = MetadataSyncEngine(storeDirectoryURL: root.appendingPathComponent("store"))
+        engine.isSyncSuspended = true
+        engine.initializeMetadata(for: [item])
+        await engine.waitForBackgroundHydration()
+        let base = try #require(engine.baseSnapshot(for: item))
+        let local = CurationMetadata(starRating: 1, pickFlag: .picked)
+        engine.stagePendingMetadata(local, for: item)
+        await engine.waitForPendingStoreWrites()
+        try Data("<<<broken>>>".utf8).write(to: url)
+        await engine.hydrateMetadata(for: item)
+        #expect(engine.curationMetadata(for: item) == local)
+        #expect(engine.baseSnapshot(for: item) == base)
+        #expect(await engine.syncStore.record(for: item.id)?.metadata == local)
+        await #expect(throws: (any Error).self) {
+            try await engine.flushPendingWrite(for: item)
+        }
+        #expect(engine.syncState(for: item) == .syncError)
+    }
+
+    @Test("Re-editing during a flush reconciles with remote fields merged by the first write", arguments: [false, true])
+    func reeditDuringAutoMerge(changeRating: Bool) async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let item = try createTestItem(in: root, fileName: "reedit.jpg")
+        let url = root.appendingPathComponent("reedit.xmp")
+        try SidecarCodec.update(xmlData: nil, with: CurationMetadata(starRating: 1)).write(to: url)
+        let engine = MetadataSyncEngine(storeDirectoryURL: root.appendingPathComponent("store"))
+        engine.isSyncSuspended = true
+        engine.initializeMetadata(for: [item])
+        await engine.waitForBackgroundHydration()
+        engine.stagePendingMetadata(CurationMetadata(starRating: 1, colorLabel: .red), for: item)
+        try SidecarCodec.update(xmlData: nil, with: CurationMetadata(starRating: 4)).write(to: url)
+        engine.onStateChange = { [weak engine] in
+            guard let engine, engine.syncState(for: item) == .loading else { return }
+            engine.onStateChange = nil
+            let next = CurationMetadata(starRating: changeRating ? 5 : 1, colorLabel: .green)
+            engine.stagePendingMetadata(next, for: item)
+        }
+
+        await engine.flushPendingWrites()
+        if changeRating {
+            let conflict = try #require(engine.conflict(for: item))
+            #expect(conflict.starRatingDiff.isConflicted)
+            #expect(conflict.local.starRating == 5)
+            #expect(conflict.remote.starRating == 4)
+            #expect(await engine.syncStore.record(for: item.id)?.conflict == conflict)
+            #expect(try SidecarCodec.parse(data: Data(contentsOf: url)).curation == conflict.remote)
+            return
+        }
+        let expected = CurationMetadata(starRating: 4, colorLabel: .green)
+        #expect(engine.curationMetadata(for: item) == expected)
+        #expect(try SidecarCodec.parse(data: Data(contentsOf: url)).curation == expected)
+        #expect(await engine.syncStore.record(for: item.id)?.metadata == expected)
+    }
+
     // MARK: - 6. Close Timeout and Pending Journal Preservation
 
     @Test("Close timeout preserves pending journal without dropping queued mutations, and forced close preserves journal")
@@ -480,8 +793,8 @@ struct MetadataSyncEngineTests {
         case .sidecar(let curation, _, let digest, _):
             #expect(curation == expected)
             #expect(digest == SidecarCodec.computeDigest(for: xmpData))
-        case .none:
-            Issue.record("Expected sidecar outcome but received .none")
+        case .none, .unreadable:
+            Issue.record("Expected a readable sidecar")
         }
     }
 
@@ -775,7 +1088,8 @@ struct MetadataSyncEngineTests {
         }
         await blockerStarted.wait()
 
-        // Enqueue first request, cancel it, and immediately enqueue a replacement with the same id
+        // Force the ordering where the replacement queues before the actor
+        // processes cancellation of the first caller.
         let staleTask = Task {
             await queue.enqueue(id: "same-id") { () -> String? in
                 "stale"
@@ -785,14 +1099,16 @@ struct MetadataSyncEngineTests {
             await Task.yield()
         }
 
-        staleTask.cancel()
         let replacementTask = Task {
             await queue.enqueue(id: "same-id") { () -> String? in
                 "fresh"
             }
         }
-        // Let stale onCancel task and replacement enqueue settle before releasing blocker
-        try? await Task.sleep(nanoseconds: 20_000_000)
+        while await queue.waiterCount(for: "same-id") < 2 {
+            await Task.yield()
+        }
+        staleTask.cancel()
+        let staleResult = await staleTask.value
 
         // Also explicitly verify cancel(id:token:) with an unrelated token leaves replacement intact
         await queue.cancel(id: "same-id", token: UUID())
@@ -800,7 +1116,6 @@ struct MetadataSyncEngineTests {
         await blockerRelease.signal()
         _ = await blockerTask.value
 
-        let staleResult = await staleTask.value
         let replacementResult = await replacementTask.value
 
         #expect(staleResult == nil)

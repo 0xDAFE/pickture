@@ -161,6 +161,31 @@ nonisolated enum SidecarCodec {
         }
     }
 
+    // A session listing is only a discovery hint. Before replacing a sidecar,
+    // check the actual destination even if it was absent when the folder opened.
+    static func readForSync(for item: MediaItem) async throws -> (url: URL, data: Data?) {
+        let primary = item.directoryURL.appendingPathComponent("\(item.baseName).xmp").standardizedFileURL
+        if let data = try await readIfPresent(from: primary) {
+            DirectoryListingCache.shared.insertURL(primary, for: item.directoryURL)
+            return (primary, data)
+        }
+        if let resolved = await resolveSidecarReadURL(for: item), resolved != primary,
+           let data = try await readIfPresent(from: resolved) {
+            return (resolved, data)
+        }
+        return (primary, nil)
+    }
+
+    static func readIfPresent(from url: URL) async throws -> Data? {
+        try await BlockingIOExecutor.run {
+            do {
+                return try Data(contentsOf: url)
+            } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+                return nil
+            }
+        }
+    }
+
     // MARK: - XMP Parsing
 
     static func parse(data: Data) throws -> (curation: CurationMetadata, exif: ExifMetadata) {
@@ -214,26 +239,11 @@ nonisolated enum SidecarCodec {
         for (index, url) in targets.enumerated() {
             let stdURL = url.standardizedFileURL
             let existingData: Data?
-            let knownExists: Bool?
 
             if let normalizedPrefetchedURL, normalizedPrefetchedURL == stdURL {
                 existingData = prefetchedReadData
-                knownExists = (prefetchedReadData != nil)
-            } else if hasCachedListing {
-                if DirectoryListingCache.shared.fileURL(
-                    namedLowercased: stdURL.lastPathComponent.lowercased(),
-                    in: standardizedDir
-                ) == nil {
-                    // Confirmed absent in session directory cache -> 0 remote reads & 0 remote stats
-                    existingData = nil
-                    knownExists = false
-                } else {
-                    existingData = await readDataAsync(from: stdURL)
-                    knownExists = (existingData != nil)
-                }
             } else {
-                existingData = await readDataAsync(from: stdURL)
-                knownExists = (existingData != nil)
+                existingData = try await readIfPresent(from: stdURL)
             }
 
             let updatedData = try update(xmlData: existingData, with: curation)
@@ -253,7 +263,7 @@ nonisolated enum SidecarCodec {
             let writtenURL = try await writeCoordinatedWithRetry(
                 data: updatedData,
                 to: stdURL,
-                knownExists: knownExists
+                knownExists: existingData != nil
             )
             actualWritten.append(writtenURL)
 

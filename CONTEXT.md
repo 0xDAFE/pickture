@@ -110,7 +110,7 @@ The last known synchronized `CurationMetadata` state and file digest of a `Sidec
 _Avoid_: Backup, Previous version, Original metadata
 
 **MetadataConflict**:
-A state where a `MediaItem` has unsynchronized local edits (`PendingWrite`) while its on-disk `Sidecar` has simultaneously been modified externally since the `BaseSnapshot`, requiring user resolution between local and remote values.
+A disagreement about a `MediaItem`’s star rating, pick flag, or color label. A field requires a decision when local and remote edits diverge from the `BaseSnapshot` and from each other. Single-item and batch choices apply only to conflicting fields. Pickture keeps independent edits from both sides.
 _Avoid_: Sync error, Collision, Merge failure
 
 **DecodedImageCache**:

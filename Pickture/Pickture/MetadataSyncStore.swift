@@ -567,7 +567,11 @@ actor MetadataSyncStore {
 
     // MARK: - Sub-Millisecond Point Writes (Requirement 2)
 
-    func stagePendingWrite(_ metadata: CurationMetadata, baseSnapshot: BaseSnapshot? = nil, for itemID: String) {
+    func stagePendingWrite(
+        _ metadata: CurationMetadata, baseSnapshot: BaseSnapshot? = nil, for itemID: String,
+        syncState: SyncState = .pendingWrite
+    ) {
+        precondition(syncState == .pendingWrite || syncState == .syncError)
         let now = Date()
         let existing = existingRecordForMerge(itemID: itemID)
         let resolvedBase = baseSnapshot ?? existing?.baseSnapshot
@@ -577,11 +581,11 @@ actor MetadataSyncStore {
 
         let sql = """
         INSERT INTO sync_records (item_id, metadata, base_snapshot, exif, sync_state, conflict, updated_at)
-        VALUES (?1, ?2, ?3, NULL, 'pendingWrite', NULL, ?4)
+        VALUES (?1, ?2, ?3, NULL, ?5, NULL, ?4)
         ON CONFLICT(item_id) DO UPDATE SET
             metadata = excluded.metadata,
             base_snapshot = COALESCE(excluded.base_snapshot, sync_records.base_snapshot),
-            sync_state = 'pendingWrite',
+            sync_state = excluded.sync_state,
             conflict = NULL,
             updated_at = excluded.updated_at;
         """
@@ -590,7 +594,8 @@ actor MetadataSyncStore {
             .text(itemID),
             .text(metaJSON),
             baseJSON.map { .text($0) } ?? .null,
-            .real(now.timeIntervalSince1970)
+            .real(now.timeIntervalSince1970),
+            .text(syncState.rawValue)
         ])
 
         let updated = MetadataSyncRecord(
@@ -598,66 +603,44 @@ actor MetadataSyncStore {
             metadata: metadata,
             baseSnapshot: resolvedBase,
             exif: existing?.exif,
-            syncState: .pendingWrite,
+            syncState: syncState,
             conflict: nil,
             updatedAt: now
         )
         cache.set(itemID, record: updated)
     }
 
-    func recordBaseSnapshot(_ snapshot: BaseSnapshot, exif: ExifMetadata? = nil, for itemID: String) {
-        let now = Date()
-        let existing = existingRecordForMerge(itemID: itemID)
-        let mergedExif = exif ?? existing?.exif
-
-        let metaJSON = encodeJSON(snapshot.metadata) ?? "{}"
-        let baseJSON = encodeJSON(snapshot) ?? "{}"
-        let exifJSON = mergedExif.flatMap { encodeJSON($0) }
-
-        let sql = """
+    // Hydration may finish after an edit was staged. Keep unsynced metadata
+    // and its ancestor together until a three-way merge explicitly advances both.
+    private static let recordSnapshotSQL = """
         INSERT INTO sync_records (item_id, metadata, base_snapshot, exif, sync_state, conflict, updated_at)
         VALUES (?1, ?2, ?3, ?4, 'synced', NULL, ?5)
         ON CONFLICT(item_id) DO UPDATE SET
             base_snapshot = excluded.base_snapshot,
             exif = COALESCE(excluded.exif, sync_records.exif),
-            metadata = CASE WHEN sync_records.sync_state NOT IN ('pendingWrite', 'conflicted') THEN excluded.metadata ELSE sync_records.metadata END,
-            sync_state = CASE WHEN sync_records.sync_state NOT IN ('pendingWrite', 'conflicted') THEN 'synced' ELSE sync_records.sync_state END,
-            conflict = CASE WHEN sync_records.sync_state NOT IN ('pendingWrite', 'conflicted') THEN NULL ELSE sync_records.conflict END,
-            updated_at = excluded.updated_at;
+            metadata = excluded.metadata,
+            sync_state = 'synced',
+            conflict = NULL,
+            updated_at = excluded.updated_at
+        WHERE sync_records.sync_state IN ('synced', 'loading');
         """
 
-        executeStatement(sql, params: [
-            .text(itemID),
-            .text(metaJSON),
-            .text(baseJSON),
-            exifJSON.map { .text($0) } ?? .null,
-            .real(now.timeIntervalSince1970)
-        ])
-
-        let updated: MetadataSyncRecord
-        if var rec = existing {
-            rec.baseSnapshot = snapshot
-            if let exif {
-                rec.exif = exif
-            }
-            if rec.syncState != .pendingWrite && rec.syncState != .conflicted {
-                rec.metadata = snapshot.metadata
-                rec.syncState = .synced
-                rec.conflict = nil
-            }
-            rec.updatedAt = now
-            updated = rec
-        } else {
-            updated = MetadataSyncRecord(
-                itemID: itemID,
-                metadata: snapshot.metadata,
-                baseSnapshot: snapshot,
-                exif: exif,
-                syncState: .synced,
-                conflict: nil,
-                updatedAt: now
-            )
+    func recordBaseSnapshot(_ snapshot: BaseSnapshot, exif: ExifMetadata? = nil, for itemID: String) {
+        let existing = existingRecordForMerge(itemID: itemID)
+        if let existing, existing.syncState != .synced && existing.syncState != .loading {
+            if let exif { recordExif(exif, for: itemID) }
+            return
         }
+        let updated = MetadataSyncRecord(
+            itemID: itemID, metadata: snapshot.metadata, baseSnapshot: snapshot, exif: exif ?? existing?.exif
+        )
+        executeStatement(Self.recordSnapshotSQL, params: [
+            .text(itemID),
+            .text(encodeJSON(snapshot.metadata) ?? "{}"),
+            .text(encodeJSON(snapshot) ?? "{}"),
+            updated.exif.flatMap { encodeJSON($0) }.map { .text($0) } ?? .null,
+            .real(updated.updatedAt.timeIntervalSince1970)
+        ])
         cache.set(itemID, record: updated)
     }
 
@@ -773,19 +756,21 @@ actor MetadataSyncStore {
         upsertSyncedRecord(itemID: itemID, metadata: baseSnapshot.metadata, baseSnapshot: baseSnapshot)
     }
 
-    func recordConflict(_ conflict: MetadataConflict, for itemID: String) {
+    func recordConflict(_ conflict: MetadataConflict, for itemID: String, baseSnapshot: BaseSnapshot? = nil) {
         let now = Date()
         let existing = existingRecordForMerge(itemID: itemID)
 
         let metaJSON = encodeJSON(conflict.local) ?? "{}"
         let conflictJSON = encodeJSON(conflict) ?? "{}"
-        let baseSnapshot = conflict.base.map { BaseSnapshot(metadata: $0, fileDigest: "") }
+        let baseSnapshot = baseSnapshot ?? existing?.baseSnapshot ?? conflict.base.map { BaseSnapshot(metadata: $0, fileDigest: "") }
         let baseJSON = baseSnapshot.flatMap { encodeJSON($0) }
 
         let sql = """
         INSERT INTO sync_records (item_id, metadata, base_snapshot, exif, sync_state, conflict, updated_at)
         VALUES (?1, ?2, ?3, NULL, 'conflicted', ?4, ?5)
         ON CONFLICT(item_id) DO UPDATE SET
+            metadata = excluded.metadata,
+            base_snapshot = excluded.base_snapshot,
             sync_state = 'conflicted',
             conflict = excluded.conflict,
             updated_at = excluded.updated_at;
@@ -799,23 +784,10 @@ actor MetadataSyncStore {
             .real(now.timeIntervalSince1970)
         ])
 
-        let updated: MetadataSyncRecord
-        if var rec = existing {
-            rec.syncState = .conflicted
-            rec.conflict = conflict
-            rec.updatedAt = now
-            updated = rec
-        } else {
-            updated = MetadataSyncRecord(
-                itemID: itemID,
-                metadata: conflict.local,
-                baseSnapshot: baseSnapshot,
-                exif: nil,
-                syncState: .conflicted,
-                conflict: conflict,
-                updatedAt: now
-            )
-        }
+        let updated = MetadataSyncRecord(
+            itemID: itemID, metadata: conflict.local, baseSnapshot: baseSnapshot, exif: existing?.exif,
+            syncState: .conflicted, conflict: conflict, updatedAt: now
+        )
         cache.set(itemID, record: updated)
     }
 
@@ -836,51 +808,23 @@ actor MetadataSyncStore {
 
         for entry in entries {
             let existing = existingByID[entry.itemID]
-            let mergedExif = entry.exif ?? existing?.exif
+            if let existing, existing.syncState != .synced && existing.syncState != .loading {
+                if let exif = entry.exif { recordExif(exif, for: entry.itemID) }
+                continue
+            }
+            let updated = MetadataSyncRecord(
+                itemID: entry.itemID, metadata: entry.snapshot.metadata, baseSnapshot: entry.snapshot,
+                exif: entry.exif ?? existing?.exif, updatedAt: now
+            )
             let metaJSON = encodeJSON(entry.snapshot.metadata) ?? "{}"
             let baseJSON = encodeJSON(entry.snapshot) ?? "{}"
-            let exifJSON = mergedExif.flatMap { encodeJSON($0) }
-
-            let updated: MetadataSyncRecord
-            if var rec = existing {
-                rec.baseSnapshot = entry.snapshot
-                if let exif = entry.exif {
-                    rec.exif = exif
-                }
-                if rec.syncState != .pendingWrite && rec.syncState != .conflicted {
-                    rec.metadata = entry.snapshot.metadata
-                    rec.syncState = .synced
-                    rec.conflict = nil
-                }
-                rec.updatedAt = now
-                updated = rec
-            } else {
-                updated = MetadataSyncRecord(
-                    itemID: entry.itemID,
-                    metadata: entry.snapshot.metadata,
-                    baseSnapshot: entry.snapshot,
-                    exif: entry.exif,
-                    syncState: .synced,
-                    conflict: nil,
-                    updatedAt: now
-                )
-            }
+            let exifJSON = updated.exif.flatMap { encodeJSON($0) }
             existingByID[entry.itemID] = updated
             encodedRows.append((entry.itemID, metaJSON, baseJSON, exifJSON, updated))
         }
 
         if let db {
-            let sql = """
-            INSERT INTO sync_records (item_id, metadata, base_snapshot, exif, sync_state, conflict, updated_at)
-            VALUES (?1, ?2, ?3, ?4, 'synced', NULL, ?5)
-            ON CONFLICT(item_id) DO UPDATE SET
-                base_snapshot = excluded.base_snapshot,
-                exif = COALESCE(excluded.exif, sync_records.exif),
-                metadata = CASE WHEN sync_records.sync_state NOT IN ('pendingWrite', 'conflicted') THEN excluded.metadata ELSE sync_records.metadata END,
-                sync_state = CASE WHEN sync_records.sync_state NOT IN ('pendingWrite', 'conflicted') THEN 'synced' ELSE sync_records.sync_state END,
-                conflict = CASE WHEN sync_records.sync_state NOT IN ('pendingWrite', 'conflicted') THEN NULL ELSE sync_records.conflict END,
-                updated_at = excluded.updated_at;
-            """
+            let sql = Self.recordSnapshotSQL
             var stmt: OpaquePointer?
             Self.execute(sql: "BEGIN IMMEDIATE TRANSACTION;", on: db)
             if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
