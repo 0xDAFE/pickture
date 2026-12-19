@@ -26,8 +26,12 @@ struct FilmstripRatingSection: View {
     }
 }
 
+struct FilmstripZoomPreferences: DynamicProperty {
+    @AppStorage("filmstrip.showZoom") var showZoom = false
+}
+
 struct SettingsSheetView: View {
-    @AppStorage("filmstrip.showZoom") private var showZoom = false
+    private var zoomPreferences = FilmstripZoomPreferences()
     @Bindable var session: CullingSession
     var showsDismissButton: Bool = true
     @Environment(\.dismiss) private var dismiss
@@ -111,7 +115,7 @@ struct SettingsSheetView: View {
                 Section {
                     FilmstripDockPicker(session: session)
 
-                    Toggle("Show Zoom Percentage", isOn: $showZoom)
+                    Toggle("Show Zoom Percentage", isOn: zoomPreferences.$showZoom)
                     Toggle("Edge Tap Navigation", isOn: $session.isBorderTapNavigationEnabled)
                 } header: {
                     Text("Filmstrip & Touch")

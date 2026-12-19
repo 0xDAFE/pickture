@@ -19,6 +19,35 @@ struct ZoomLockTests {
         #expect(abs(raw.maximum - 7.455) < 0.001)
     }
 
+    @Test("Double tap stays fitted when the image already displays at or above native resolution")
+    func doubleTapAtNativeFit() {
+        let canvas = CGSize(width: 800, height: 600)
+        for width in [1600, 1400] {
+            let image = CGSize(width: width, height: width * 3 / 4)
+            let zoom = FilmstripZoom(imageSize: image, containerSize: canvas, displayScale: 2)
+            #expect(zoom.doubleTap == 1)
+            #expect(zoom.maximum > 1)
+        }
+    }
+
+    @Test("Loading a taller Full RAW reprojects an off-center focus at the same framing scale")
+    func fullRAWFocus() {
+        let canvas = CGSize(width: 800, height: 600)
+        let preview = FilmstripZoom(imageSize: CGSize(width: 2048, height: 1152), containerSize: canvas, displayScale: 1)
+        let raw = FilmstripZoom(imageSize: CGSize(width: 7952, height: 5304), containerSize: canvas, displayScale: 1)
+        let anchor = CGPoint(x: 0.6, y: 0.6)
+        let scale = preview.doubleTap
+        let before = preview.panOffset(for: anchor, at: scale)
+        let after = raw.panOffset(for: anchor, at: scale)
+        #expect(abs(before.width - after.width) < 0.001)
+        #expect(after.height < before.height)
+        let focus = CullingLayoutCalculator.calculateNormalizedAnchor(
+            forPanOffset: after, containerSize: canvas, imageSize: raw.imageSize, scale: scale
+        )
+        #expect(abs(focus.x - anchor.x) < 0.001)
+        #expect(abs(focus.y - anchor.y) < 0.001)
+    }
+
     @Test("Portrait fit and tiny previews never shrink below the canvas fit")
     func smallPreviewZoom() {
         let canvas = CGSize(width: 800, height: 400)
