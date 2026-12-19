@@ -438,11 +438,9 @@ nonisolated enum SidecarCodec {
          <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
           <rdf:Description rdf:about=""
             xmlns:xmp="http://ns.adobe.com/xap/1.0/"
-            xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
             xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/"
             xmlns:xmpDM="http://ns.adobe.com/xmp/1.0/DynamicMedia/"
             xmp:Rating="\(curation.starRating.value)"
-            crs:Pick="\(pickVal)"
             xmpDM:pick="\(pickVal)"\(labelAttr)\(urgencyAttr)>
           </rdf:Description>
          </rdf:RDF>
@@ -817,28 +815,16 @@ nonisolated final class XMPDocumentTree {
         }
         let primaryDesc = descriptions[0]
 
-        // 1. crs:Pick
-        let pickVal = curation.pickFlag.xmpPickValue
-        setProperty(
-            targetName: "crs:Pick",
-            value: "\(pickVal)",
-            namespacePrefix: "crs",
-            namespaceURI: "http://ns.adobe.com/camera-raw-settings/1.0/",
-            descriptions: descriptions,
-            primaryDesc: primaryDesc
-        )
-
-        // 2. xmpDM:pick
         setProperty(
             targetName: "xmpDM:pick",
-            value: "\(pickVal)",
+            value: "\(curation.pickFlag.xmpPickValue)",
             namespacePrefix: "xmpDM",
             namespaceURI: "http://ns.adobe.com/xmp/1.0/DynamicMedia/",
             descriptions: descriptions,
             primaryDesc: primaryDesc
         )
 
-        // 3. xmp:Rating
+        // xmp:Rating
         setProperty(
             targetName: "xmp:Rating",
             value: "\(curation.starRating.value)",
@@ -848,7 +834,7 @@ nonisolated final class XMPDocumentTree {
             primaryDesc: primaryDesc
         )
 
-        // 4. xmp:Label and photoshop:Urgency
+        // xmp:Label and photoshop:Urgency
         if curation.colorLabel != .none {
             let labelName = curation.colorLabel.rawValue.capitalized
             setProperty(
@@ -986,11 +972,7 @@ nonisolated final class XMPDocumentTree {
         // 1. Raw Pick values across all descriptions
         var explicitPickStr: String?
         for desc in descriptions {
-            let pickAttr = desc.attributeValue(for: ["crs:Pick", "Pick"])
-            let pickChild = desc.childText(for: ["crs:Pick", "Pick"])
-            let dmPickAttr = desc.attributeValue(for: ["xmpDM:pick", "pick"])
-            let dmPickChild = desc.childText(for: ["xmpDM:pick", "pick"])
-            if let found = pickAttr ?? pickChild ?? dmPickAttr ?? dmPickChild {
+            if let found = desc.attributeValue(for: ["xmpDM:pick"]) ?? desc.childText(for: ["xmpDM:pick"]) {
                 explicitPickStr = found
                 break
             }
@@ -1026,7 +1008,7 @@ nonisolated final class XMPDocumentTree {
             default: pickFlag = .unflagged
             }
         } else if isMinusOneRating {
-            // Incoming xmp:Rating="-1" without explicit crs:Pick normalized to .rejected and StarRating(0)
+            // Incoming xmp:Rating="-1" without explicit xmpDM:pick normalized to .rejected and StarRating(0)
             pickFlag = .rejected
             parsedRating = 0
         } else {

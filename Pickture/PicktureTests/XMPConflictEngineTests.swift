@@ -125,10 +125,11 @@ struct XMPConflictEngineTests {
          <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
           <rdf:Description rdf:about=""
             xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+            xmlns:xmpDM="http://ns.adobe.com/xmp/1.0/DynamicMedia/"
             xmlns:xmp="http://ns.adobe.com/xap/1.0/"
             crs:Exposure2012="+1.20"
             crs:Temperature="4800"
-            crs:Pick="-1"
+            xmpDM:pick="-1"
             xmp:Rating="1"
             xmp:Label="Red"/>
          </rdf:RDF>
@@ -160,7 +161,7 @@ struct XMPConflictEngineTests {
         #expect(xmlString.contains("crs:Temperature=\"4800\""))
         // Local curation applied
         #expect(xmlString.contains("xmp:Rating=\"5\""))
-        #expect(xmlString.contains("crs:Pick=\"1\""))
+        #expect(xmlString.contains("xmpDM:pick=\"1\""))
         #expect(xmlString.contains("xmp:Label=\"Green\""))
     }
 
@@ -171,9 +172,10 @@ struct XMPConflictEngineTests {
          <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
           <rdf:Description rdf:about=""
             xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+            xmlns:xmpDM="http://ns.adobe.com/xmp/1.0/DynamicMedia/"
             xmlns:xmp="http://ns.adobe.com/xap/1.0/"
             crs:Highlights2012="-50"
-            crs:Pick="1"
+            xmpDM:pick="1"
             xmp:Rating="2"
             xmp:Label="Blue"/>
          </rdf:RDF>
@@ -205,7 +207,7 @@ struct XMPConflictEngineTests {
         let xmlString = String(decoding: mergedData, as: UTF8.self)
         #expect(xmlString.contains("crs:Highlights2012=\"-50\""))
         #expect(xmlString.contains("xmp:Rating=\"4\""))
-        #expect(xmlString.contains("crs:Pick=\"1\""))
+        #expect(xmlString.contains("xmpDM:pick=\"1\""))
         #expect(!xmlString.contains("xmp:Label=\"Blue\""))
         #expect(!xmlString.contains("xmp:Label=\"Purple\""))
     }
@@ -217,9 +219,10 @@ struct XMPConflictEngineTests {
          <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
           <rdf:Description rdf:about=""
             xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+            xmlns:xmpDM="http://ns.adobe.com/xmp/1.0/DynamicMedia/"
             xmlns:xmp="http://ns.adobe.com/xap/1.0/"
             crs:Exposure2012="+0.50"
-            crs:Pick="-1"
+            xmpDM:pick="-1"
             xmp:Rating="1"
             xmp:Label="Red"/>
          </rdf:RDF>
@@ -248,7 +251,7 @@ struct XMPConflictEngineTests {
         let xmlString = String(decoding: mergedData, as: UTF8.self)
         #expect(xmlString.contains("crs:Exposure2012=\"+0.50\""))
         #expect(xmlString.contains("xmp:Rating=\"1\""))
-        #expect(xmlString.contains("crs:Pick=\"-1\""))
+        #expect(xmlString.contains("xmpDM:pick=\"-1\""))
         #expect(xmlString.contains("xmp:Label=\"Red\""))
     }
 
