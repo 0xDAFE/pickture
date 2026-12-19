@@ -27,6 +27,7 @@ struct FilmstripRatingSection: View {
 }
 
 struct SettingsSheetView: View {
+    @AppStorage("filmstrip.showZoom") private var showZoom = false
     @Bindable var session: CullingSession
     var showsDismissButton: Bool = true
     @Environment(\.dismiss) private var dismiss
@@ -110,11 +111,12 @@ struct SettingsSheetView: View {
                 Section {
                     FilmstripDockPicker(session: session)
 
+                    Toggle("Show Zoom Percentage", isOn: $showZoom)
                     Toggle("Edge Tap Navigation", isOn: $session.isBorderTapNavigationEnabled)
                 } header: {
                     Text("Filmstrip & Touch")
                 } footer: {
-                    Text("When enabled, tapping the left or right edge of a photo navigates to the previous or next item. Turn off to avoid accidental taps while holding your device.")
+                    Text("With Edge Tap Navigation enabled, tapping the left or right edge of a photo navigates to the previous or next item. Turn off to avoid accidental taps while holding your device.")
                 }
 
                 FilmstripRatingSection()

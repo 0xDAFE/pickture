@@ -325,13 +325,28 @@ public nonisolated enum RAWPreviewExtractor {
                 return .extracted(RAWPreviewExtraction(cgImage: result.cgImage, jpegData: result.jpegData))
             }
         } else {
-            // For full-size previews (>= 1024px), sort descending by byte length (largest preview first)
-            let descendingCandidates = parseResult.candidates.sorted { $0.length > $1.length }
-            for cand in descendingCandidates {
+            // Byte length is a cheap first guess. If it delivers a small image,
+            // compare other JPEGs already in memory without another range read.
+            var best: RAWPreviewExtraction?
+            var bestDimension = 0
+            for cand in parseResult.candidates.sorted(by: { $0.length > $1.length }) {
+                guard !isCancelled() else { return .matchedFormatNoPreview }
+                if best != nil && UInt64(cand.offset) + UInt64(cand.length) > UInt64(reader.initialBuffer.count) {
+                    continue
+                }
                 let step = processCandidate(cand) { data in
-                    if let result = decodeJPEG(data: data, maxPixelSize: maxPixelSize, fallbackOrientation: parseResult.orientation) {
-                        return .extracted(RAWPreviewExtraction(cgImage: result.cgImage, jpegData: result.jpegData))
+                    if best != nil, let dimension = jpegPixelMaxDimension(data: data), dimension <= bestDimension {
+                        return .next
                     }
+                    guard let result = decodeJPEG(data: data, maxPixelSize: maxPixelSize, fallbackOrientation: parseResult.orientation) else {
+                        return .next
+                    }
+                    let dimension = max(result.cgImage.width, result.cgImage.height)
+                    guard dimension > bestDimension else { return .next }
+                    let preview = RAWPreviewExtraction(cgImage: result.cgImage, jpegData: result.jpegData)
+                    if dimension >= maxPixelSize { return .extracted(preview) }
+                    best = preview
+                    bestDimension = dimension
                     return .next
                 }
                 switch step {
@@ -340,6 +355,7 @@ public nonisolated enum RAWPreviewExtractor {
                 case .next: break
                 }
             }
+            if let best, !isCancelled() { return .extracted(best) }
         }
 
         return .matchedFormatNoPreview

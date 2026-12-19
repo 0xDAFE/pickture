@@ -6,6 +6,38 @@ import Testing
 @MainActor
 struct ZoomLockTests {
 
+    @Test("Retina zoom uses fitted physical pixels and preserves framing as resolution increases")
+    func nativeZoom() {
+        let canvas = CGSize(width: 800, height: 800)
+        let preview = FilmstripZoom(imageSize: CGSize(width: 2048, height: 1366), containerSize: canvas, displayScale: 2)
+        let raw = FilmstripZoom(imageSize: CGSize(width: 7952, height: 5304), containerSize: canvas, displayScale: 2)
+        #expect(preview.doubleTap == 1.28)
+        #expect(preview.percent(at: preview.maximum) == 150)
+        #expect(raw.percent(at: preview.maximum) == 39)
+        #expect(raw.doubleTap == 4.97)
+        #expect(raw.percent(at: raw.doubleTap) == 100)
+        #expect(abs(raw.maximum - 7.455) < 0.001)
+    }
+
+    @Test("Portrait fit and tiny previews never shrink below the canvas fit")
+    func smallPreviewZoom() {
+        let canvas = CGSize(width: 800, height: 400)
+        let portrait = FilmstripZoom(imageSize: CGSize(width: 500, height: 1000), containerSize: canvas, displayScale: 2)
+        #expect(portrait.nativeScale == 1.25)
+        let tiny = FilmstripZoom(imageSize: CGSize(width: 160, height: 120), containerSize: canvas, displayScale: 2)
+        #expect(tiny.maximum == 1)
+        #expect(tiny.doubleTap == 1)
+        #expect(tiny.percent(at: 1) > 150)
+    }
+
+    @Test("Pinch overshoot is elastic only during the gesture")
+    func overshoot() {
+        let pinch = FilmstripPinch(start: .zero, location: .zero, magnification: 6)
+        let live = pinch.scale(from: 2, maximum: 7.5, elastic: true)
+        #expect(live > 7.5 && live < 9)
+        #expect(pinch.scale(from: 2, maximum: 7.5) == 7.5)
+    }
+
     // MARK: - Unit 1: ZoomLockState & Layout Clamping Calculations
 
     @Test("ZoomLockState initializes with scale and normalized anchor, clamping scale >= 1.0")
@@ -102,11 +134,11 @@ struct ZoomLockTests {
         let size = CGSize(width: 360, height: 600)
         let point = CGPoint(x: 120, y: 220)
         let zoomIn = FilmstripPinch(start: point, location: point, magnification: 2)
-        let pan = zoomIn.panOffset(from: .zero, scale: 1, containerSize: size, imageSize: size)
+        let pan = zoomIn.panOffset(from: .zero, scale: 1, to: 2, containerSize: size, imageSize: size)
         #expect(pan == CGSize(width: 60, height: 80))
 
         let zoomOut = FilmstripPinch(start: point, location: point, magnification: 0.75)
-        let reduced = zoomOut.panOffset(from: pan, scale: 2, containerSize: size, imageSize: size)
+        let reduced = zoomOut.panOffset(from: pan, scale: 2, to: 1.5, containerSize: size, imageSize: size)
         #expect(reduced == CGSize(width: 30, height: 40))
     }
 
@@ -119,9 +151,9 @@ struct ZoomLockTests {
             magnification: 3
         )
         let pan = pinch.panOffset(
-            from: CGSize(width: 50, height: -20), scale: 2, containerSize: size, imageSize: size
+            from: CGSize(width: 50, height: -20), scale: 2, to: 4, containerSize: size, imageSize: size
         )
-        #expect(pinch.scale(from: 2) == 4)
+        #expect(pinch.scale(from: 2, maximum: 4) == 4)
         #expect(pan == CGSize(width: 230, height: -30))
     }
 
@@ -135,7 +167,7 @@ struct ZoomLockTests {
         pinch.followDrag(CGSize(width: 40, height: -25), from: alreadyPanned)
         #expect(pinch.location == CGPoint(x: 130, y: 215))
         let size = CGSize(width: 360, height: 600)
-        let offset = pinch.panOffset(from: alreadyPanned, scale: 2, containerSize: size, imageSize: size)
+        let offset = pinch.panOffset(from: alreadyPanned, scale: 2, to: 3, containerSize: size, imageSize: size)
         #expect(offset == CGSize(width: 85, height: 5))
     }
 
@@ -144,13 +176,13 @@ struct ZoomLockTests {
         let size = CGSize(width: 360, height: 600)
         let image = CGSize(width: 600, height: 400)
         let pinch = FilmstripPinch(start: .zero, location: CGPoint(x: 100, y: 100), magnification: 2)
-        #expect(pinch.panOffset(from: .zero, scale: 1, containerSize: size, imageSize: image)
+        #expect(pinch.panOffset(from: .zero, scale: 1, to: 2, containerSize: size, imageSize: image)
                 == CGSize(width: 180, height: 0))
 
         let shrink = FilmstripPinch(start: .zero, location: .zero, magnification: 0.4)
-        #expect(shrink.scale(from: 2) == 1)
-        #expect(shrink.scale(from: 1) == 0.75)
-        #expect(shrink.panOffset(from: size, scale: 2, containerSize: size, imageSize: image) == .zero)
+        #expect(shrink.scale(from: 2, maximum: 4) == 1)
+        #expect(shrink.scale(from: 1, maximum: 4) == 0.75)
+        #expect(shrink.panOffset(from: size, scale: 2, to: 1, containerSize: size, imageSize: image) == .zero)
     }
 
     // MARK: - Unit 2: CullingSession ZoomLock Lifecycle & Navigation Retention
