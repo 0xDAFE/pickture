@@ -97,6 +97,62 @@ struct ZoomLockTests {
         #expect(abs(cornerAnchor.y - 0.25) < 0.001)
     }
 
+    @Test("An off-center detail stays between the fingers when zooming in and back out")
+    func pinchPreservesDetail() {
+        let size = CGSize(width: 360, height: 600)
+        let point = CGPoint(x: 120, y: 220)
+        let zoomIn = FilmstripPinch(start: point, location: point, magnification: 2)
+        let pan = zoomIn.panOffset(from: .zero, scale: 1, containerSize: size, imageSize: size)
+        #expect(pan == CGSize(width: 60, height: 80))
+
+        let zoomOut = FilmstripPinch(start: point, location: point, magnification: 0.75)
+        let reduced = zoomOut.panOffset(from: pan, scale: 2, containerSize: size, imageSize: size)
+        #expect(reduced == CGSize(width: 30, height: 40))
+    }
+
+    @Test("Pinching a panned photo follows the moving midpoint and respects the zoom limit")
+    func movingPinchAtMaximumZoom() {
+        let size = CGSize(width: 800, height: 600)
+        let pinch = FilmstripPinch(
+            start: CGPoint(x: 300, y: 250),
+            location: CGPoint(x: 330, y: 210),
+            magnification: 3
+        )
+        let pan = pinch.panOffset(
+            from: CGSize(width: 50, height: -20), scale: 2, containerSize: size, imageSize: size
+        )
+        #expect(pinch.scale(from: 2) == 4)
+        #expect(pan == CGSize(width: 230, height: -30))
+    }
+
+    @Test("A drag that becomes a pinch only contributes movement after the second finger joins")
+    func pinchAfterDrag() {
+        let focus = CGPoint(x: 120, y: 220)
+        var pinch = FilmstripPinch(start: focus, location: focus, magnification: 1.5)
+        let alreadyPanned = CGSize(width: 30, height: -20)
+        pinch.followDrag(alreadyPanned, from: alreadyPanned)
+        #expect(pinch.location == focus)
+        pinch.followDrag(CGSize(width: 40, height: -25), from: alreadyPanned)
+        #expect(pinch.location == CGPoint(x: 130, y: 215))
+        let size = CGSize(width: 360, height: 600)
+        let offset = pinch.panOffset(from: alreadyPanned, scale: 2, containerSize: size, imageSize: size)
+        #expect(offset == CGSize(width: 85, height: 5))
+    }
+
+    @Test("Pinch clamps to the image edges, centers letterboxed axes and resets at fit")
+    func pinchBounds() {
+        let size = CGSize(width: 360, height: 600)
+        let image = CGSize(width: 600, height: 400)
+        let pinch = FilmstripPinch(start: .zero, location: CGPoint(x: 100, y: 100), magnification: 2)
+        #expect(pinch.panOffset(from: .zero, scale: 1, containerSize: size, imageSize: image)
+                == CGSize(width: 180, height: 0))
+
+        let shrink = FilmstripPinch(start: .zero, location: .zero, magnification: 0.4)
+        #expect(shrink.scale(from: 2) == 1)
+        #expect(shrink.scale(from: 1) == 0.75)
+        #expect(shrink.panOffset(from: size, scale: 2, containerSize: size, imageSize: image) == .zero)
+    }
+
     // MARK: - Unit 2: CullingSession ZoomLock Lifecycle & Navigation Retention
 
     private func makeTemporaryDirectory() throws -> URL {

@@ -985,12 +985,14 @@ private struct FilmstripSwipePinchModifier: ViewModifier {
     let effectiveScale: CGFloat
     let allowBottomTransportClearance: Bool
     @Binding var swipeTranslation: CGFloat
-    @Binding var pinchScale: CGFloat
+    @Binding var pinch: FilmstripPinch?
     var onZoomPanChanged: ((CGSize) -> Void)? = nil
     var onZoomPanEnded: ((CGSize) -> Void)? = nil
-    var onPinchZoomEnded: ((CGFloat) -> Void)? = nil
+    var onPinchZoomEnded: ((FilmstripPinch) -> Void)? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @GestureState private var isInteracting = false
+    @State private var initialPinchTranslation: CGSize = .zero
     @State private var hasCrossedSwipeThreshold = false
     @State private var hasCrossedPinchToGridThreshold = false
     @State private var isExecutingSwipeTransition = false
@@ -1013,6 +1015,120 @@ private struct FilmstripSwipePinchModifier: ViewModifier {
 
     private var isAtTrailing: Bool {
         !session.canSelectNextItem
+    }
+
+    private typealias Interaction = SimultaneousGesture<MagnifyGesture, DragGesture>.Value
+
+    private func eligibleDrag(_ interaction: Interaction) -> DragGesture.Value? {
+        guard !isExecutingSwipeTransition, let drag = interaction.second else { return nil }
+        if allowBottomTransportClearance && drag.startLocation.y > containerSize.height - 72 {
+            return nil
+        }
+        return drag
+    }
+
+    private func interactionChanged(_ interaction: Interaction) {
+        if let magnify = interaction.first {
+            updatePinch(magnify, translation: interaction.second?.translation)
+            return
+        }
+        guard pinch == nil, let value = eligibleDrag(interaction) else { return }
+        if effectiveScale > 1.0 {
+            onZoomPanChanged?(value.translation)
+        } else if isSwipeCullingActive {
+            swipeTranslation = value.translation.width
+            hasCrossedSwipeThreshold = abs(value.translation.width) >= threshold
+        } else if isSwipeNavActive {
+            swipeTranslation = CullingLayoutCalculator.swipeNavigationTranslation(
+                offset: value.translation.width,
+                isAtLeadingBoundary: isAtLeading,
+                isAtTrailingBoundary: isAtTrailing
+            )
+            let canCommit = (value.translation.width < 0 && session.canSelectNextItem)
+                || (value.translation.width > 0 && session.canSelectPreviousItem)
+            hasCrossedSwipeThreshold = canCommit && abs(value.translation.width) >= threshold
+        }
+    }
+
+    private func interactionEnded(_ interaction: Interaction) {
+        hasCrossedSwipeThreshold = false
+        // A drag that became a pinch has already contributed to the crop.
+        // Commit just once, even if one finger stayed down longer.
+        if var finalPinch = pinch {
+            if let magnify = interaction.first {
+                finalPinch.magnification = magnify.magnification
+            }
+            endPinch(finalPinch)
+            return
+        }
+        guard let value = eligibleDrag(interaction) else { return }
+        if effectiveScale > 1.0 {
+            onZoomPanEnded?(value.translation)
+        } else if isSwipeCullingActive {
+            if value.translation.width >= threshold {
+                commitSwipe(.right)
+            } else if value.translation.width <= -threshold {
+                commitSwipe(.left)
+            } else {
+                resetSwipeTranslation()
+            }
+        } else if isSwipeNavActive {
+            if value.translation.width <= -threshold && session.canSelectNextItem {
+                commitNavigation(direction: .next)
+            } else if value.translation.width >= threshold && session.canSelectPreviousItem {
+                commitNavigation(direction: .previous)
+            } else {
+                resetSwipeTranslation()
+            }
+        }
+    }
+
+    private func updatePinch(_ value: MagnifyGesture.Value, translation: CGSize?) {
+        if pinch == nil {
+            initialPinchTranslation = translation ?? .zero
+            if swipeTranslation != 0 { swipeTranslation = 0 }
+            hasCrossedSwipeThreshold = false
+        }
+        var sample = FilmstripPinch(
+            start: value.startLocation,
+            location: pinch?.location ?? value.startLocation,
+            magnification: value.magnification
+        )
+        #if os(iOS)
+        if #unavailable(iOS 18), let translation {
+            sample.followDrag(translation, from: initialPinchTranslation)
+        }
+        #endif
+        pinch = sample
+        let crossed = CullingLayoutCalculator.shouldCommitPinchToGrid(
+            currentZoom: currentZoom, magnification: value.magnification
+        )
+        if crossed != hasCrossedPinchToGridThreshold { hasCrossedPinchToGridThreshold = crossed }
+    }
+
+    private func resetCancelledInteraction() {
+        guard !isExecutingSwipeTransition else { return }
+        if pinch != nil { pinch = nil }
+        if swipeTranslation != 0 { swipeTranslation = 0 }
+        if hasCrossedSwipeThreshold { hasCrossedSwipeThreshold = false }
+        if hasCrossedPinchToGridThreshold { hasCrossedPinchToGridThreshold = false }
+        onZoomPanChanged?(.zero)
+    }
+
+    private func endPinch(_ value: FilmstripPinch) {
+        hasCrossedPinchToGridThreshold = false
+        if CullingLayoutCalculator.shouldCommitPinchToGrid(currentZoom: currentZoom, magnification: value.magnification) {
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                session.setViewMode(.grid)
+            }
+            pinch = nil
+        } else if let onPinchZoomEnded {
+            onPinchZoomEnded(value)
+        } else {
+            withAnimation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.8)) {
+                pinch = nil
+            }
+        }
     }
 
     func body(content: Content) -> some View {
@@ -1041,89 +1157,15 @@ private struct FilmstripSwipePinchModifier: ViewModifier {
         }
         .contentShape(Rectangle())
         .simultaneousGesture(
-            MagnifyGesture()
-                .onChanged { value in
-                    pinchScale = value.magnification
-                    if swipeTranslation != 0 {
-                        swipeTranslation = 0
-                    }
-                    hasCrossedPinchToGridThreshold = CullingLayoutCalculator.shouldCommitPinchToGrid(
-                        currentZoom: currentZoom,
-                        magnification: value.magnification
-                    )
-                }
-                .onEnded { value in
-                    hasCrossedPinchToGridThreshold = false
-                    if CullingLayoutCalculator.shouldCommitPinchToGrid(currentZoom: currentZoom, magnification: value.magnification) {
-                        if reduceMotion {
-                            session.setViewMode(.grid)
-                        } else {
-                            withAnimation(.easeOut(duration: 0.2)) {
-                                session.setViewMode(.grid)
-                            }
-                        }
-                        pinchScale = 1.0
-                    } else if let onPinchZoomEnded {
-                        onPinchZoomEnded(value.magnification)
-                    } else if reduceMotion {
-                        pinchScale = 1.0
-                    } else {
-                        withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
-                            pinchScale = 1.0
-                        }
-                    }
-                }
+            MagnifyGesture().simultaneously(with: DragGesture())
+                .updating($isInteracting) { _, active, _ in active = true }
+                .onChanged(interactionChanged)
+                .onEnded(interactionEnded)
         )
-        .simultaneousGesture(
-            DragGesture()
-                .onChanged { value in
-                    guard !isExecutingSwipeTransition else { return }
-                    if allowBottomTransportClearance && value.startLocation.y > containerSize.height - 72 {
-                        return
-                    }
-                    if effectiveScale > 1.0 {
-                        onZoomPanChanged?(value.translation)
-                    } else if isSwipeCullingActive && pinchScale == 1.0 {
-                        swipeTranslation = value.translation.width
-                        hasCrossedSwipeThreshold = abs(value.translation.width) >= threshold
-                    } else if isSwipeNavActive && pinchScale == 1.0 {
-                        swipeTranslation = CullingLayoutCalculator.swipeNavigationTranslation(
-                            offset: value.translation.width,
-                            isAtLeadingBoundary: isAtLeading,
-                            isAtTrailingBoundary: isAtTrailing
-                        )
-                        let canCommit = (value.translation.width < 0 && session.canSelectNextItem)
-                            || (value.translation.width > 0 && session.canSelectPreviousItem)
-                        hasCrossedSwipeThreshold = canCommit && abs(value.translation.width) >= threshold
-                    }
-                }
-                .onEnded { value in
-                    hasCrossedSwipeThreshold = false
-                    guard !isExecutingSwipeTransition else { return }
-                    if allowBottomTransportClearance && value.startLocation.y > containerSize.height - 72 {
-                        return
-                    }
-                    if effectiveScale > 1.0 {
-                        onZoomPanEnded?(value.translation)
-                    } else if isSwipeCullingActive && pinchScale == 1.0 {
-                        if value.translation.width >= threshold {
-                            commitSwipe(.right)
-                        } else if value.translation.width <= -threshold {
-                            commitSwipe(.left)
-                        } else {
-                            resetSwipeTranslation()
-                        }
-                    } else if isSwipeNavActive && pinchScale == 1.0 {
-                        if value.translation.width <= -threshold && session.canSelectNextItem {
-                            commitNavigation(direction: .next)
-                        } else if value.translation.width >= threshold && session.canSelectPreviousItem {
-                            commitNavigation(direction: .previous)
-                        } else {
-                            resetSwipeTranslation()
-                        }
-                    }
-                }
-        )
+        .onChange(of: isInteracting) { _, active in
+            // SwiftUI skips onEnded if the system cancels a gesture.
+            if !active { resetCancelledInteraction() }
+        }
         .sensoryFeedback(.impact(flexibility: .rigid, intensity: 0.7), trigger: hasCrossedSwipeThreshold) { _, crossed in
             crossed
         }
@@ -1243,7 +1285,7 @@ struct FilmstripImageCanvasView: View {
 
     @State private var previewImage: CGImage?
     @State private var zoomScale: CGFloat
-    @State private var pinchScale: CGFloat = 1.0
+    @State private var pinch: FilmstripPinch?
     @State private var panOffset: CGSize = .zero
     @State private var dragOffset: CGSize = .zero
     @State private var swipeTranslation: CGFloat = 0.0
@@ -1266,10 +1308,7 @@ struct FilmstripImageCanvasView: View {
     }
 
     private var effectiveScale: CGFloat {
-        if zoomScale <= 1.0 {
-            return min(4.0, max(0.75, zoomScale * pinchScale))
-        }
-        return min(4.0, max(1.0, zoomScale * pinchScale))
+        pinch?.scale(from: zoomScale) ?? zoomScale
     }
 
     private var displayedImage: CGImage? {
@@ -1368,7 +1407,11 @@ struct FilmstripImageCanvasView: View {
             let isSwipeCullingActive = session.isSwipeModeEnabled && effectiveScale <= 1.0
             let isSwipeNavActive = !session.isSwipeModeEnabled && effectiveScale <= 1.0
             let resolvedImage = displayedImage
-            let currentPan = activePanOffset(in: geo.size, image: resolvedImage)
+            let basePan = activePanOffset(in: geo.size, image: resolvedImage)
+            let currentPan = pinch?.panOffset(
+                from: basePan, scale: zoomScale, containerSize: geo.size,
+                imageSize: currentImageSize(in: geo.size, image: resolvedImage)
+            ) ?? basePan
             let tiltAngle: Angle = (isSwipeCullingActive && !reduceMotion)
                 ? Angle.degrees(Double(min(12.0, max(-12.0, swipeTranslation / 25.0))))
                 : .zero
@@ -1395,10 +1438,10 @@ struct FilmstripImageCanvasView: View {
                         effectiveScale: effectiveScale,
                         allowBottomTransportClearance: false,
                         swipeTranslation: $swipeTranslation,
-                        pinchScale: $pinchScale,
+                        pinch: $pinch,
                         onZoomPanChanged: { dragOffset = $0 },
                         onZoomPanEnded: { handleZoomPanEnded($0, in: geo.size) },
-                        onPinchZoomEnded: { handlePinchZoomEnded($0, currentPan: currentPan, in: geo.size) }
+                        onPinchZoomEnded: { handlePinchZoomEnded($0, initialPan: basePan, in: geo.size) }
                     )
                 )
                 .modifier(
@@ -1462,7 +1505,7 @@ struct FilmstripImageCanvasView: View {
         tiltAngle: Angle,
         isSwipeOffsetActive: Bool
     ) -> some View {
-        ZStack {
+        let preview = ZStack {
             Color.clear
 
             if let cgImage = resolvedImage {
@@ -1481,7 +1524,33 @@ struct FilmstripImageCanvasView: View {
                     .tint(.white)
             }
         }
+        // MagnifyGesture reports the initial focal point. Follow both fingers
+        // while they move, retaining their last midpoint when one lifts.
+        #if os(iOS)
+        if #available(iOS 18, *) {
+            preview.simultaneousGesture(
+                SpatialEventGesture().onChanged(updatePinchMidpoint)
+            )
+        } else {
+            preview
+        }
+        #else
+        preview
+        #endif
     }
+
+    #if os(iOS)
+    @available(iOS 18, *)
+    private func updatePinchMidpoint(_ events: SpatialEventCollection) {
+        guard pinch != nil else { return }
+        let touches = events.filter { $0.kind == .touch && $0.phase == .active }
+        guard touches.count == 2 else { return }
+        pinch?.location = CGPoint(
+            x: (touches[0].location.x + touches[1].location.x) / 2,
+            y: (touches[0].location.y + touches[1].location.y) / 2
+        )
+    }
+    #endif
 
     private func handleZoomPanEnded(_ translation: CGSize, in containerSize: CGSize) {
         let imgSize = currentImageSize(in: containerSize)
@@ -1519,34 +1588,24 @@ struct FilmstripImageCanvasView: View {
         session.setZoomLock(scale: effectiveScale, normalizedAnchor: anchor)
     }
 
-    private func handlePinchZoomEnded(_ magnification: CGFloat, currentPan: CGSize, in containerSize: CGSize) {
-        let targetScale = min(4.0, max(1.0, zoomScale * magnification))
-        if reduceMotion {
+    private func handlePinchZoomEnded(_ value: FilmstripPinch, initialPan: CGSize, in containerSize: CGSize) {
+        let targetScale = max(1, value.scale(from: zoomScale))
+        let imageSize = currentImageSize(in: containerSize)
+        let targetPan = value.panOffset(
+            from: initialPan, scale: zoomScale, containerSize: containerSize, imageSize: imageSize
+        )
+        let bounce = !reduceMotion && effectiveScale < 1
+        withAnimation(bounce ? .spring(response: 0.3, dampingFraction: 0.8) : nil) {
             zoomScale = targetScale
-            pinchScale = 1.0
-        } else {
-            withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
-                zoomScale = targetScale
-                pinchScale = 1.0
-            }
-        }
-        if targetScale <= 1.0 {
-            panOffset = .zero
+            panOffset = targetPan
             dragOffset = .zero
+            pinch = nil
+        }
+        if targetScale == 1 {
             session.clearZoomLock()
         } else {
-            let imgSize = currentImageSize(in: containerSize)
-            panOffset = CullingLayoutCalculator.clampPanOffset(
-                currentPan,
-                containerSize: containerSize,
-                imageSize: imgSize,
-                scale: targetScale
-            )
             let anchor = CullingLayoutCalculator.calculateNormalizedAnchor(
-                forPanOffset: panOffset,
-                containerSize: containerSize,
-                imageSize: imgSize,
-                scale: targetScale
+                forPanOffset: targetPan, containerSize: containerSize, imageSize: imageSize, scale: targetScale
             )
             session.setZoomLock(scale: targetScale, normalizedAnchor: anchor)
         }
@@ -1625,7 +1684,7 @@ struct FilmstripVideoCanvasView: View {
 
     @State private var player: AVPlayer?
     @State private var swipeTranslation: CGFloat = 0.0
-    @State private var pinchScale: CGFloat = 1.0
+    @State private var pinch: FilmstripPinch?
 
     var body: some View {
         GeometryReader { geo in
@@ -1643,7 +1702,7 @@ struct FilmstripVideoCanvasView: View {
                         .tint(.white)
                 }
             }
-            .scaleEffect(min(1.0, max(0.75, pinchScale)))
+            .scaleEffect(min(1.0, max(0.75, pinch?.magnification ?? 1)))
             .offset(x: (isSwipeCullingActive || isSwipeNavActive) ? swipeTranslation : 0)
             .rotationEffect(tiltAngle)
             .modifier(
@@ -1655,7 +1714,7 @@ struct FilmstripVideoCanvasView: View {
                     effectiveScale: 1.0,
                     allowBottomTransportClearance: true,
                     swipeTranslation: $swipeTranslation,
-                    pinchScale: $pinchScale
+                    pinch: $pinch
                 )
             )
             .modifier(FilmstripVideoAccessibilityModifier(item: item, session: session))
