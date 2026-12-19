@@ -39,3 +39,7 @@ I don't need to make any image adjustments / editing with this app, the focus is
 
 ## Compatibility
 - This app supports iOS / iPad OS 17 and MacOS 15. When specific features require a platform version, the app should gracefully handle this and still allow usage of the app without those fucntionalities on unsupported versions.
+
+## Integration testing
+
+See [XMP correctness on SMB](docs/smb-correctness.md) for the optional macOS Xcode test plan.

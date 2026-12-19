@@ -161,6 +161,52 @@ nonisolated enum SidecarCodec {
         }
     }
 
+    // A session listing is only a discovery hint. Before replacing a sidecar,
+    // check the actual destination even if it was absent when the folder opened.
+    static func readForSync(for item: MediaItem) async throws -> (url: URL, data: Data?) {
+        let primary = item.directoryURL.appendingPathComponent("\(item.baseName).xmp").standardizedFileURL
+        if let data = try await readIfPresent(from: primary) {
+            DirectoryListingCache.shared.insertURL(primary, for: item.directoryURL)
+            return (primary, data)
+        }
+        // A cached primary may have disappeared while a Darktable sidecar
+        // survived or was created. Check each possible fallback at most once.
+        var checked: Set<URL> = [primary]
+        if let resolved = await resolveSidecarReadURL(for: item), checked.insert(resolved).inserted,
+           let data = try await readIfPresent(from: resolved) {
+            return (resolved, data)
+        }
+        let cache = DirectoryListingCache.shared
+        for file in associatedFiles(for: item) {
+            let name = "\(file.fileName).xmp"
+            let candidate = cache.findFile(named: name, in: item.directoryURL)
+                ?? item.directoryURL.appendingPathComponent(name)
+            let url = candidate.standardizedFileURL
+            if checked.insert(url).inserted, let data = try await readIfPresent(from: url) {
+                cache.insertURL(url, for: item.directoryURL)
+                return (url, data)
+            }
+        }
+        // A lost mount can look like a deleted sidecar. Require the original
+        // media to be reachable before accepting a deletion or creating XMP.
+        try await BlockingIOExecutor.run {
+            guard try item.primaryFile.url.checkResourceIsReachable() else {
+                throw CocoaError(.fileReadNoSuchFile)
+            }
+        }
+        return (primary, nil)
+    }
+
+    static func readIfPresent(from url: URL) async throws -> Data? {
+        try await BlockingIOExecutor.run {
+            do {
+                return try Data(contentsOf: url, options: .uncached)
+            } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+                return nil
+            }
+        }
+    }
+
     // MARK: - XMP Parsing
 
     static func parse(data: Data) throws -> (curation: CurationMetadata, exif: ExifMetadata) {
@@ -214,46 +260,24 @@ nonisolated enum SidecarCodec {
         for (index, url) in targets.enumerated() {
             let stdURL = url.standardizedFileURL
             let existingData: Data?
-            let knownExists: Bool?
 
             if let normalizedPrefetchedURL, normalizedPrefetchedURL == stdURL {
                 existingData = prefetchedReadData
-                knownExists = (prefetchedReadData != nil)
-            } else if hasCachedListing {
-                if DirectoryListingCache.shared.fileURL(
-                    namedLowercased: stdURL.lastPathComponent.lowercased(),
-                    in: standardizedDir
-                ) == nil {
-                    // Confirmed absent in session directory cache -> 0 remote reads & 0 remote stats
-                    existingData = nil
-                    knownExists = false
-                } else {
-                    existingData = await readDataAsync(from: stdURL)
-                    knownExists = (existingData != nil)
-                }
             } else {
-                existingData = await readDataAsync(from: stdURL)
-                knownExists = (existingData != nil)
+                existingData = try await readIfPresent(from: stdURL)
             }
 
+            // Only the primary is created. A stale cached secondary target
+            // must not recreate a deleted extension sidecar.
+            if index != 0 && existingData == nil { continue }
             let updatedData = try update(xmlData: existingData, with: curation)
             if index == 0 { primaryWrittenData = updatedData }
             if updatedData == existingData { continue }
 
-            if !hasCachedListing {
-                let dir = stdURL.deletingLastPathComponent()
-                try await BlockingIOExecutor.run(qos: .userInitiated) {
-                    let fm = FileManager.default
-                    if !fm.fileExists(atPath: dir.path) {
-                        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-                    }
-                }
-            }
-
             let writtenURL = try await writeCoordinatedWithRetry(
                 data: updatedData,
                 to: stdURL,
-                knownExists: knownExists
+                knownExists: existingData != nil
             )
             actualWritten.append(writtenURL)
 
@@ -272,6 +296,15 @@ nonisolated enum SidecarCodec {
         to url: URL,
         knownExists: Bool? = nil
     ) async throws -> URL {
+        let initialExists: Bool
+        if let knownExists {
+            initialExists = knownExists
+        } else {
+            initialExists = await BlockingIOExecutor.run(qos: .userInitiated) {
+                FileManager.default.fileExists(atPath: url.path)
+            }
+        }
+
         func attemptWrite(useReplacing: Bool) async -> (any Error)? {
             await BlockingIOExecutor.run(qos: .userInitiated) {
                 let coordinator = NSFileCoordinator(filePresenter: nil)
@@ -280,21 +313,18 @@ nonisolated enum SidecarCodec {
                 let options: NSFileCoordinator.WritingOptions = useReplacing ? [.forReplacing] : []
                 coordinator.coordinate(writingItemAt: url, options: options, error: &coordError) { targetURL in
                     do {
-                        try data.write(to: targetURL, options: [])
+                        // Atomic replacement only needs directory permissions. Respect
+                        // the existing file's permissions before replacing it.
+                        if initialExists && Darwin.access(targetURL.path, W_OK) != 0 {
+                            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                        }
+                        // A failed network write must not truncate the prior XMP.
+                        try data.write(to: targetURL, options: .atomic)
                     } catch {
                         writeError = error
                     }
                 }
                 return coordError ?? writeError
-            }
-        }
-
-        let initialExists: Bool
-        if let knownExists {
-            initialExists = knownExists
-        } else {
-            initialExists = await BlockingIOExecutor.run(qos: .userInitiated) {
-                FileManager.default.fileExists(atPath: url.path)
             }
         }
 

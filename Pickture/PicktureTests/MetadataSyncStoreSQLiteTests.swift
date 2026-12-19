@@ -11,6 +11,37 @@ struct MetadataSyncStoreSQLiteTests {
         return dir
     }
 
+    @Test("Delayed hydration cannot replace unsynced edits or their common ancestor")
+    func preserveUnsyncedBaseOnLateRead() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = MetadataSyncStore(storeDirectoryURL: root)
+        let base = BaseSnapshot(metadata: CurationMetadata(starRating: 1), fileDigest: "initial")
+        let local = CurationMetadata(starRating: 5)
+        let disk = BaseSnapshot(metadata: CurationMetadata(starRating: 2), fileDigest: "external")
+        for state in [SyncState.pendingWrite, .syncError, .conflicted] {
+            let id = state.rawValue
+            await store.stagePendingWrite(local, baseSnapshot: base, for: id)
+            if state == .conflicted {
+                let conflict = MetadataConflict(itemID: id, base: base.metadata, local: local, remote: disk.metadata)
+                await store.recordConflict(conflict, for: id)
+            } else if state == .syncError {
+                await store.updateSyncState(.syncError, for: id)
+            }
+            await store.recordBaseSnapshot(disk, for: id)
+            #expect(await store.record(for: id)?.baseSnapshot == base)
+            await store.recordBaseSnapshotBatch([(id, disk, nil)])
+            #expect(await store.record(for: id)?.baseSnapshot == base)
+        }
+        let reopened = MetadataSyncStore(storeDirectoryURL: root)
+        for state in [SyncState.pendingWrite, .syncError, .conflicted] {
+            let record = try #require(await reopened.record(for: state.rawValue))
+            #expect(record.syncState == state)
+            #expect(record.baseSnapshot == base)
+            #expect(record.metadata == local)
+        }
+    }
+
     @Test("SQLite point persistence and legacy sync-journal.json cleanup on initialization")
     func sqlitePointPersistenceAndLegacyCleanup() async throws {
         let root = try makeTemporaryDirectory()
