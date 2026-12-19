@@ -448,6 +448,20 @@ struct SMBIOPerformanceRegressionTests {
         let previewResult = try #require(await RAWPreviewExtractor.extractEmbeddedPreview(from: nefURL, maxPixelSize: 2048))
         #expect(abs(previewResult.cgImage.aspectRatio - 2.0) < 0.05)
         #expect(max(previewResult.cgImage.width, previewResult.cgImage.height) == 2048)
+
+        // A metadata-heavy thumbnail can outweigh a higher-resolution JPEG.
+        // Put the latter inside the upfront buffer and pad the thumbnail.
+        let bufferedOffset = 70_000
+        let paddedLength = largeJPEG.count + 1
+        try #require(Int(smallOffset) + paddedLength < bufferedOffset)
+        try #require(bufferedOffset + largeJPEG.count <= RAWPreviewExtractor.tiffInitialBufferSize)
+        writeUInt32LE(UInt32(paddedLength), to: &data, at: 30)
+        writeUInt32LE(UInt32(bufferedOffset), to: &data, at: 138)
+        data.replaceSubrange(bufferedOffset..<(bufferedOffset + largeJPEG.count), with: largeJPEG)
+        let arw = root.appendingPathComponent("padded.arw")
+        try data.write(to: arw)
+        let preview = try #require(await RAWPreviewExtractor.extractEmbeddedPreview(from: arw, maxPixelSize: 2048))
+        #expect(preview.cgImage.width == 2048)
     }
 
     private func makeRAF(embedding jpeg: Data) -> Data {

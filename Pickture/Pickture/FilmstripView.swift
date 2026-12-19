@@ -1283,6 +1283,8 @@ struct FilmstripImageCanvasView: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    @Environment(\.displayScale) private var displayScale
+    private var zoomPreferences = FilmstripZoomPreferences()
     @State private var previewImage: CGImage?
     @State private var zoomScale: CGFloat
     @State private var pinch: FilmstripPinch?
@@ -1307,45 +1309,24 @@ struct FilmstripImageCanvasView: View {
         }
     }
 
-    private var effectiveScale: CGFloat {
-        pinch?.scale(from: zoomScale) ?? zoomScale
-    }
-
-    private var displayedImage: CGImage? {
+    private var decodedImage: CGImage? {
         if (session.previewSource == .preferRAW || !item.isMediaPair),
            session.isFullRAWLoaded(for: item),
            let fullRaw = session.inMemoryFullRAWImage(for: item) {
             return fullRaw
         }
-        return previewImage
-            ?? session.inMemoryPreviewImage(for: item)
-            ?? session.inMemoryThumbnailImage(for: item, maxPixelSize: 360)
+        return previewImage ?? session.inMemoryPreviewImage(for: item)
     }
 
-    private func currentImageSize(in containerSize: CGSize, image: CGImage? = nil) -> CGSize {
-        if let cgImage = image ?? displayedImage {
-            return CGSize(width: cgImage.width, height: cgImage.height)
+    private func imageSize(for image: CGImage?) -> CGSize {
+        if let image {
+            return CGSize(width: image.width, height: image.height)
         }
         let ratio = session.thumbnailAspectRatio(for: item)
         return CGSize(width: max(1.0, ratio * 1000), height: 1000)
     }
 
-    private func activePanOffset(in containerSize: CGSize, image: CGImage? = nil) -> CGSize {
-        if panOffset != .zero || dragOffset != .zero {
-            return CGSize(width: panOffset.width + dragOffset.width, height: panOffset.height + dragOffset.height)
-        }
-        if let lock = session.zoomLockState, lock.scale > 1.0 {
-            return CullingLayoutCalculator.calculatePanOffset(
-                forNormalizedAnchor: lock.normalizedAnchor,
-                containerSize: containerSize,
-                imageSize: currentImageSize(in: containerSize, image: image),
-                scale: lock.scale
-            )
-        }
-        return .zero
-    }
-
-    private func handleDoubleTap(at location: CGPoint, in containerSize: CGSize) {
+    private func handleDoubleTap(at location: CGPoint, zoom: FilmstripZoom) {
         if zoomScale > 1.0 {
             let resetZoom = {
                 zoomScale = 1.0
@@ -1361,19 +1342,14 @@ struct FilmstripImageCanvasView: View {
             }
             session.clearZoomLock()
         } else {
-            let imgSize = currentImageSize(in: containerSize)
+            let newScale = zoom.doubleTap
+            guard newScale > 1 else { return }
             let anchor = CullingLayoutCalculator.normalizedAnchor(
                 forTapLocation: location,
-                inContainerSize: containerSize,
-                imageSize: imgSize
+                inContainerSize: zoom.containerSize,
+                imageSize: zoom.imageSize
             )
-            let newScale: CGFloat = 2.0
-            let newOffset = CullingLayoutCalculator.calculatePanOffset(
-                forNormalizedAnchor: anchor,
-                containerSize: containerSize,
-                imageSize: imgSize,
-                scale: newScale
-            )
+            let newOffset = zoom.panOffset(for: anchor, at: newScale)
             let applyZoom = {
                 zoomScale = newScale
                 panOffset = newOffset
@@ -1390,40 +1366,48 @@ struct FilmstripImageCanvasView: View {
         }
     }
 
-    private func updatePanOffsetForDecodedImage(_ image: CGImage, in containerSize: CGSize) {
-        if let lock = session.zoomLockState, lock.scale > 1.0 {
-            let imgSize = CGSize(width: image.width, height: image.height)
-            panOffset = CullingLayoutCalculator.calculatePanOffset(
-                forNormalizedAnchor: lock.normalizedAnchor,
-                containerSize: containerSize,
-                imageSize: imgSize,
-                scale: lock.scale
-            )
-        }
-    }
-
     var body: some View {
         GeometryReader { geo in
+            let decoded = decodedImage
+            let resolvedImage = decoded ?? session.inMemoryThumbnailImage(for: item, maxPixelSize: 360)
+            let imageSize = imageSize(for: resolvedImage)
+            let zoom = FilmstripZoom(
+                imageSize: imageSize, containerSize: geo.size, displayScale: displayScale, isPlaceholder: decoded == nil
+            )
+            let effectiveScale = pinch?.scale(from: zoomScale, maximum: zoom.maximum, elastic: true) ?? zoomScale
             let isSwipeCullingActive = session.isSwipeModeEnabled && effectiveScale <= 1.0
             let isSwipeNavActive = !session.isSwipeModeEnabled && effectiveScale <= 1.0
-            let resolvedImage = displayedImage
-            let basePan = activePanOffset(in: geo.size, image: resolvedImage)
+            let basePan = CGSize(
+                width: panOffset.width + dragOffset.width,
+                height: panOffset.height + dragOffset.height
+            )
             let currentPan = pinch?.panOffset(
-                from: basePan, scale: zoomScale, containerSize: geo.size,
-                imageSize: currentImageSize(in: geo.size, image: resolvedImage)
+                from: basePan, scale: zoomScale, to: effectiveScale, containerSize: geo.size, imageSize: imageSize
             ) ?? basePan
             let tiltAngle: Angle = (isSwipeCullingActive && !reduceMotion)
                 ? Angle.degrees(Double(min(12.0, max(-12.0, swipeTranslation / 25.0))))
                 : .zero
 
-            previewContent(containerSize: geo.size, resolvedImage: resolvedImage, currentPan: currentPan, tiltAngle: tiltAngle, isSwipeOffsetActive: isSwipeCullingActive || isSwipeNavActive)
+            previewContent(effectiveScale: effectiveScale, resolvedImage: resolvedImage, currentPan: currentPan, tiltAngle: tiltAngle, isSwipeOffsetActive: isSwipeCullingActive || isSwipeNavActive)
+                .overlay(alignment: .topTrailing) {
+                    if zoomPreferences.showZoom && resolvedImage != nil {
+                        Text("\(zoom.percent(at: effectiveScale))%")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(.black.opacity(0.65), in: Capsule())
+                            .padding(12)
+                            .allowsHitTesting(false)
+                    }
+                }
                 .gesture(
                     SpatialTapGesture(count: 2)
                         .exclusively(before: TapGesture())
                         .onEnded { event in
                             switch event {
                             case .first(let tap):
-                                handleDoubleTap(at: tap.location, in: geo.size)
+                                handleDoubleTap(at: tap.location, zoom: zoom)
                             case .second:
                                 session.isPhotoFocusModeEnabled = false
                             }
@@ -1440,8 +1424,8 @@ struct FilmstripImageCanvasView: View {
                         swipeTranslation: $swipeTranslation,
                         pinch: $pinch,
                         onZoomPanChanged: { dragOffset = $0 },
-                        onZoomPanEnded: { handleZoomPanEnded($0, in: geo.size) },
-                        onPinchZoomEnded: { handlePinchZoomEnded($0, initialPan: basePan, in: geo.size) }
+                        onZoomPanEnded: { handleZoomPanEnded($0, zoom: zoom) },
+                        onPinchZoomEnded: { handlePinchZoomEnded($0, initialPan: basePan, zoom: zoom) }
                     )
                 )
                 .modifier(
@@ -1449,14 +1433,22 @@ struct FilmstripImageCanvasView: View {
                         item: item,
                         session: session,
                         effectiveScale: effectiveScale,
+                        zoomPercent: zoom.percent(at: effectiveScale),
                         onToggleZoom: {
-                            handleDoubleTap(at: CGPoint(x: geo.size.width / 2, y: geo.size.height / 2), in: geo.size)
+                            handleDoubleTap(at: CGPoint(x: geo.size.width / 2, y: geo.size.height / 2), zoom: zoom)
                         }
                     )
                 )
                 .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.6), trigger: zoomScale > 1.0)
-                .onChange(of: geo.size) { _, size in
-                    if let resolvedImage { updatePanOffsetForDecodedImage(resolvedImage, in: size) }
+                .onChange(of: zoom, initial: true) { _, geometry in
+                    guard let lock = session.zoomLockState, geometry.containerSize.width > 0,
+                          geometry.containerSize.height > 0 else { return }
+                    // Temporary thumbnails must not shrink an inherited zoom.
+                    // Reproject the focus even when Full RAW increases resolution.
+                    if !geometry.isPlaceholder {
+                        zoomScale = min(zoomScale, geometry.maximum)
+                    }
+                    panOffset = geometry.panOffset(for: lock.normalizedAnchor, at: zoomScale)
                 }
                 .onChange(of: session.zoomLockState) { _, newValue in
                     if newValue == nil && (zoomScale > 1.0 || panOffset != .zero || dragOffset != .zero) {
@@ -1476,7 +1468,6 @@ struct FilmstripImageCanvasView: View {
                 }
                 .onAppear {
                     isCanvasVisible = true
-                    restoreInitialZoomLockPan(in: geo.size)
                 }
                 .onDisappear {
                     isCanvasVisible = false
@@ -1492,14 +1483,14 @@ struct FilmstripImageCanvasView: View {
                     )
                 )
                 .task(id: "\(item.id)-\(session.previewSource.rawValue)-\(session.cacheGeneration)-\(memoryPurgeGeneration)") {
-                    await loadPreviewTask(in: geo.size)
+                    await loadPreviewTask()
                 }
         }
     }
 
     @ViewBuilder
     private func previewContent(
-        containerSize: CGSize,
+        effectiveScale: CGFloat,
         resolvedImage: CGImage?,
         currentPan: CGSize,
         tiltAngle: Angle,
@@ -1552,30 +1543,18 @@ struct FilmstripImageCanvasView: View {
     }
     #endif
 
-    private func handleZoomPanEnded(_ translation: CGSize, in containerSize: CGSize) {
-        let imgSize = currentImageSize(in: containerSize)
-        let basePan: CGSize
-        if panOffset != .zero {
-            basePan = panOffset
-        } else if let lock = session.zoomLockState, lock.scale > 1.0 {
-            basePan = CullingLayoutCalculator.calculatePanOffset(
-                forNormalizedAnchor: lock.normalizedAnchor,
-                containerSize: containerSize,
-                imageSize: imgSize,
-                scale: lock.scale
-            )
-        } else {
-            basePan = .zero
-        }
+    private func handleZoomPanEnded(_ translation: CGSize, zoom: FilmstripZoom) {
+        let containerSize = zoom.containerSize
+        let imgSize = zoom.imageSize
         let newOffset = CGSize(
-            width: basePan.width + translation.width,
-            height: basePan.height + translation.height
+            width: panOffset.width + translation.width,
+            height: panOffset.height + translation.height
         )
         panOffset = CullingLayoutCalculator.clampPanOffset(
             newOffset,
             containerSize: containerSize,
             imageSize: imgSize,
-            scale: effectiveScale
+            scale: zoomScale
         )
         dragOffset = .zero
 
@@ -1583,18 +1562,19 @@ struct FilmstripImageCanvasView: View {
             forPanOffset: panOffset,
             containerSize: containerSize,
             imageSize: imgSize,
-            scale: effectiveScale
+            scale: zoomScale
         )
-        session.setZoomLock(scale: effectiveScale, normalizedAnchor: anchor)
+        session.setZoomLock(scale: zoomScale, normalizedAnchor: anchor)
     }
 
-    private func handlePinchZoomEnded(_ value: FilmstripPinch, initialPan: CGSize, in containerSize: CGSize) {
-        let targetScale = max(1, value.scale(from: zoomScale))
-        let imageSize = currentImageSize(in: containerSize)
+    private func handlePinchZoomEnded(_ value: FilmstripPinch, initialPan: CGSize, zoom: FilmstripZoom) {
+        let containerSize = zoom.containerSize
+        let imageSize = zoom.imageSize
+        let targetScale = max(1, value.scale(from: zoomScale, maximum: zoom.maximum))
         let targetPan = value.panOffset(
-            from: initialPan, scale: zoomScale, containerSize: containerSize, imageSize: imageSize
+            from: initialPan, scale: zoomScale, to: targetScale, containerSize: containerSize, imageSize: imageSize
         )
-        let bounce = !reduceMotion && effectiveScale < 1
+        let bounce = !reduceMotion && value.scale(from: zoomScale, maximum: zoom.maximum, elastic: true) != targetScale
         withAnimation(bounce ? .spring(response: 0.3, dampingFraction: 0.8) : nil) {
             zoomScale = targetScale
             panOffset = targetPan
@@ -1611,21 +1591,9 @@ struct FilmstripImageCanvasView: View {
         }
     }
 
-    private func restoreInitialZoomLockPan(in containerSize: CGSize) {
-        if let lock = session.zoomLockState, lock.scale > 1.0, panOffset == .zero {
-            panOffset = CullingLayoutCalculator.calculatePanOffset(
-                forNormalizedAnchor: lock.normalizedAnchor,
-                containerSize: containerSize,
-                imageSize: currentImageSize(in: containerSize),
-                scale: lock.scale
-            )
-        }
-    }
-
-    private func loadPreviewTask(in containerSize: CGSize) async {
+    private func loadPreviewTask() async {
         if let inMemory = session.inMemoryPreviewImage(for: item) {
             previewImage = inMemory
-            updatePanOffsetForDecodedImage(inMemory, in: containerSize)
             return
         }
         previewImage = nil
@@ -1634,9 +1602,6 @@ struct FilmstripImageCanvasView: View {
         let decoded = await session.loadPreviewImage(for: item)
         if !Task.isCancelled {
             previewImage = decoded
-            if let decoded {
-                updatePanOffsetForDecodedImage(decoded, in: containerSize)
-            }
         }
     }
 }
@@ -1645,6 +1610,7 @@ private struct FilmstripImageAccessibilityModifier: ViewModifier {
     let item: MediaItem
     let session: CullingSession
     let effectiveScale: CGFloat
+    let zoomPercent: Int
     let onToggleZoom: () -> Void
 
     func body(content: Content) -> some View {
@@ -1656,7 +1622,7 @@ private struct FilmstripImageAccessibilityModifier: ViewModifier {
         content
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("\(item.displayFileName), \(repTitle)")
-            .accessibilityValue("Zoom \(Int((effectiveScale * 100).rounded())) percent, \(curationSummary)")
+            .accessibilityValue("Zoom \(zoomPercent) percent, \(curationSummary)")
             .accessibilityHint(
                 session.isSwipeModeEnabled
                     ? "Swipe left or right to curate, double-tap to zoom, or pinch to return to grid"
