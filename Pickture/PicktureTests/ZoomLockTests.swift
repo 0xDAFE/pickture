@@ -125,6 +125,20 @@ struct ZoomLockTests {
         #expect(pan == CGSize(width: 230, height: -30))
     }
 
+    @Test("A drag that becomes a pinch only contributes movement after the second finger joins")
+    func pinchAfterDrag() {
+        let focus = CGPoint(x: 120, y: 220)
+        var pinch = FilmstripPinch(start: focus, location: focus, magnification: 1.5)
+        let alreadyPanned = CGSize(width: 30, height: -20)
+        pinch.followDrag(alreadyPanned, from: alreadyPanned)
+        #expect(pinch.location == focus)
+        pinch.followDrag(CGSize(width: 40, height: -25), from: alreadyPanned)
+        #expect(pinch.location == CGPoint(x: 130, y: 215))
+        let size = CGSize(width: 360, height: 600)
+        let offset = pinch.panOffset(from: alreadyPanned, scale: 2, containerSize: size, imageSize: size)
+        #expect(offset == CGSize(width: 85, height: 5))
+    }
+
     @Test("Pinch clamps to the image edges, centers letterboxed axes and resets at fit")
     func pinchBounds() {
         let size = CGSize(width: 360, height: 600)

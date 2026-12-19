@@ -3,7 +3,16 @@ import CoreGraphics
 nonisolated struct FilmstripPinch: Equatable {
     let start: CGPoint
     var location: CGPoint
-    let magnification: CGFloat
+    var magnification: CGFloat
+
+    // On iOS 17 only the drag translation is available. Exclude any pan
+    // already applied before the second finger joined.
+    mutating func followDrag(_ translation: CGSize, from initialTranslation: CGSize) {
+        location = CGPoint(
+            x: start.x + translation.width - initialTranslation.width,
+            y: start.y + translation.height - initialTranslation.height
+        )
+    }
 
     func scale(from initialScale: CGFloat) -> CGFloat {
         let minimum: CGFloat = initialScale > 1 ? 1 : 0.75
