@@ -3,26 +3,17 @@ import SwiftUI
 struct FilterCriteriaBarView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @ScaledMetric(relativeTo: .caption) private var rowSpacing: CGFloat = 6
     let session: CullingSession
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                ViewThatFits(in: .horizontal) {
-                    fullBarContent
-                    mediumBarContent
-                    compactBarContent
-                    ScrollView(.horizontal) {
-                        compactBarContent
-                    }
-                    .scrollIndicators(.hidden)
-                }
+            ViewThatFits(in: .horizontal) {
+                filterRow(searchWidth: 160) { fullBarContent }
+                filterRow(searchWidth: 130) { mediumBarContent }
+                filterRow(searchWidth: compactSearchWidth) { compactBarContent }
 
-                Spacer(minLength: 4)
-
-                MetadataIndexingIndicatorView(session: session)
-
-                sortMenu
+                stackedBarContent
             }
             .accessibilityElement(children: .contain)
             .accessibilityLabel("Filter and Sort Controls")
@@ -36,10 +27,53 @@ struct FilterCriteriaBarView: View {
 
     // MARK: - Layout Tiers
 
+    private var compactSearchWidth: CGFloat {
+        #if os(macOS)
+        130
+        #else
+        horizontalSizeClass == .compact ? 96 : 160
+        #endif
+    }
+
+    private var stackedBarContent: some View {
+        VStack(spacing: rowSpacing) {
+            FilterSearchFieldView(session: session)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    compactBarContent
+                    Spacer(minLength: 0)
+                    sortMenu
+                }
+                VStack(spacing: rowSpacing) {
+                    allFiltersMenu
+                    if session.filterCriteria.isActive {
+                        resetButton(showCount: false)
+                    }
+                    sortMenu
+                }
+            }
+            MetadataIndexingIndicatorView(session: session)
+        }
+    }
+
+    private func filterRow<Controls: View>(
+        searchWidth: CGFloat,
+        @ViewBuilder controls: () -> Controls
+    ) -> some View {
+        HStack(spacing: 8) {
+            FilterSearchFieldView(session: session)
+                .frame(width: searchWidth)
+            controls()
+                .fixedSize()
+                .frame(maxWidth: .infinity, alignment: .leading)
+            MetadataIndexingIndicatorView(session: session)
+            sortMenu
+                .fixedSize()
+        }
+    }
+
     private var fullBarContent: some View {
         HStack(spacing: 8) {
-            FilterSearchFieldView(session: session, idealWidth: 160)
-
             Divider()
                 .frame(height: 18)
 
@@ -53,15 +87,13 @@ struct FilterCriteriaBarView: View {
             if session.filterCriteria.isActive {
                 Divider()
                     .frame(height: 18)
-                activeBadgeAndResetButton
+                resetButton(showCount: true)
             }
         }
     }
 
     private var mediumBarContent: some View {
         HStack(spacing: 8) {
-            FilterSearchFieldView(session: session, idealWidth: 130)
-
             Divider()
                 .frame(height: 18)
 
@@ -72,24 +104,17 @@ struct FilterCriteriaBarView: View {
             if session.filterCriteria.isActive {
                 Divider()
                     .frame(height: 18)
-                activeBadgeAndResetButton
+                resetButton(showCount: true)
             }
         }
     }
 
     private var compactBarContent: some View {
         HStack(spacing: 8) {
-            FilterSearchFieldView(session: session, idealWidth: 110)
-
-            Divider()
-                .frame(height: 18)
-
             allFiltersMenu
 
             if session.filterCriteria.isActive {
-                Divider()
-                    .frame(height: 18)
-                activeBadgeAndResetButton
+                resetButton(showCount: false)
             }
         }
     }
@@ -206,7 +231,7 @@ struct FilterCriteriaBarView: View {
 
         if isActive {
             Section {
-                Button(role: .destructive) {
+                Button {
                     session.filterCriteria.starRatingFilter = nil
                     session.filterCriteria.pickFlags.removeAll()
                 } label: {
@@ -287,7 +312,7 @@ struct FilterCriteriaBarView: View {
 
         if isActive {
             Section {
-                Button(role: .destructive) {
+                Button {
                     session.filterCriteria.colorLabels.removeAll()
                 } label: {
                     Label("Clear Color Labels", systemImage: "xmark")
@@ -349,7 +374,7 @@ struct FilterCriteriaBarView: View {
 
         if isActive {
             Section {
-                Button(role: .destructive) {
+                Button {
                     session.filterCriteria.mediaTypes.removeAll()
                 } label: {
                     Label("Clear Media Type Filters", systemImage: "xmark")
@@ -411,7 +436,7 @@ struct FilterCriteriaBarView: View {
 
         if isActive {
             Section {
-                Button(role: .destructive) {
+                Button {
                     session.filterCriteria.syncStates.removeAll()
                 } label: {
                     Label("Clear Sync Status Filters", systemImage: "xmark")
@@ -457,7 +482,7 @@ struct FilterCriteriaBarView: View {
 
             if isActive {
                 Divider()
-                Button(role: .destructive) {
+                Button {
                     session.filterCriteria.cameraModels.removeAll()
                     session.filterCriteria.lensModels.removeAll()
                     session.filterCriteria.mediaTypes.removeAll()
@@ -524,7 +549,7 @@ struct FilterCriteriaBarView: View {
 
             if isActive {
                 Divider()
-                Button(role: .destructive) {
+                Button {
                     session.resetFilters()
                 } label: {
                     Label("Reset All Filters", systemImage: "xmark")
@@ -544,40 +569,28 @@ struct FilterCriteriaBarView: View {
         .accessibilityHint("Opens all filter options")
     }
 
-    // MARK: - Active Badge & Reset Button
+    // MARK: - Reset Filters
 
-    private var activeBadgeAndResetButton: some View {
+    private func resetButton(showCount: Bool) -> some View {
         let count = session.filterCriteria.activeFilterCount
-        return Button {
-            session.resetFilters()
-        } label: {
-            HStack(spacing: 6) {
-                Text("\(count)")
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Circle().fill(Color.accentColor))
-
-                HStack(spacing: 3) {
-                    Image(systemName: "xmark.circle.fill")
-                        .accessibilityHidden(true)
-                    Text("Reset Filters")
-                }
+        let title: LocalizedStringKey = showCount ? "Reset (\(count))" : "Reset"
+        return Button(action: session.resetFilters) {
+            Text(title)
                 .font(.caption.weight(.medium))
-                .foregroundStyle(Color.accentColor)
-            }
-            #if os(iOS)
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
-            #endif
+                .lineLimit(1)
+                #if os(iOS)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+                #endif
         }
+        #if os(macOS)
         .buttonStyle(.bordered)
-        .buttonBorderShape(.capsule)
-        .tint(.accentColor)
         .controlSize(.small)
-        .accessibilityLabel("\(count) active \(count == 1 ? "filter" : "filters"), Reset Filters")
-        .accessibilityHint("Clears all active filters")
+        #else
+        .buttonStyle(.borderless)
+        #endif
+        .accessibilityLabel("Reset Filters")
+        .accessibilityValue("\(count) active")
         .help("Clear all active filters")
     }
 
@@ -618,7 +631,7 @@ struct FilterCriteriaBarView: View {
             }
         } label: {
             FilterPillLabel(
-                systemImage: "arrow.up.arrow.down",
+                systemImage: horizontalSizeClass == .compact ? nil : "arrow.up.arrow.down",
                 iconColor: .secondary,
                 title: horizontalSizeClass == .compact
                     ? compactSortTitle
@@ -635,7 +648,7 @@ struct FilterCriteriaBarView: View {
 }
 
 private struct FilterPillLabel: View {
-    let systemImage: String
+    let systemImage: String?
     let iconColor: Color
     let title: String
     let isActive: Bool
@@ -643,9 +656,11 @@ private struct FilterPillLabel: View {
 
     var body: some View {
         HStack(spacing: 4) {
-            Image(systemName: systemImage)
-                .foregroundStyle(iconColor)
-                .accessibilityHidden(true)
+            if let systemImage {
+                Image(systemName: systemImage)
+                    .foregroundStyle(iconColor)
+                    .accessibilityHidden(true)
+            }
             Text(title)
                 .font(.caption.weight(isActive ? .semibold : .regular))
                 .foregroundStyle(isActive ? activeTextColor : Color.primary)
@@ -744,7 +759,7 @@ private struct CameraModelFilterMenuContent: View {
 
         if isActive {
             Section {
-                Button(role: .destructive) {
+                Button {
                     session.filterCriteria.cameraModels.removeAll()
                 } label: {
                     Label("Clear Camera Filters", systemImage: "xmark")
@@ -816,7 +831,7 @@ private struct LensModelFilterMenuContent: View {
 
         if isActive {
             Section {
-                Button(role: .destructive) {
+                Button {
                     session.filterCriteria.lensModels.removeAll()
                 } label: {
                     Label("Clear Lens Filters", systemImage: "xmark")
@@ -828,7 +843,6 @@ private struct LensModelFilterMenuContent: View {
 
 private struct FilterSearchFieldView: View {
     let session: CullingSession
-    let idealWidth: CGFloat
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @FocusState private var isSearchFocused: Bool
@@ -861,7 +875,10 @@ private struct FilterSearchFieldView: View {
                     draftQuery = session.filterCriteria.searchQuery
                 }
                 .onDisappear {
-                    if session.currentFolderURL != nil, draftQuery != session.filterCriteria.searchQuery {
+                    // A reset can switch layout tiers before the old field observes the cleared query.
+                    if debounceTask != nil,
+                       session.currentFolderURL != nil,
+                       draftQuery != session.filterCriteria.searchQuery {
                         commitSearchQuery(draftQuery)
                     } else {
                         debounceTask?.cancel()
@@ -909,7 +926,19 @@ private struct FilterSearchFieldView: View {
                     commitSearchQuery(draftQuery)
                     isSearchFocused = false
                 }
-
+        }
+        .padding(.leading, 8)
+        .padding(.trailing, draftQuery.isEmpty ? 8 : 32)
+        .padding(.vertical, 5)
+        .frame(maxWidth: .infinity)
+        .background(
+            RoundedRectangle(cornerRadius: 6)
+                .fill(Color.secondary.opacity(0.12))
+        )
+        #if os(iOS)
+        .frame(minHeight: 44)
+        #endif
+        .overlay(alignment: .trailing) {
             if !draftQuery.isEmpty {
                 Button {
                     draftQuery = ""
@@ -921,26 +950,14 @@ private struct FilterSearchFieldView: View {
                         #if os(iOS)
                         .frame(minWidth: 44, minHeight: 44)
                         .contentShape(Rectangle())
+                        #else
+                        .padding(.horizontal, 8)
                         #endif
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Clear filename filter")
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
-        .frame(
-            minWidth: horizontalSizeClass == .compact ? 72 : 80,
-            idealWidth: idealWidth,
-            maxWidth: idealWidth + 40
-        )
-        .background(
-            RoundedRectangle(cornerRadius: 6)
-                .fill(Color.secondary.opacity(0.12))
-        )
-        #if os(iOS)
-        .frame(minHeight: 44)
-        #endif
     }
 }
 
@@ -968,3 +985,33 @@ private struct MetadataIndexingIndicatorView: View {
         }
     }
 }
+
+#if DEBUG
+#Preview("Filter Bar", traits: .sizeThatFitsLayout) {
+    let active: CullingSession = {
+        let session = CullingSession(storageRootURL: .temporaryDirectory)
+        session.filterCriteria = FilterCriteria(starRatingFilter: .minimum(3), cameraModels: ["X-T5"])
+        return session
+    }()
+    let searched: CullingSession = {
+        let session = CullingSession(storageRootURL: .temporaryDirectory)
+        session.filterCriteria = FilterCriteria(searchQuery: "DSC_124", cameraModels: ["X-T5"])
+        return session
+    }()
+    VStack(spacing: 12) {
+        #if os(macOS)
+        FilterCriteriaBarView(session: active).frame(width: 1160)
+        FilterCriteriaBarView(session: searched).frame(width: 780)
+        FilterCriteriaBarView(session: active).frame(width: 510)
+        #else
+        FilterCriteriaBarView(session: CullingSession(storageRootURL: .temporaryDirectory))
+        FilterCriteriaBarView(session: active)
+        FilterCriteriaBarView(session: searched)
+        FilterCriteriaBarView(session: active).dynamicTypeSize(.xxLarge)
+        #endif
+    }
+    #if os(iOS)
+    .frame(width: 390)
+    #endif
+}
+#endif
