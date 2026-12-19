@@ -422,6 +422,63 @@ struct MetadataSyncEngineTests {
         #expect(engine.curationMetadata(for: items[2]) == local)
     }
 
+    @Test("Choosing a deleted disk rating preserves a separate local flag")
+    func deletionDuringMixedConflict() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let item = try createTestItem(in: root, fileName: "deleted.jpg")
+        let url = root.appendingPathComponent("deleted.xmp")
+        let engine = MetadataSyncEngine(storeDirectoryURL: root.appendingPathComponent("store"))
+        engine.isSyncSuspended = true
+        try SidecarCodec.update(xmlData: nil, with: CurationMetadata(starRating: 1)).write(to: url)
+        engine.initializeMetadata(for: [item])
+        await engine.waitForBackgroundHydration()
+        engine.stagePendingMetadata(CurationMetadata(starRating: 5, pickFlag: .picked), for: item)
+        try SidecarCodec.update(xmlData: nil, with: CurationMetadata(starRating: 2, colorLabel: .blue)).write(to: url)
+        await engine.flushPendingWrites()
+        try #require(engine.syncState(for: item) == .conflicted)
+        try FileManager.default.removeItem(at: url)
+
+        try await engine.resolveConflict(for: item, strategy: .useRemote)
+        let expected = CurationMetadata(pickFlag: .picked)
+        #expect(engine.curationMetadata(for: item) == expected)
+        #expect(try SidecarCodec.parse(data: Data(contentsOf: url)).curation == expected)
+        #expect(await engine.syncStore.record(for: item.id)?.baseSnapshot?.metadata == expected)
+    }
+
+    @Test("A stale listing cannot hide an extension sidecar when the primary is gone",
+          arguments: [false, true])
+    func extensionSidecarAfterDiscovery(wasListed: Bool) async throws {
+        let root = try makeTemporaryDirectory()
+        defer {
+            DirectoryListingCache.shared.clear(for: root)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let item = try createTestItem(in: root, fileName: "alternate.jpg")
+        let primary = root.appendingPathComponent("alternate.xmp")
+        let alternate = root.appendingPathComponent("alternate.jpg.xmp")
+        let base = CurationMetadata(starRating: 1)
+        let bytes = try SidecarCodec.update(xmlData: nil, with: base)
+        try bytes.write(to: primary)
+        if wasListed { try bytes.write(to: alternate) }
+        DirectoryListingCache.shared.setContents(try FileManager.default.contentsOfDirectory(
+            at: root, includingPropertiesForKeys: nil
+        ), for: root)
+        let engine = MetadataSyncEngine(storeDirectoryURL: root.appendingPathComponent("store"))
+        engine.isSyncSuspended = true
+        engine.initializeMetadata(for: [item])
+        await engine.waitForBackgroundHydration()
+        engine.stagePendingMetadata(CurationMetadata(starRating: 5), for: item)
+        try FileManager.default.removeItem(at: primary)
+        let remote = try SidecarCodec.update(xmlData: nil, with: CurationMetadata(starRating: 3))
+        try remote.write(to: alternate)
+
+        await engine.flushPendingWrites()
+        #expect(engine.conflict(for: item)?.remote.starRating == 3)
+        #expect(try Data(contentsOf: alternate) == remote)
+        #expect(!FileManager.default.fileExists(atPath: primary.path))
+    }
+
     @Test("A new sidecar can conflict even when the folder listing predates it")
     func newRemoteAfterDiscovery() async throws {
         let root = try makeTemporaryDirectory()
@@ -604,6 +661,16 @@ struct MetadataSyncEngineTests {
             #expect(conflict.local.starRating == 5)
             #expect(conflict.remote.starRating == 4)
             #expect(await engine.syncStore.record(for: item.id)?.conflict == conflict)
+            #expect(try SidecarCodec.parse(data: Data(contentsOf: url)).curation == conflict.remote)
+
+            // A subsequent edit to another field must not accept the local rating.
+            var edited = conflict.local
+            edited.pickFlag = .picked
+            engine.stagePendingMetadata(edited, for: item)
+            await engine.flushPendingWrites()
+            await engine.waitForPendingStoreWrites()
+            #expect(engine.conflict(for: item)?.starRatingDiff == conflict.starRatingDiff)
+            #expect(await engine.syncStore.record(for: item.id)?.conflict?.local == edited)
             #expect(try SidecarCodec.parse(data: Data(contentsOf: url)).curation == conflict.remote)
             return
         }

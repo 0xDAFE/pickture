@@ -169,9 +169,23 @@ nonisolated enum SidecarCodec {
             DirectoryListingCache.shared.insertURL(primary, for: item.directoryURL)
             return (primary, data)
         }
-        if let resolved = await resolveSidecarReadURL(for: item), resolved != primary,
+        // A cached primary may have disappeared while a Darktable sidecar
+        // survived or was created. Check each possible fallback at most once.
+        var checked: Set<URL> = [primary]
+        if let resolved = await resolveSidecarReadURL(for: item), checked.insert(resolved).inserted,
            let data = try await readIfPresent(from: resolved) {
             return (resolved, data)
+        }
+        let cache = DirectoryListingCache.shared
+        for file in associatedFiles(for: item) {
+            let name = "\(file.fileName).xmp"
+            let candidate = cache.findFile(named: name, in: item.directoryURL)
+                ?? item.directoryURL.appendingPathComponent(name)
+            let url = candidate.standardizedFileURL
+            if checked.insert(url).inserted, let data = try await readIfPresent(from: url) {
+                cache.insertURL(url, for: item.directoryURL)
+                return (url, data)
+            }
         }
         return (primary, nil)
     }
@@ -246,6 +260,9 @@ nonisolated enum SidecarCodec {
                 existingData = try await readIfPresent(from: stdURL)
             }
 
+            // Only the primary is created. A stale cached secondary target
+            // must not recreate a deleted extension sidecar.
+            if index != 0 && existingData == nil { continue }
             let updatedData = try update(xmlData: existingData, with: curation)
             if index == 0 { primaryWrittenData = updatedData }
             if updatedData == existingData { continue }

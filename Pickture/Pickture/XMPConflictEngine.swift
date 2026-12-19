@@ -86,7 +86,7 @@ nonisolated enum XMPConflictEngine {
         strategy: ConflictResolutionStrategy,
         latestRemote: CurationMetadata?
     ) throws(ReviewRequired) -> CurationMetadata {
-        let latest = latestRemote ?? conflict.local
+        let latest = latestRemote ?? (strategy == .useRemote ? CurationMetadata() : conflict.local)
         let selection: CurationMetadata
         switch strategy {
         case .useLocal: selection = conflict.local
@@ -95,35 +95,36 @@ nonisolated enum XMPConflictEngine {
         }
 
         if latestRemote != nil, latest != conflict.remote {
-            // A field already agreed on has no pending edit. Follow any later
-            // disk change to it, even if another field requires a new review.
-            func pending<T>(_ diff: FieldDiff<T>, latest: T) -> T {
-                diff.local == diff.remote && diff.local != diff.base ? latest : diff.local
+            // Keep an agreed choice through a second review. If disk now
+            // matches the old local value, compare the actual custom choice.
+            func pending<T>(_ diff: FieldDiff<T>, choice: T, latest: T) -> T {
+                if diff.isConflicted, choice == latest || diff.local == latest {
+                    return choice
+                }
+                if diff.local == diff.remote, diff.local != diff.base {
+                    return latest
+                }
+                return diff.local
             }
             let local = CurationMetadata(
-                starRating: pending(conflict.starRatingDiff, latest: latest.starRating),
-                pickFlag: pending(conflict.pickFlagDiff, latest: latest.pickFlag),
-                colorLabel: pending(conflict.colorLabelDiff, latest: latest.colorLabel)
+                starRating: pending(conflict.starRatingDiff, choice: selection.starRating, latest: latest.starRating),
+                pickFlag: pending(conflict.pickFlagDiff, choice: selection.pickFlag, latest: latest.pickFlag),
+                colorLabel: pending(conflict.colorLabelDiff, choice: selection.colorLabel, latest: latest.colorLabel)
             )
             let updated = MetadataConflict(itemID: conflict.itemID, base: conflict.base, local: local, remote: latest)
 
-            func needsReview<T>(_ shown: FieldDiff<T>, _ current: FieldDiff<T>, choice: T) -> Bool {
-                guard current.isConflicted, shown.remote != current.remote else { return false }
-                // A choice covers only fields the user actually saw disputed.
-                return !shown.isConflicted || choice != current.remote
+            func needsReview<T>(_ shown: FieldDiff<T>, _ current: FieldDiff<T>) -> Bool {
+                current.isConflicted && shown.remote != current.remote
             }
-            if needsReview(conflict.starRatingDiff, updated.starRatingDiff, choice: selection.starRating)
-                || needsReview(conflict.pickFlagDiff, updated.pickFlagDiff, choice: selection.pickFlag)
-                || needsReview(conflict.colorLabelDiff, updated.colorLabelDiff, choice: selection.colorLabel) {
+            if needsReview(conflict.starRatingDiff, updated.starRatingDiff)
+                || needsReview(conflict.pickFlagDiff, updated.pickFlagDiff)
+                || needsReview(conflict.colorLabelDiff, updated.colorLabelDiff) {
                 throw ReviewRequired(conflict: updated)
             }
         }
 
         func resolveField<T>(_ diff: FieldDiff<T>, selected: T, latest: T) -> T {
-            if diff.isConflicted {
-                if latestRemote != nil && latest == diff.local { return latest }
-                return selected
-            }
+            if diff.isConflicted { return selected }
             if diff.local == diff.remote || diff.local == diff.base { return latest }
             return diff.local
         }

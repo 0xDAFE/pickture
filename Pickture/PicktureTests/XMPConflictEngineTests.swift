@@ -8,7 +8,7 @@ struct XMPConflictEngineTests {
 
     @Test("Each combination of unchanged, unilateral, converging and conflicting fields merges independently")
     func fieldMergeMatrix() {
-        // Include clears to the default value as edits. A nil result denotes a collision.
+        // Include clears to the default value as edits. A nil result denotes a conflict.
         func cases<T>(_ original: T, _ cleared: T, _ other: T) -> [(local: T, remote: T, result: T?)] {
             [
                 (original, original, original),
@@ -54,6 +54,53 @@ struct XMPConflictEngineTests {
                 conflict: conflict, strategy: .useRemote,
                 latestRemote: CurationMetadata(starRating: 3, pickFlag: .rejected)
             )
+        }
+    }
+
+    @Test("A custom rating remains reviewable when disk changes to the old local rating")
+    func desktopMatchesOriginalLocalDuringCustomResolution() throws {
+        let conflict = MetadataConflict(
+            itemID: "photo", base: CurationMetadata(starRating: 1),
+            local: CurationMetadata(starRating: 5), remote: CurationMetadata(starRating: 2)
+        )
+        let choice = CurationMetadata(starRating: 4)
+        do {
+            _ = try XMPConflictEngine.resolvedMetadata(
+                conflict: conflict, strategy: .cherryPick(choice), latestRemote: conflict.local
+            )
+            Issue.record("Expected another review for the new disk rating")
+        } catch {
+            let updated = error.conflict
+            #expect(updated.starRatingDiff.isConflicted)
+            #expect(updated.local == choice)
+            #expect(updated.remote == conflict.local)
+            let confirmed = try XMPConflictEngine.resolvedMetadata(
+                conflict: updated, strategy: .useLocal, latestRemote: updated.remote
+            )
+            #expect(confirmed == choice)
+        }
+    }
+
+    @Test("Reviewing a newly disputed flag keeps an agreed custom rating")
+    func agreedRatingSurvivesFlagReview() throws {
+        let conflict = MetadataConflict(
+            itemID: "photo", base: CurationMetadata(starRating: 1),
+            local: CurationMetadata(starRating: 5, pickFlag: .picked), remote: CurationMetadata(starRating: 2)
+        )
+        let latest = CurationMetadata(starRating: 4, pickFlag: .rejected)
+        do {
+            _ = try XMPConflictEngine.resolvedMetadata(
+                conflict: conflict, strategy: .cherryPick(CurationMetadata(starRating: 4)), latestRemote: latest
+            )
+            Issue.record("Expected another review for the flag")
+        } catch {
+            let updated = error.conflict
+            #expect(!updated.starRatingDiff.isConflicted)
+            #expect(updated.pickFlagDiff.isConflicted)
+            let confirmed = try XMPConflictEngine.resolvedMetadata(
+                conflict: updated, strategy: .useLocal, latestRemote: latest
+            )
+            #expect(confirmed == CurationMetadata(starRating: 4, pickFlag: .picked))
         }
     }
 

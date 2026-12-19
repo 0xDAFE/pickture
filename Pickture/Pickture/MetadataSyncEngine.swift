@@ -518,6 +518,21 @@ final class MetadataSyncEngine {
     func updateCurationMetadata(_ metadata: CurationMetadata, for itemID: String) {
         let base = baseSnapshot(for: itemID)
         metadataByItemID[itemID] = metadata
+        // A separate edit is not a decision on an outstanding conflict. Its
+        // ancestor can predate the most recent successful disk write.
+        if let previous = conflictsByItemID[itemID] {
+            let updated = MetadataConflict(
+                itemID: itemID, base: previous.base, local: metadata, remote: previous.remote
+            )
+            if updated.hasConflict {
+                conflictsByItemID[itemID] = updated
+                enqueueStoreOperation { [syncStore] in
+                    await syncStore.recordConflict(updated, for: itemID, baseSnapshot: base)
+                }
+                onStateChange?()
+                return
+            }
+        }
         setSyncState(.pendingWrite, for: itemID)
         conflictsByItemID.removeValue(forKey: itemID)
         enqueueStoreOperation { [syncStore] in
@@ -809,6 +824,7 @@ final class MetadataSyncEngine {
     }
 
     func flushPendingWrite(for item: MediaItem) async throws {
+        guard syncState(for: item) != .conflicted else { return }
         let pendingCuration = curationMetadata(for: item.id)
         let base = baseSnapshot(for: item.id)
         let generation = self.sessionGeneration
@@ -852,11 +868,6 @@ final class MetadataSyncEngine {
         for item: MediaItem, conflict: MetadataConflict, strategy: ConflictResolutionStrategy
     ) async throws -> FlushOutcome {
         let (url, data) = try await SidecarCodec.readForSync(for: item)
-        // Accept a deletion when explicitly choosing disk. Local resolutions
-        // recreate the missing sidecar from the pending edits.
-        if data == nil && strategy == .useRemote {
-            return .success(BaseSnapshot(metadata: CurationMetadata(), fileDigest: ""))
-        }
         let latest = try data.map { try SidecarCodec.parse(data: $0).curation }
         let merged: CurationMetadata
         do {
@@ -866,8 +877,10 @@ final class MetadataSyncEngine {
         } catch {
             return .conflict(error.conflict)
         }
-        if strategy == .useRemote, merged == latest, let data {
-            return .success(BaseSnapshot(metadata: merged, fileDigest: SidecarCodec.computeDigest(for: data)))
+        // Accept deletion only if no independent local edits need saving.
+        if strategy == .useRemote, merged == (latest ?? CurationMetadata()) {
+            let digest = data.map { SidecarCodec.computeDigest(for: $0) } ?? ""
+            return .success(BaseSnapshot(metadata: merged, fileDigest: digest))
         }
 
         let result = try await SidecarCodec.writeWithResult(
