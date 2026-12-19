@@ -18,7 +18,8 @@ PROFILES = {
     'loopback': (0, 0), '500ms': (500, 0), '800ms': (800, 0),
     '1mbit': (0, 1_000_000), 'mixed': (650, 1_000_000), 'revisit': (500, 1_000_000),
 }
-SERVER = ['podman', 'exec', '-i', '-u', 'pickture', 'pickture-smb']
+SERVER = ['podman', 'exec', '-u', 'pickture', 'pickture-smb']
+SERVER_INPUT = ['podman', 'exec', '-i', '-u', 'pickture', 'pickture-smb']
 SIM = ['xcrun', 'simctl']
 
 
@@ -42,7 +43,7 @@ def upload(media):
     print('Temporary server directory', remote, flush=True)
     sp.run([*SERVER, 'mkdir', remote], check=True)
     try:
-        with sp.Popen([*SERVER, 'tar', '-xf', '-', '-C', remote], stdin=sp.PIPE) as proc:
+        with sp.Popen([*SERVER_INPUT, 'tar', '-xf', '-', '-C', remote], stdin=sp.PIPE) as proc:
             with tarfile.open(fileobj=proc.stdin, mode='w|', format=tarfile.USTAR_FORMAT) as archive:
                 for file in media.iterdir():
                     archive.add(file, arcname=file.name)
@@ -70,7 +71,8 @@ def mount(folder, mountpoint, profile):
                 yield
             finally:
                 flag.unlink(missing_ok=True)
-                sp.run(['umount', mountpoint], check=True)
+                if mountpoint.is_mount():
+                    sp.run(['umount', mountpoint], check=True)
         finally:
             relay.terminate()
 

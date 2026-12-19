@@ -421,6 +421,39 @@ struct MetadataSyncEngineTests {
         #expect(engine.curationMetadata(for: items[2]) == local)
     }
 
+    @Test("An unavailable folder keeps the edit pending until the media returns",
+          arguments: [false, true])
+    func missingMediaDuringFlush(emptyMountPoint: Bool) async throws {
+        let root = try makeTemporaryDirectory()
+        let manager = FileManager.default
+        defer { try? manager.removeItem(at: root) }
+        let mount = root.appendingPathComponent("photos", isDirectory: true)
+        let offline = root.appendingPathComponent("offline", isDirectory: true)
+        try manager.createDirectory(at: mount, withIntermediateDirectories: true)
+        let item = try createTestItem(in: mount, fileName: "photo.jpg")
+        let url = mount.appendingPathComponent("photo.xmp")
+        try SidecarCodec.update(xmlData: nil, with: CurationMetadata(starRating: 1)).write(to: url)
+        let engine = await hydratedEngine(for: [item], in: root)
+        let local = CurationMetadata(starRating: 1, pickFlag: .picked)
+        engine.stagePendingMetadata(local, for: item)
+        try manager.moveItem(at: mount, to: offline)
+        if emptyMountPoint { try manager.createDirectory(at: mount, withIntermediateDirectories: false) }
+
+        await engine.flushPendingWrites()
+        #expect(engine.syncState(for: item) == .syncError)
+        #expect(await engine.syncStore.record(for: item.id)?.metadata == local)
+        #expect(manager.fileExists(atPath: mount.path) == emptyMountPoint)
+        #expect(!manager.fileExists(atPath: url.path))
+
+        if emptyMountPoint { try manager.removeItem(at: mount) }
+        try manager.moveItem(at: offline, to: mount)
+        try SidecarCodec.update(xmlData: nil, with: CurationMetadata(starRating: 4)).write(to: url)
+        await engine.retryFailedWrites()
+        #expect(engine.syncState(for: item) == .synced)
+        let expected = CurationMetadata(starRating: 4, pickFlag: .picked)
+        #expect(try SidecarCodec.parse(data: Data(contentsOf: url)).curation == expected)
+    }
+
     @Test("Choosing a deleted disk rating preserves a separate local flag")
     func deletionDuringMixedConflict() async throws {
         let root = try makeTemporaryDirectory()

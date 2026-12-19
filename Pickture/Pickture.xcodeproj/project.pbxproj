@@ -28,11 +28,34 @@
 		DFC101B930691083003945DD /* Pickture.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Pickture.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		DFC101C630691085003945DD /* PicktureTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = PicktureTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		DFC101D030691085003945DD /* PicktureUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = PicktureUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		FC101A94306910850039A112 /* Pickture-SMB.xctestplan */ = {isa = PBXFileReference; lastKnownFileType = text; path = "Pickture-SMB.xctestplan"; sourceTree = "<group>"; };
+		FC101A94306910850039A113 /* PicktureSMBTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = PicktureSMBTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
+
+/* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
+		FC101A94306910850039A114 /* Exceptions for "Pickture" folder in "PicktureSMBTests" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				BlockingIOExecutor.swift,
+				CacheMemorySupport.swift,
+				DomainModels.swift,
+				ExifHeaderExtractor.swift,
+				MetadataSyncEngine.swift,
+				MetadataSyncStore.swift,
+				SidecarCodec.swift,
+				StorageVolumeProfile.swift,
+				XMPConflictEngine.swift,
+			);
+			target = FC101A94306910850039A111 /* PicktureSMBTests */;
+		};
+/* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
 		DFC101BB30691083003945DD /* Pickture */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				FC101A94306910850039A114 /* Exceptions for "Pickture" folder in "PicktureSMBTests" target */,
+			);
 			path = Pickture;
 			sourceTree = "<group>";
 		};
@@ -44,6 +67,11 @@
 		DFC101D330691085003945DD /* PicktureUITests */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
 			path = PicktureUITests;
+			sourceTree = "<group>";
+		};
+		FC101A94306910850039A115 /* PicktureSMBTests */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = PicktureSMBTests;
 			sourceTree = "<group>";
 		};
 /* End PBXFileSystemSynchronizedRootGroup section */
@@ -71,8 +99,10 @@
 			isa = PBXGroup;
 			children = (
 				DF604FE2306E638A00D3309B /* Pickture-NoUI.xctestplan */,
+				FC101A94306910850039A112 /* Pickture-SMB.xctestplan */,
 				DFC101BB30691083003945DD /* Pickture */,
 				DFC101C930691085003945DD /* PicktureTests */,
+				FC101A94306910850039A115 /* PicktureSMBTests */,
 				DFC101D330691085003945DD /* PicktureUITests */,
 				DFC101BA30691083003945DD /* Products */,
 			);
@@ -83,6 +113,7 @@
 			children = (
 				DFC101B930691083003945DD /* Pickture.app */,
 				DFC101C630691085003945DD /* PicktureTests.xctest */,
+				FC101A94306910850039A113 /* PicktureSMBTests.xctest */,
 				DFC101D030691085003945DD /* PicktureUITests.xctest */,
 			);
 			name = Products;
@@ -151,6 +182,22 @@
 			productReference = DFC101D030691085003945DD /* PicktureUITests.xctest */;
 			productType = "com.apple.product-type.bundle.ui-testing";
 		};
+		FC101A94306910850039A111 /* PicktureSMBTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = FC101A94306910850039A116 /* Build configuration list for PBXNativeTarget "PicktureSMBTests" */;
+			buildPhases = (
+				FC101A94306910850039A117 /* Sources */,
+			);
+			buildRules = (
+			);
+			fileSystemSynchronizedGroups = (
+				FC101A94306910850039A115 /* PicktureSMBTests */,
+			);
+			name = PicktureSMBTests;
+			productName = PicktureSMBTests;
+			productReference = FC101A94306910850039A113 /* PicktureSMBTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -190,6 +237,7 @@
 			targets = (
 				DFC101B830691083003945DD /* Pickture */,
 				DFC101C530691085003945DD /* PicktureTests */,
+				FC101A94306910850039A111 /* PicktureSMBTests */,
 				DFC101CF30691085003945DD /* PicktureUITests */,
 			);
 		};
@@ -225,6 +273,11 @@
 			);
 		};
 		DFC101CC30691085003945DD /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			files = (
+			);
+		};
+		FC101A94306910850039A117 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			files = (
 			);
@@ -575,6 +628,40 @@
 			};
 			name = Release;
 		};
+		FC101A94306910850039A118 /* Debug configuration for PBXNativeTarget "PicktureSMBTests" */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				PRODUCT_BUNDLE_IDENTIFIER = de.gibibyte.PicktureSMBTests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SUPPORTED_PLATFORMS = macosx;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		FC101A94306910850039A119 /* Release configuration for PBXNativeTarget "PicktureSMBTests" */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				PRODUCT_BUNDLE_IDENTIFIER = de.gibibyte.PicktureSMBTests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SUPPORTED_PLATFORMS = macosx;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -607,6 +694,14 @@
 			buildConfigurations = (
 				DFC101DF30691085003945DD /* Debug configuration for PBXNativeTarget "PicktureUITests" */,
 				DFC101E030691085003945DD /* Release configuration for PBXNativeTarget "PicktureUITests" */,
+			);
+			defaultConfigurationName = Release;
+		};
+		FC101A94306910850039A116 /* Build configuration list for PBXNativeTarget "PicktureSMBTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				FC101A94306910850039A118 /* Debug configuration for PBXNativeTarget "PicktureSMBTests" */,
+				FC101A94306910850039A119 /* Release configuration for PBXNativeTarget "PicktureSMBTests" */,
 			);
 			defaultConfigurationName = Release;
 		};

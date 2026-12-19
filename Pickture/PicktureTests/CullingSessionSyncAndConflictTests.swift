@@ -427,6 +427,7 @@ struct CullingSessionSyncAndConflictTests {
         #expect(session.syncSummaryState == .syncError)
         #expect(session.syncSummaryBadgeText == "1 Error")
         #expect(session.lastErrorMessage != nil)
+        #expect(try Data(contentsOf: xmpURL) == initialXMP)
 
         // Make sidecar writable again and retry failed writes
         try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: xmpURL.path)
