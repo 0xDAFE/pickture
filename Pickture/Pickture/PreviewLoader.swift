@@ -874,62 +874,69 @@ nonisolated enum PreviewLoader {
         }
     }
 
+    typealias FullRAW = (image: CGImage, data: Data)
+
     @concurrent
-    static func extractFullRAWAsync(from url: URL) async -> (image: CGImage, data: Data)? {
-        guard !Task.isCancelled else { return nil }
-        return await BlockingIOExecutor.runCancellable(qos: .userInitiated) { isCancelled in
-            guard !isCancelled() else { return nil }
-            return extractFullRAW(from: url, isCancelled: isCancelled)
+    static func extractFullRAWAsync(
+        from url: URL, cache: DecodedImageCache = .shared
+    ) async throws -> FullRAW? {
+        let result: Result<FullRAW?, Error>? = await BlockingIOExecutor.runCancellable(qos: .userInitiated) { isCancelled in
+            Result { try extractFullRAW(from: url, cache: cache, isCancelled: isCancelled) }
         }
+        return try result?.get()
     }
 
-    #if os(iOS)
     private static let rawContext = CIContext(options: [.cacheIntermediates: false])
-    #endif
 
-    static func extractFullRAW(from url: URL, isCancelled: () -> Bool = { false }) -> (image: CGImage, data: Data)? {
+    static func extractFullRAW(
+        from url: URL, cache: DecodedImageCache = .shared, isCancelled: () -> Bool = { false }
+    ) throws -> FullRAW? {
         guard !isCancelled() else { return nil }
-        // Scope source and fullCGImage inside autoreleasepool so the unrotated full-resolution
-        // bitmap is released before encodeToHEIC allocates its output buffer.
-        let oriented: CGImage? = autoreleasepool {
-            #if os(iOS)
+        let oriented: CGImage? = try autoreleasepool {
             // ImageIO can return the embedded JPEG even for a full-image
             // request on iOS. Core Image applies the RAW orientation itself.
             if let raw = CIRAWFilter(imageURL: url) {
                 raw.scaleFactor = 1
-                guard !isCancelled(), let output = raw.outputImage else { return nil }
-                return rawContext.createCGImage(output, from: output.extent, format: .RGBA8,
-                                                colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
+                let size = raw.nativeSize
+                return try cache.withFullRAWBudget(width: Int(size.width), height: Int(size.height), demosaicing: true) {
+                    guard !isCancelled(), let output = raw.outputImage else { return nil }
+                    let extent = output.extent
+                    guard (extent.width == size.width && extent.height == size.height)
+                       || (extent.width == size.height && extent.height == size.width) else { return nil }
+                    return rawContext.createCGImage(output, from: extent, format: .RGBA8,
+                                                    colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
+                }
             }
-            #endif
-            let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
-            guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary),
-                  CGImageSourceGetCount(source) > 0 else {
-                return nil
-            }
-            guard !isCancelled() else { return nil }
-            let decodeOptions: [CFString: Any] = [
-                kCGImageSourceShouldCache: false,
-                kCGImageSourceShouldCacheImmediately: true
-            ]
-            guard let fullCGImage = CGImageSourceCreateImageAtIndex(source, 0, decodeOptions as CFDictionary) else {
-                return nil
-            }
-            guard !isCancelled() else { return nil }
-            let containerOrientation = extractContainerOrientation(from: source, url: url)
-            if let containerOrientation, containerOrientation != .up {
-                return applyOrientation(cgImage: fullCGImage, orientation: containerOrientation)
-            }
-            return fullCGImage
+            // Only ordinary raster inputs can safely use an ImageIO fallback.
+            let options = [kCGImageSourceShouldCache: false] as CFDictionary
+            guard !isCancelled(), let source = CGImageSourceCreateWithURL(url as CFURL, options),
+                  let identifier = CGImageSourceGetType(source),
+                  let type = UTType(identifier as String), type.conforms(to: .image),
+                  !type.conforms(to: .rawImage) else { return nil }
+            return try decodeFullSize(source: source, cache: cache, isCancelled: isCancelled)
         }
-        guard let oriented, !isCancelled() else {
-            return nil
-        }
-        // A failed cache encode must not discard a usable full-size bitmap.
+        guard let oriented, !isCancelled() else { return nil }
         // MediaPipeline skips disk persistence for an empty payload.
         let encoded = encodeToHEIC(cgImage: oriented)
         guard !isCancelled() else { return nil }
         return (image: oriented, data: encoded?.data ?? Data())
+    }
+
+    static func decodeFullSize(
+        source: CGImageSource, cache: DecodedImageCache, isCancelled: () -> Bool
+    ) throws -> CGImage? {
+        guard let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = props[kCGImagePropertyPixelWidth] as? Int,
+              let height = props[kCGImagePropertyPixelHeight] as? Int else { return nil }
+        return try cache.withFullRAWBudget(width: width, height: height, demosaicing: false) {
+            let options = [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
+            guard !isCancelled(), let image = CGImageSourceCreateImageAtIndex(source, 0, options),
+                  image.width == width, image.height == height, !isCancelled() else { return nil }
+            if let orientation = props[kCGImagePropertyOrientation] as? UInt32 {
+                return applyOrientation(cgImage: image, orientation: orientation)
+            }
+            return image
+        }
     }
 
     static func encodeToHEIC(cgImage: CGImage, quality: Double = 0.88) -> (data: Data, format: String)? {

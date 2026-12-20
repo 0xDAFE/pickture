@@ -479,6 +479,25 @@ struct MediaPipelineTests {
         #expect(DecodedImageCache.shared.image(forKey: previewKey) != nil)
     }
 
+    @Test("Low process headroom blocks cold and disk Full RAW loads while previews still work")
+    func lowMemoryFullRAW() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("photo.jpg")
+        try writeSampleRasterImage(to: url, width: 400, height: 300)
+        let item = makeStandaloneMediaItem(fileURL: url)
+        let cache = DecodedImageCache(availableMemoryBytes: { 1024 })
+        let pipeline = MediaPipeline(cacheDirectoryURL: root.appendingPathComponent("cache"), decodedCache: cache)
+        #expect(await pipeline.loadFullRAW(for: item) == nil)
+        #expect(await pipeline.loadPreviewImage(for: item, previewSource: .preferRaster) != nil)
+        let key = pipeline.fullRAWCacheKey(for: item)
+        await pipeline.cache.storeData(try Data(contentsOf: url), forKey: key)
+        try FileManager.default.removeItem(at: url)
+        #expect(await pipeline.cachedFullRAWImage(for: item) == nil)
+        #expect(await pipeline.loadFullRAW(for: item) == nil)
+        #expect(await pipeline.cache.contains(key: key))
+    }
+
     @Test("On-demand full RAW demosaic loads image and persists HEIC cache entry")
     func onDemandFullRAWPersistence() async throws {
         let tempDir = try makeTemporaryDirectory()

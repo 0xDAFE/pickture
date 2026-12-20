@@ -177,7 +177,7 @@ final class CullingSession: CullingInteractionTarget {
     private(set) var cacheGeneration: Int = 0
     // The visible bitmap is display state. NSCache can evict its reference
     // between the decoder returning and SwiftUI reading the next frame.
-    private var displayedFullRAW: (itemID: String, image: CGImage)?
+    private var displayedFullRAW: (itemID: String, bitmap: DecodedImageCache.DisplayImage)?
     private(set) var loadingFullRAWItemIDs: Set<String> = []
     private(set) var loadedFullRAWItemIDs: Set<String> = []
     @ObservationIgnored
@@ -1798,7 +1798,7 @@ final class CullingSession: CullingInteractionTarget {
 
     func inMemoryFullRAWImage(for item: MediaItem) -> CGImage? {
         if let displayedFullRAW, displayedFullRAW.itemID == item.id {
-            return displayedFullRAW.image
+            return displayedFullRAW.bitmap.image
         }
         // Observe cache changes even though the cache itself is not observable.
         _ = loadedFullRAWItemIDs.contains(item.id)
@@ -1865,7 +1865,16 @@ final class CullingSession: CullingInteractionTarget {
         }
     }
 
-    func loadFullRAW(for item: MediaItem) async -> CGImage? {
+    func holdFullRAWForDisplay(_ image: CGImage, for item: MediaItem) {
+        guard viewMode == .filmstrip, selectedItem?.id == item.id,
+              !item.isMediaPair || previewSource == .preferRAW,
+              displayedFullRAW?.bitmap.image !== image else { return }
+        displayedFullRAW = (item.id, mediaPipeline.decodedCache.holdForDisplay(image))
+    }
+
+    func loadFullRAW(
+        for item: MediaItem, onFailure: (FullRAWFailure) -> Void = { _ in }
+    ) async -> CGImage? {
         pruneEvictedFullRAWIDs()
         let folder = folderOpenGeneration
         let generation = cacheGeneration
@@ -1875,15 +1884,18 @@ final class CullingSession: CullingInteractionTarget {
         } else {
             loadingFullRAWItemIDs.insert(item.id)
             defer { loadingFullRAWItemIDs.remove(item.id) }
-            guard let decoded = await mediaPipeline.loadFullRAW(for: item),
+            guard let result = await mediaPipeline.fullRAWResult(for: item),
                   !Task.isCancelled, folder == folderOpenGeneration, generation == cacheGeneration else { return nil }
-            image = decoded
+            switch result {
+            case .success(let decoded):
+                image = decoded
+            case .failure(let error):
+                onFailure(error)
+                return nil
+            }
         }
 
-        if viewMode == .filmstrip, selectedItem?.id == item.id,
-           !item.isMediaPair || previewSource == .preferRAW {
-            displayedFullRAW = (item.id, image)
-        }
+        holdFullRAWForDisplay(image, for: item)
         loadedFullRAWCacheKeys[item.id] = mediaPipeline.fullRAWCacheKey(for: item)
         loadedFullRAWItemIDs.insert(item.id)
         return image

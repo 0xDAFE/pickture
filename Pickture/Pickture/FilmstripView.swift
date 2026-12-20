@@ -886,6 +886,7 @@ struct FullRAWActionButton: View {
     let item: MediaItem
     let session: CullingSession
 
+    @State private var failure: FullRAWFailure?
     @State private var loadTask: Task<Void, Never>?
 
     var body: some View {
@@ -896,7 +897,7 @@ struct FullRAWActionButton: View {
                 guard !isLoading else { return }
                 loadTask?.cancel()
                 loadTask = Task {
-                    _ = await session.loadFullRAW(for: item)
+                    _ = await session.loadFullRAW(for: item) { failure = $0 }
                 }
             } label: {
                 HStack(spacing: 5) {
@@ -925,6 +926,20 @@ struct FullRAWActionButton: View {
             .buttonStyle(.plain)
             .disabled(isLoading)
             .help(isLoading ? "Demosaicing RAW…" : "Load full-resolution RAW image for critical focus inspection")
+            .alert(
+                "Full RAW unavailable",
+                isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } }),
+                presenting: failure
+            ) { _ in
+                Button("OK", role: .cancel) {}
+            } message: { reason in
+                switch reason {
+                case .insufficientMemory:
+                    Text("There isn’t enough memory to open this photo at full resolution. The preview is still available.")
+                case .unavailable:
+                    Text("Pickture couldn’t decode the full-resolution RAW. Check that the file is accessible and supported.")
+                }
+            }
             .onDisappear {
                 loadTask?.cancel()
                 loadTask = nil
@@ -1306,7 +1321,7 @@ struct FilmstripImageCanvasView: View {
 
     @Environment(\.displayScale) private var displayScale
     private var zoomPreferences = FilmstripZoomPreferences()
-    @State private var previewImage: CGImage?
+    @State private var previewImage: DecodedImageCache.DisplayImage?
     @State private var zoomScale: CGFloat
     @State private var pinch: FilmstripPinch?
     @State private var panOffset: CGSize = .zero
@@ -1335,7 +1350,7 @@ struct FilmstripImageCanvasView: View {
            let fullRaw = session.inMemoryFullRAWImage(for: item) {
             return fullRaw
         }
-        return previewImage ?? session.inMemoryPreviewImage(for: item)
+        return previewImage?.image ?? session.inMemoryPreviewImage(for: item)
     }
 
     private func imageSize(for image: CGImage?) -> CGSize {
@@ -1495,7 +1510,7 @@ struct FilmstripImageCanvasView: View {
                         onReload: { memoryPurgeGeneration &+= 1 }
                     )
                 )
-                .task(id: "\(item.id)-\(session.previewSource.rawValue)-\(session.cacheGeneration)-\(memoryPurgeGeneration)") {
+                .task(id: "\(item.id)-\(session.previewRepresentation(for: item))-\(session.cacheGeneration)-\(memoryPurgeGeneration)") {
                     await loadPreviewTask()
                 }
         }
@@ -1605,8 +1620,15 @@ struct FilmstripImageCanvasView: View {
     }
 
     private func loadPreviewTask() async {
+        if session.previewRepresentation(for: item) == .fullRAW,
+           let image = session.inMemoryFullRAWImage(for: item) {
+            session.holdFullRAWForDisplay(image, for: item)
+            previewImage = nil
+            return
+        }
+        let cache = session.mediaPipeline.decodedCache
         if let inMemory = session.inMemoryPreviewImage(for: item) {
-            previewImage = inMemory
+            previewImage = cache.holdForDisplay(inMemory)
             return
         }
         previewImage = nil
@@ -1614,7 +1636,7 @@ struct FilmstripImageCanvasView: View {
         defer { isLoading = false }
         let decoded = await session.loadPreviewImage(for: item)
         if !Task.isCancelled {
-            previewImage = decoded
+            previewImage = decoded.map(cache.holdForDisplay)
         }
     }
 }

@@ -28,7 +28,7 @@ struct RAWPreviewExtractionTests {
         let arwURL = dir.appendingPathComponent("5947067782.ARW")
         guard FileManager.default.fileExists(atPath: arwURL.path) else { return }
 
-        let result = try #require(PreviewLoader.extractFullRAW(from: arwURL))
+        let result = try #require(try PreviewLoader.extractFullRAW(from: arwURL))
         #expect(result.image.height > result.image.width)
         #expect(result.image.alphaInfo == .noneSkipLast || result.image.alphaInfo == .none)
         #expect(result.data.count > 0)
@@ -475,14 +475,15 @@ extension RAWPreviewExtractionTests {
         guard let url = bundle.url(forResource: "Sony42MP", withExtension: "ARW") else { return }
         let preview = try #require(await PreviewLoader.extractImageThumbnailAsync(from: url, maxPixelSize: 2048))
         let image = try #require(preview.image)
-        let full = try #require(await PreviewLoader.extractFullRAWAsync(from: url))
+        let full = try #require(try await PreviewLoader.extractFullRAWAsync(from: url))
         #expect(full.image.height > image.height)
         #expect(full.image.width == 5304)
         #expect(full.image.height == 7952)
         let cache = DecodedImageCache(totalCostLimitBytes: 100 * 1024 * 1024)
         let key = "sony#fullraw#native"
         cache.setImage(full.image, forKey: key)
-        #expect(cache.image(forKey: key)?.height == full.image.height)
+        // An inactive oversized image must not consume the display exception.
+        #expect(cache.image(forKey: key) == nil)
         let disk = try #require(PreviewLoader.decodeCGImage(from: full.data))
         #expect(disk.height == full.image.height)
     }

@@ -801,6 +801,26 @@ struct CullingSessionFilmstripAndShortcutTests {
         #expect(session.previewRepresentation(for: item) == .rawPreview)
     }
 
+    @Test("Refusing a Full RAW for memory retains preview mode and explains why")
+    func fullRAWMemoryRefusal() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try createTestJPEG(at: root.appendingPathComponent("photo.ARW"))
+        let cache = DecodedImageCache(availableMemoryBytes: { 1024 })
+        let session = CullingSession(storageRootURL: root.appendingPathComponent(".store"), decodedCache: cache)
+        try session.openFolder(at: root)
+        let item = try #require(session.items.first)
+        session.selectedItemID = item.id
+        session.setViewMode(.filmstrip)
+        _ = try #require(await session.loadPreviewImage(for: item))
+        var failure: FullRAWFailure?
+        let full = await session.loadFullRAW(for: item) { failure = $0 }
+        #expect(full == nil)
+        #expect(failure == .insufficientMemory)
+        #expect(!session.isLoadingFullRAW(for: item))
+        #expect(session.previewRepresentation(for: item) == .rawPreview)
+    }
+
     @Test("The first Full RAW stays on the selected canvas after cache eviction")
     func activeFullRAWAfterEviction() async throws {
         let root = try makeTemporaryDirectory()
@@ -809,6 +829,10 @@ struct CullingSessionFilmstripAndShortcutTests {
         try createTestJPEG(at: rawURL)
         try createTestJPEG(at: root.appendingPathComponent("next.ARW"))
         let cache = DecodedImageCache(totalCostLimitBytes: 1024)
+        let small = try #require(CGContext(data: nil, width: 8, height: 8, bitsPerComponent: 8,
+            bytesPerRow: 32, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)?.makeImage())
+        cache.setImage(small, forKey: "older")
         let session = CullingSession(storageRootURL: root.appendingPathComponent(".store"), decodedCache: cache)
         try session.openFolder(at: root)
         let item = try #require(session.items.first)
@@ -817,6 +841,9 @@ struct CullingSessionFilmstripAndShortcutTests {
         let image = try #require(await session.loadFullRAW(for: item))
         #expect(!session.isLoadingFullRAW(for: item))
         #expect(session.previewRepresentation(for: item) == .fullRAW)
+        #expect(cache.image(forKey: "older") == nil)
+        cache.setImage(small, forKey: "prefetched")
+        #expect(cache.image(forKey: "prefetched") == nil)
         cache.handleMemoryPressure()
         #expect(session.mediaPipeline.inMemoryFullRAWImage(for: item) == nil)
         #expect(session.previewRepresentation(for: item) == .fullRAW)
@@ -824,6 +851,8 @@ struct CullingSessionFilmstripAndShortcutTests {
         #expect(session.inMemoryFullRAWImage(for: item) === image)
         session.selectedItemID = session.items.last?.id
         #expect(session.inMemoryFullRAWImage(for: item) == nil)
+        cache.setImage(small, forKey: "prefetched")
+        #expect(cache.image(forKey: "prefetched") != nil)
     }
 
     @Test("Displayed Full RAW is released on raster switch, explicit cache clear and backgrounding")
