@@ -16,6 +16,7 @@ struct ConflictResolutionSheetView: View {
     @State private var isResolving = false
     @State private var pendingBulkResolution: BulkResolutionTarget?
     @State private var resolutionErrorCounter = 0
+    @State private var changedOnDisk: Set<String> = []
 
     private var isCompact: Bool {
         horizontalSizeClass == .compact
@@ -50,20 +51,29 @@ struct ConflictResolutionSheetView: View {
                 if items.isEmpty {
                     ConflictAllResolvedView(onDone: { dismiss() })
                 } else {
+                    if let activeItem, changedOnDisk.contains(activeItem.id) {
+                        Label("The file changed again. Review the updated values before applying your choices.",
+                              systemImage: "arrow.triangle.2.circlepath")
+                            .font(.subheadline.weight(.medium))
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(12)
+                            .background(.orange.opacity(0.1))
+                    }
                     ConflictMainContentView(
                         items: items,
                         activeItem: activeItem,
                         activeConflict: activeConflict,
                         isCompact: isCompact,
                         isResolving: isResolving,
-                        cherryPickedMetadata: $cherryPickedMetadata,
+                        cherryPickedMetadata: cherryPickedMetadata,
                         onSelectBulkTarget: { pendingBulkResolution = $0 },
                         onSelectItem: { item in
                             selectedItemID = item.id
                             initializeCherryPick(for: item)
                         },
                         onResolve: { item, strategy in
-                            resolveCurrentItem(item, strategy: strategy)
+                            resolve(item, strategy: strategy)
                         },
                         comparisonSection: { conflict in
                             comparisonSection(conflict: conflict)
@@ -72,6 +82,7 @@ struct ConflictResolutionSheetView: View {
                             cherryPickingSection(conflict: conflict)
                         }
                     )
+                    .disabled(isResolving)
                 }
             }
             .navigationTitle("Resolve Metadata Conflicts")
@@ -115,22 +126,22 @@ struct ConflictResolutionSheetView: View {
         }
         .confirmationDialog(
             pendingBulkResolution == .local
-                ? "Keep Pickture for All \(conflictCount) Items?"
-                : "Keep File on Disk for All \(conflictCount) Items?",
+                ? "Use Pickture Values for All \(conflictCount) Items?"
+                : "Use Disk Values for All \(conflictCount) Items?",
             isPresented: isBulkConfirmationPresented,
             titleVisibility: .visible,
             presenting: pendingBulkResolution
         ) { target in
             switch target {
             case .local:
-                Button("Keep Pickture for All (\(conflictCount))", role: .destructive) {
+                Button("Use Pickture Values for All (\(conflictCount))", role: .destructive) {
                     pendingBulkResolution = nil
-                    resolveAllWithLocal()
+                    resolve(nil, strategy: .useLocal)
                 }
             case .remote:
-                Button("Keep File on Disk for All (\(conflictCount))", role: .destructive) {
+                Button("Use Disk Values for All (\(conflictCount))", role: .destructive) {
                     pendingBulkResolution = nil
-                    resolveAllWithRemote()
+                    resolve(nil, strategy: .useRemote)
                 }
             }
             Button("Cancel", role: .cancel) {
@@ -139,9 +150,9 @@ struct ConflictResolutionSheetView: View {
         } message: { target in
             switch target {
             case .local:
-                Text("This will overwrite metadata in .xmp sidecars on disk for all \(conflictCount) conflicted items with Pickture's values.")
+                Text("Use Pickture’s values for conflicting fields. Keep all other edits from both sides.")
             case .remote:
-                Text("This will replace Pickture's ratings, flags, and color labels for all \(conflictCount) conflicted items with the values from the .xmp files on disk.")
+                Text("Use disk values for conflicting fields. Pickture will save any other local edits to the sidecars.")
             }
         }
         .sensoryFeedback(.success, trigger: conflictCount) { oldCount, newCount in
@@ -292,22 +303,40 @@ struct ConflictResolutionSheetView: View {
         }
     }
 
+    private enum ConflictField {
+        case rating, flag, label
+
+        static func disputed(in conflict: MetadataConflict) -> [Self] {
+            var fields: [Self] = []
+            if conflict.starRatingDiff.isConflicted { fields.append(.rating) }
+            if conflict.pickFlagDiff.isConflicted { fields.append(.flag) }
+            if conflict.colorLabelDiff.isConflicted { fields.append(.label) }
+            return fields
+        }
+    }
+
     private func cherryPickingSection(conflict: MetadataConflict) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Choose Per Field")
+        let fields = ConflictField.disputed(in: conflict)
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("Choose Values for Conflicting Fields")
                 .font(.headline)
+            Text("Pickture keeps edits to other fields from both sides automatically.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
 
             VStack(spacing: isCompact ? 16 : 12) {
-                if isCompact {
-                    compactStarRatingSelector(conflict: conflict)
-                    Divider()
-                    compactPickFlagSelector(conflict: conflict)
-                    Divider()
-                    compactColorLabelSelector(conflict: conflict)
-                } else {
-                    regularStarRatingSelector(conflict: conflict)
-                    regularPickFlagSelector(conflict: conflict)
-                    regularColorLabelSelector(conflict: conflict)
+                ForEach(fields, id: \.self) { field in
+                    VStack(spacing: 16) {
+                        if isCompact && field != fields.first { Divider() }
+                        switch (field, isCompact) {
+                        case (.rating, true): compactStarRatingSelector(conflict: conflict)
+                        case (.rating, false): regularStarRatingSelector(conflict: conflict)
+                        case (.flag, true): compactPickFlagSelector(conflict: conflict)
+                        case (.flag, false): regularPickFlagSelector(conflict: conflict)
+                        case (.label, true): compactColorLabelSelector(conflict: conflict)
+                        case (.label, false): regularColorLabelSelector(conflict: conflict)
+                        }
+                    }
                 }
             }
             .padding(16)
@@ -645,49 +674,44 @@ struct ConflictResolutionSheetView: View {
 
     private func initializeCherryPick(for item: MediaItem?) {
         if let item, let conflict = session.conflict(for: item) {
-            // Default cherry-pick starts from Pickture's current local curation values.
-            self.cherryPickedMetadata = conflict.local
+            // Only conflicting fields have editors. Seed a fresh selection for each review.
+            cherryPickedMetadata = conflict.local
         }
     }
 
-    private func resolveCurrentItem(_ item: MediaItem, strategy: ConflictResolutionStrategy) {
+    private func resolve(_ item: MediaItem?, strategy: ConflictResolutionStrategy) {
+        guard !isResolving else { return }
         isResolving = true
         Task {
             defer { isResolving = false }
             do {
-                try await session.resolveConflict(for: item, strategy: strategy)
-                if let next = session.conflictedItems.first {
-                    selectedItemID = next.id
-                    initializeCherryPick(for: next)
+                if let item {
+                    try await session.resolveConflict(for: item, strategy: strategy)
                 } else {
-                    session.isConflictSheetPresented = false
+                    try await session.resolveAllConflicts(strategy: strategy)
                 }
-            } catch {
-                handleResolutionError(error)
-            }
-        }
-    }
 
-    private func resolveAllWithLocal() {
-        isResolving = true
-        Task {
-            defer { isResolving = false }
-            do {
-                try await session.resolveAllConflictsWithLocal()
-                session.isConflictSheetPresented = false
-            } catch {
-                handleResolutionError(error)
-            }
-        }
-    }
+                let remaining = session.conflictedItems
+                guard !remaining.isEmpty else {
+                    session.isConflictSheetPresented = false
+                    return
+                }
 
-    private func resolveAllWithRemote() {
-        isResolving = true
-        Task {
-            defer { isResolving = false }
-            do {
-                try await session.resolveAllConflictsWithRemote()
-                session.isConflictSheetPresented = false
+                let next: MediaItem?
+                if let item {
+                    if session.syncState(for: item) == .conflicted {
+                        changedOnDisk.insert(item.id)
+                        next = item
+                    } else {
+                        changedOnDisk.remove(item.id)
+                        next = remaining.first
+                    }
+                } else {
+                    changedOnDisk = Set(remaining.map(\.id))
+                    next = remaining.first
+                }
+                selectedItemID = next?.id
+                initializeCherryPick(for: next)
             } catch {
                 handleResolutionError(error)
             }
@@ -723,7 +747,7 @@ private struct ConflictMainContentView<ComparisonContent: View, CherryPickingCon
     let activeConflict: MetadataConflict?
     let isCompact: Bool
     let isResolving: Bool
-    @Binding var cherryPickedMetadata: CurationMetadata
+    let cherryPickedMetadata: CurationMetadata
     let onSelectBulkTarget: (BulkResolutionTarget) -> Void
     let onSelectItem: (MediaItem) -> Void
     let onResolve: (MediaItem, ConflictResolutionStrategy) -> Void
@@ -910,7 +934,7 @@ private struct ConflictBulkActionButtonsView: View {
         Button {
             onSelectBulkTarget(.local)
         } label: {
-            Text("Keep Pickture for All (\(count))")
+            Text("Use Pickture Values for All (\(count))")
                 .frame(maxWidth: fullWidth ? .infinity : nil)
         }
         .buttonStyle(.bordered)
@@ -919,7 +943,7 @@ private struct ConflictBulkActionButtonsView: View {
         Button {
             onSelectBulkTarget(.remote)
         } label: {
-            Text("Keep File on Disk for All (\(count))")
+            Text("Use Disk Values for All (\(count))")
                 .frame(maxWidth: fullWidth ? .infinity : nil)
         }
         .buttonStyle(.bordered)
@@ -941,7 +965,7 @@ private struct ConflictResolutionActionButtonsView: View {
             Button {
                 onResolve(item, .useLocal)
             } label: {
-                Label("Keep Pickture", systemImage: "arrow.left.circle.fill")
+                Label("Use Pickture Values", systemImage: "arrow.left.circle.fill")
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.bordered)
@@ -950,7 +974,7 @@ private struct ConflictResolutionActionButtonsView: View {
             Button {
                 onResolve(item, .useRemote)
             } label: {
-                Label("Keep File on Disk", systemImage: "arrow.right.circle.fill")
+                Label("Use Disk Values", systemImage: "arrow.right.circle.fill")
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.bordered)

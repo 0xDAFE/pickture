@@ -32,6 +32,9 @@
             reference = "container:Pickture-NoUI.xctestplan"
             default = "YES">
          </TestPlanReference>
+         <TestPlanReference
+            reference = "container:Pickture-SMB.xctestplan">
+         </TestPlanReference>
       </TestPlans>
       <Testables>
          <TestableReference

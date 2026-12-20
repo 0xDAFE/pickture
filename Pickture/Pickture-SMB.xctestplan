@@ -1,0 +1,23 @@
+{
+  "configurations" : [
+    {
+      "id" : "957F3BF6-1B1B-4FCA-94B5-3BE4774ABFF4",
+      "name" : "Test Scheme Action",
+      "options" : {}
+    }
+  ],
+  "defaultOptions" : {
+    "testInteropMode" : "complete"
+  },
+  "testTargets" : [
+    {
+      "parallelizable" : false,
+      "target" : {
+        "containerPath" : "container:Pickture.xcodeproj",
+        "identifier" : "FC101A94306910850039A111",
+        "name" : "PicktureSMBTests"
+      }
+    }
+  ],
+  "version" : 1
+}
