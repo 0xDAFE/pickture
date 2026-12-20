@@ -34,6 +34,16 @@ nonisolated struct FilmstripZoom: Equatable {
         )
     }
 
+    func anchor(for pan: CGSize, at scale: CGFloat) -> CGPoint {
+        CullingLayoutCalculator.calculateNormalizedAnchor(
+            forPanOffset: pan, containerSize: containerSize, imageSize: imageSize, scale: scale
+        )
+    }
+
+    func clampedPan(_ pan: CGSize, at scale: CGFloat) -> CGSize {
+        CullingLayoutCalculator.clampPanOffset(pan, containerSize: containerSize, imageSize: imageSize, scale: scale)
+    }
+
     func percent(at scale: CGFloat) -> Int {
         Int((100 * scale / nativeScale).rounded())
     }

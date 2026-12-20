@@ -16,7 +16,7 @@ actor ImageDecoderActor {
     static let shared = ImageDecoderActor()
 
     @concurrent
-    nonisolated func decodeCachedFullRAW(_ data: Data, cache: DecodedImageCache) async throws -> CGImage? {
+    nonisolated func decodeCachedFullRAW(_ data: Data, cache: DecodedImageCache) async throws -> DecodedImageCache.DisplayImage? {
         try autoreleasepool {
             let options = [kCGImageSourceShouldCache: false] as CFDictionary
             guard !Task.isCancelled, let source = CGImageSourceCreateWithData(data as CFData, options) else { return nil }

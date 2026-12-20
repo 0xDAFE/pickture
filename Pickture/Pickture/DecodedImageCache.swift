@@ -41,6 +41,7 @@ public nonisolated final class DecodedImageCache: @unchecked Sendable {
     private var references: [ObjectIdentifier: Int] = [:]
     private var bytes = 0
     private var reservedBytes = 0
+    private var pendingDecodeBytes = 0
     private var budget: Int
     private var capacity: Int
     private var observers: [UUID: @Sendable (String) -> Void] = [:]
@@ -91,23 +92,43 @@ public nonisolated final class DecodedImageCache: @unchecked Sendable {
 
     /// Reserve the output before rendering. Scratch space is a conservative
     /// estimate, not part of the persistent cache budget.
-    func withFullRAWBudget<T>(
-        width: Int, height: Int, demosaicing: Bool, render: () -> T
-    ) throws -> T {
+    func withFullRAWBudget(
+        width: Int, height: Int, demosaicing: Bool, render: () -> CGImage?
+    ) throws -> DisplayImage? {
         let margin = 64 * 1024 * 1024
         let buffers = demosaicing ? 3 : 2
         guard width > 0, height > 0, width <= (Int.max - margin) / buffers / 4 / height else {
             throw FullRAWFailure.unavailable
         }
         let output = width * height * 4
-        update { reservedBytes += output }
-        defer { update { reservedBytes -= output } }
-        let required = output * buffers + margin
-        if availableMemoryBytes() < required {
-            clear()
-            guard availableMemoryBytes() >= required else { throw FullRAWFailure.insufficientMemory }
+        let required = output * buffers
+        var admitted = false
+        update {
+            guard pendingDecodeBytes <= Int.max - margin - required else { return }
+            pendingDecodeBytes += required
+            reservedBytes += output
+            admitted = true
         }
-        return render()
+        guard admitted else { throw FullRAWFailure.insufficientMemory }
+        var image: CGImage?
+        defer {
+            // Transfer the reservation directly to the bitmap, including
+            // during encoding and delivery to all waiting views.
+            update {
+                pendingDecodeBytes -= required
+                reservedBytes -= output
+                if let image { retainCost(image) }
+            }
+        }
+        func hasHeadroom() -> Bool {
+            availableMemoryBytes() >= lock.withLock { pendingDecodeBytes + margin }
+        }
+        if !hasHeadroom() {
+            clear()
+            guard hasHeadroom() else { throw FullRAWFailure.insufficientMemory }
+        }
+        image = render()
+        return image.map { DisplayImage($0, cache: self) }
     }
 
     public func addFullRAWEvictionObserver(_ handler: @escaping @Sendable (String) -> Void) -> UUID {
@@ -134,21 +155,21 @@ public nonisolated final class DecodedImageCache: @unchecked Sendable {
         }
     }
 
-    nonisolated final class DisplayImage {
+    nonisolated final class DisplayImage: Sendable {
         let image: CGImage
         private let cache: DecodedImageCache
 
         fileprivate init(_ image: CGImage, cache: DecodedImageCache) {
             self.image = image
             self.cache = cache
-            cache.update { cache.retainCost(image) }
         }
 
         deinit { cache.update { cache.releaseCost(image) } }
     }
 
     func holdForDisplay(_ image: CGImage) -> DisplayImage {
-        DisplayImage(image, cache: self)
+        update { retainCost(image) }
+        return DisplayImage(image, cache: self)
     }
 
     private func retainCost(_ image: CGImage) {
@@ -178,6 +199,10 @@ public nonisolated final class DecodedImageCache: @unchecked Sendable {
 
     public func setImage(_ image: CGImage, forKey key: String) {
         update {
+            if images[key] === image {
+                touch(key, image: image)
+                return
+            }
             discard(key)
             let size = cost(for: image)
             guard size <= budget else { return }

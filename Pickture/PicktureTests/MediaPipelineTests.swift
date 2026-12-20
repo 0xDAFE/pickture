@@ -479,6 +479,20 @@ struct MediaPipelineTests {
         #expect(DecodedImageCache.shared.image(forKey: previewKey) != nil)
     }
 
+    @Test("A raster thumbnail inside an unrecognized RAW cannot become Full RAW")
+    func refuseUnsupportedRAW() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("photo.ARW")
+        try writeSampleRasterImage(to: url)
+        let file = MediaFile(url: url, formatKind: .raw)
+        let item = MediaItem(id: file.id, baseName: file.baseName, directoryURL: root,
+                             relativeDirectoryPath: "", kind: .photo, primaryFile: file,
+                             mediaPair: nil, sidecarURL: nil)
+        let pipeline = MediaPipeline(cacheDirectoryURL: root.appendingPathComponent("cache"))
+        #expect(await pipeline.loadFullRAW(for: item) == nil)
+    }
+
     @Test("Low process headroom blocks cold and disk Full RAW loads while previews still work")
     func lowMemoryFullRAW() async throws {
         let root = try makeTemporaryDirectory()

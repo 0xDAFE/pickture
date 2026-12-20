@@ -158,7 +158,8 @@ private struct GridImageStage: View {
     let loadThumbnail: (() async -> CGImage?)?
     let onThumbnailLoaded: ((CGImage) -> Void)?
 
-    @State private var thumbnailImage: CGImage?
+    @Environment(\.decodedImageCache) private var imageCache
+    @State private var thumbnailImage: DecodedImageCache.DisplayImage?
     @State private var isLoadingThumbnail = false
     @State private var memoryPurgeGeneration = 0
     @State private var isCellVisible = false
@@ -171,7 +172,7 @@ private struct GridImageStage: View {
     private var currentAspectRatio: CGFloat {
         CullingLayoutCalculator.resolveAspectRatio(
             aspectRatio: aspectRatio,
-            displayedThumbnail: thumbnailImage,
+            displayedThumbnail: thumbnailImage?.image,
             mediaKind: item.kind
         )
     }
@@ -211,7 +212,7 @@ private struct GridImageStage: View {
 
     private func runThumbnailLoadTask() async {
         if let cached = cachedThumbnailProvider?() {
-            thumbnailImage = cached
+            thumbnailImage = imageCache.holdForDisplay(cached)
             if aspectRatio == nil {
                 onThumbnailLoaded?(cached)
             }
@@ -222,7 +223,7 @@ private struct GridImageStage: View {
         isLoadingThumbnail = true
         defer { isLoadingThumbnail = false }
         guard let decoded = await loadThumbnail(), !Task.isCancelled else { return }
-        thumbnailImage = decoded
+        thumbnailImage = imageCache.holdForDisplay(decoded)
         onThumbnailLoaded?(decoded)
     }
 
@@ -251,7 +252,7 @@ private struct GridImageStage: View {
     @ViewBuilder
     private func floatingSilhouetteView(size: CGSize) -> some View {
         ZStack {
-            if let cgImage = thumbnailImage {
+            if let cgImage = thumbnailImage?.image {
                 Image(decorative: cgImage, scale: 1.0, orientation: .up)
                     .resizable()
                     .scaledToFit()

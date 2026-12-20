@@ -150,6 +150,7 @@ final class CullingSession: CullingInteractionTarget {
     let storageRootURL: URL
     private let folderAccessService: FolderAccessService
     let mediaPipeline: MediaPipeline
+    var imageCache: DecodedImageCache { mediaPipeline.decodedCache }
     var mediaCache: MediaCache { mediaPipeline.cache }
     let metadataSyncEngine: MetadataSyncEngine
     var metadataSyncStore: MetadataSyncStore { metadataSyncEngine.syncStore }
@@ -1866,10 +1867,14 @@ final class CullingSession: CullingInteractionTarget {
     }
 
     func holdFullRAWForDisplay(_ image: CGImage, for item: MediaItem) {
+        guard displayedFullRAW?.bitmap.image !== image else { return }
+        holdFullRAWForDisplay(imageCache.holdForDisplay(image), for: item)
+    }
+
+    private func holdFullRAWForDisplay(_ bitmap: DecodedImageCache.DisplayImage, for item: MediaItem) {
         guard viewMode == .filmstrip, selectedItem?.id == item.id,
-              !item.isMediaPair || previewSource == .preferRAW,
-              displayedFullRAW?.bitmap.image !== image else { return }
-        displayedFullRAW = (item.id, mediaPipeline.decodedCache.holdForDisplay(image))
+              !item.isMediaPair || previewSource == .preferRAW else { return }
+        displayedFullRAW = (item.id, bitmap)
     }
 
     func loadFullRAW(
@@ -1881,6 +1886,7 @@ final class CullingSession: CullingInteractionTarget {
         let image: CGImage
         if let existing = inMemoryFullRAWImage(for: item) {
             image = existing
+            holdFullRAWForDisplay(image, for: item)
         } else {
             loadingFullRAWItemIDs.insert(item.id)
             defer { loadingFullRAWItemIDs.remove(item.id) }
@@ -1888,14 +1894,14 @@ final class CullingSession: CullingInteractionTarget {
                   !Task.isCancelled, folder == folderOpenGeneration, generation == cacheGeneration else { return nil }
             switch result {
             case .success(let decoded):
-                image = decoded
+                image = decoded.image
+                holdFullRAWForDisplay(decoded, for: item)
             case .failure(let error):
                 onFailure(error)
                 return nil
             }
         }
 
-        holdFullRAWForDisplay(image, for: item)
         loadedFullRAWCacheKeys[item.id] = mediaPipeline.fullRAWCacheKey(for: item)
         loadedFullRAWItemIDs.insert(item.id)
         return image

@@ -1572,35 +1572,19 @@ struct FilmstripImageCanvasView: View {
     #endif
 
     private func handleZoomPanEnded(_ translation: CGSize, zoom: FilmstripZoom) {
-        let containerSize = zoom.containerSize
-        let imgSize = zoom.imageSize
         let newOffset = CGSize(
             width: panOffset.width + translation.width,
             height: panOffset.height + translation.height
         )
-        panOffset = CullingLayoutCalculator.clampPanOffset(
-            newOffset,
-            containerSize: containerSize,
-            imageSize: imgSize,
-            scale: zoomScale
-        )
+        panOffset = zoom.clampedPan(newOffset, at: zoomScale)
         dragOffset = .zero
-
-        let anchor = CullingLayoutCalculator.calculateNormalizedAnchor(
-            forPanOffset: panOffset,
-            containerSize: containerSize,
-            imageSize: imgSize,
-            scale: zoomScale
-        )
-        session.setZoomLock(scale: zoomScale, normalizedAnchor: anchor)
+        session.setZoomLock(scale: zoomScale, normalizedAnchor: zoom.anchor(for: panOffset, at: zoomScale))
     }
 
     private func handlePinchZoomEnded(_ value: FilmstripPinch, initialPan: CGSize, zoom: FilmstripZoom) {
-        let containerSize = zoom.containerSize
-        let imageSize = zoom.imageSize
         let targetScale = max(1, value.scale(from: zoomScale, maximum: zoom.maximum))
         let targetPan = value.panOffset(
-            from: initialPan, scale: zoomScale, to: targetScale, containerSize: containerSize, imageSize: imageSize
+            from: initialPan, scale: zoomScale, to: targetScale, containerSize: zoom.containerSize, imageSize: zoom.imageSize
         )
         let bounce = !reduceMotion && value.scale(from: zoomScale, maximum: zoom.maximum, elastic: true) != targetScale
         withAnimation(bounce ? .spring(response: 0.3, dampingFraction: 0.8) : nil) {
@@ -1612,10 +1596,7 @@ struct FilmstripImageCanvasView: View {
         if targetScale == 1 {
             session.clearZoomLock()
         } else {
-            let anchor = CullingLayoutCalculator.calculateNormalizedAnchor(
-                forPanOffset: targetPan, containerSize: containerSize, imageSize: imageSize, scale: targetScale
-            )
-            session.setZoomLock(scale: targetScale, normalizedAnchor: anchor)
+            session.setZoomLock(scale: targetScale, normalizedAnchor: zoom.anchor(for: targetPan, at: targetScale))
         }
     }
 
@@ -1626,7 +1607,7 @@ struct FilmstripImageCanvasView: View {
             previewImage = nil
             return
         }
-        let cache = session.mediaPipeline.decodedCache
+        let cache = session.imageCache
         if let inMemory = session.inMemoryPreviewImage(for: item) {
             previewImage = cache.holdForDisplay(inMemory)
             return
@@ -1771,7 +1752,8 @@ struct FilmstripThumbnailCell: View, Equatable {
     var onThumbnailLoaded: ((CGImage) -> Void)? = nil
     var hydrateMetadata: (() async -> Void)? = nil
 
-    @State private var thumbnail: CGImage?
+    @Environment(\.decodedImageCache) private var imageCache
+    @State private var thumbnail: DecodedImageCache.DisplayImage?
     @State private var memoryPurgeGeneration = 0
     @State private var isCellVisible = false
     @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
@@ -1785,7 +1767,7 @@ struct FilmstripThumbnailCell: View, Equatable {
     }
 
     private var displayedImage: CGImage? {
-        thumbnail
+        thumbnail?.image
     }
 
     private var shouldHydrate: Bool {
@@ -1956,7 +1938,7 @@ struct FilmstripThumbnailCell: View, Equatable {
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .task(id: thumbnailLoadTaskID) {
             if let cached = cachedThumbnailProvider?() {
-                thumbnail = cached
+                thumbnail = imageCache.holdForDisplay(cached)
                 if aspectRatio == nil {
                     onThumbnailLoaded?(cached)
                 }
@@ -1966,7 +1948,7 @@ struct FilmstripThumbnailCell: View, Equatable {
             guard let loadThumbnail else { return }
             if let decoded = await loadThumbnail() {
                 if !Task.isCancelled {
-                    thumbnail = decoded
+                    thumbnail = imageCache.holdForDisplay(decoded)
                     onThumbnailLoaded?(decoded)
                 }
             } else {
@@ -1983,7 +1965,7 @@ struct FilmstripThumbnailCell: View, Equatable {
         .onAppear {
             isCellVisible = true
             if thumbnail == nil, let cached = cachedThumbnailProvider?() {
-                thumbnail = cached
+                thumbnail = imageCache.holdForDisplay(cached)
             }
         }
         .onDisappear {

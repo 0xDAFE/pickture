@@ -53,6 +53,7 @@ struct ContentView: View {
             )
         } detail: {
             detailContent
+                .environment(\.decodedImageCache, session.imageCache)
         }
         .fileImporter(
             isPresented: $isFolderImporterPresented,

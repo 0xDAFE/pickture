@@ -38,6 +38,42 @@ struct DecodedImageCacheTests {
         #expect(cache.image(forKey: raw) == nil)
     }
 
+    @Test("An oversized render keeps prefetch out until the bitmap is released")
+    func oversizeRenderAccounting() throws {
+        let cache = DecodedImageCache(totalCostLimitBytes: 128 * 128 * 4, availableMemoryBytes: { .max })
+        let thumb = makeTestCGImage(width: 128, height: 128)
+        cache.setImage(thumb, forKey: "before")
+        var result = try cache.withFullRAWBudget(width: 256, height: 256, demosaicing: true) {
+            #expect(cache.image(forKey: "before") == nil)
+            cache.setImage(thumb, forKey: "during")
+            #expect(cache.image(forKey: "during") == nil)
+            return makeTestCGImage(width: 256, height: 256)
+        }
+        cache.setImage(thumb, forKey: "handoff")
+        #expect(cache.image(forKey: "handoff") == nil)
+        #expect(result?.image.width == 256)
+        result = nil
+        cache.setImage(thumb, forKey: "after")
+        #expect(cache.image(forKey: "after") === thumb)
+    }
+
+    @Test("A visible thumbnail counts once and remains charged across a purge")
+    func displayAccounting() {
+        let cache = DecodedImageCache(totalCostLimitBytes: 2 * 128 * 128 * 4)
+        let thumbnail = makeTestCGImage(width: 128, height: 128)
+        cache.setImage(thumbnail, forKey: "visible")
+        let display = cache.holdForDisplay(thumbnail)
+        withExtendedLifetime(display) {
+            cache.setImage(makeTestCGImage(width: 128, height: 128), forKey: "other")
+            #expect(cache.image(forKey: "visible") != nil)
+            cache.clear()
+            cache.setImage(makeTestCGImage(width: 128, height: 128), forKey: "first")
+            cache.setImage(makeTestCGImage(width: 128, height: 128), forKey: "second")
+            #expect(cache.image(forKey: "first") == nil)
+            #expect(cache.image(forKey: "second") != nil)
+        }
+    }
+
     @Test("DecodedImageCache stores, retrieves, and clears decoded CGImages with correct keys")
     func storeRetrieveAndClearImages() {
         let cache = DecodedImageCache(totalCostLimitBytes: 10 * 1024 * 1024)

@@ -330,6 +330,11 @@ struct SMBIOPerformanceRegressionTests {
             mediaPair: nil,
             sidecarURL: nil
         )
+        let constrained = MediaPipeline(
+            cacheDirectoryURL: root.appendingPathComponent("local-cache"),
+            decodedCache: DecodedImageCache(availableMemoryBytes: { 1024 })
+        )
+        #expect(await constrained.loadPreviewImage(for: rawItem, previewSource: .preferRAW) == nil)
         let rawPreview = await pipeline.loadPreviewImage(for: rawItem, previewSource: .preferRAW, maxPixelSize: 2048)
         #expect(rawPreview == nil)
         #expect(await limiter.currentActiveCount == 0)
