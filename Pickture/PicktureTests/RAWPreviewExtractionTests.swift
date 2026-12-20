@@ -463,3 +463,63 @@ struct RAWPreviewExtractionTests {
         }
     }
 }
+
+private final class SonyFixtureBundle {}
+
+extension RAWPreviewExtractionTests {
+    // Optional local fixture. Place a portrait full-frame A7R III capture in
+    // PicktureTests/Fixtures/RAW as Sony42MP.ARW. Run on iOS as well as Mac.
+    @Test("Full RAW exceeds Sony’s embedded preview and survives a phone-sized cache budget")
+    func sonyFullResolution() async throws {
+        let bundle = Bundle(for: SonyFixtureBundle.self)
+        guard let url = bundle.url(forResource: "Sony42MP", withExtension: "ARW") else { return }
+        let preview = try #require(await PreviewLoader.extractImageThumbnailAsync(from: url, maxPixelSize: 2048))
+        let image = try #require(preview.image)
+        let full = try #require(await PreviewLoader.extractFullRAWAsync(from: url))
+        #expect(full.image.height > image.height)
+        #expect(full.image.width == 5304)
+        #expect(full.image.height == 7952)
+        let cache = DecodedImageCache(totalCostLimitBytes: 100 * 1024 * 1024)
+        let key = "sony#fullraw#native"
+        cache.setImage(full.image, forKey: key)
+        #expect(cache.image(forKey: key)?.height == full.image.height)
+        let disk = try #require(PreviewLoader.decodeCGImage(from: full.data))
+        #expect(disk.height == full.image.height)
+    }
+
+    @MainActor
+    @Test("Full RAW stays selected on a cold Sony load and after reloading from disk")
+    func sonyFirstLoad() async throws {
+        let bundle = Bundle(for: SonyFixtureBundle.self)
+        guard let url = bundle.url(forResource: "Sony42MP", withExtension: "ARW") else { return }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.copyItem(at: url, to: root.appendingPathComponent("sony.ARW"))
+        let cache = DecodedImageCache()
+        let session = CullingSession(storageRootURL: root.appendingPathComponent(".store"), decodedCache: cache)
+        try session.openFolder(at: root)
+        let item = try #require(session.items.first)
+        session.selectedItemID = item.id
+        session.setViewMode(.filmstrip)
+        _ = try #require(await session.loadPreviewImage(for: item))
+        let pipeline = session.mediaPipeline
+        let key = pipeline.fullRAWCacheKey(for: item)
+        #expect(await pipeline.cache.contains(key: key) == false)
+        #expect(await session.loadFullRAW(for: item)?.height == 7952)
+        #expect(session.previewRepresentation(for: item) == .fullRAW)
+        for _ in 0..<100 {
+            if await pipeline.cache.contains(key: key) { break }
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        #expect(await pipeline.cache.contains(key: key))
+        #expect(session.previewRepresentation(for: item) == .fullRAW)
+        cache.handleMemoryPressure()
+        #expect(session.previewRepresentation(for: item) == .fullRAW)
+        session.setViewMode(.grid)
+        #expect(session.inMemoryFullRAWImage(for: item) == nil)
+        session.setViewMode(.filmstrip)
+        #expect(await session.loadFullRAW(for: item)?.height == 7952)
+        #expect(session.previewRepresentation(for: item) == .fullRAW)
+    }
+}

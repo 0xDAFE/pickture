@@ -3,21 +3,29 @@ import CoreGraphics
 // Gesture and ZoomLock scales are relative to fit. Only pixel limits and
 // readouts change when the same framing gets a higher-resolution bitmap.
 nonisolated struct FilmstripZoom: Equatable {
+    static let defaultMaximumPercent = 400
+    static let maximumPercentRange = 100...1000
+
     let imageSize: CGSize
     let containerSize: CGSize
     let nativeScale: CGFloat
     let isPlaceholder: Bool
+    let maximum: CGFloat
 
-    init(imageSize: CGSize, containerSize: CGSize, displayScale: CGFloat, isPlaceholder: Bool = false) {
+    init(
+        imageSize: CGSize, containerSize: CGSize, displayScale: CGFloat,
+        isPlaceholder: Bool = false, maximumPercent: Int = Self.defaultMaximumPercent
+    ) {
         self.isPlaceholder = isPlaceholder
         self.imageSize = imageSize
         self.containerSize = containerSize
         let fitted = CullingLayoutCalculator.fittedImageSize(imageSize: imageSize, in: containerSize)
         let pixels = fitted.width * displayScale
         nativeScale = pixels > 0 && imageSize.width > 0 ? imageSize.width / pixels : 1
+        let limit = Self.maximumPercentRange.contains(maximumPercent) ? maximumPercent : Self.defaultMaximumPercent
+        maximum = max(1, nativeScale * CGFloat(limit) / 100)
     }
 
-    var maximum: CGFloat { max(1, nativeScale * 1.5) }
     var doubleTap: CGFloat { max(1, nativeScale) }
 
     func panOffset(for anchor: CGPoint, at scale: CGFloat) -> CGSize {

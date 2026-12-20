@@ -319,7 +319,7 @@ final class MediaPipeline {
             let file = item.preferredFile(for: actual)
             // Earlier paired keys could contain either representation.
             let pair = item.isMediaPair ? "#pair-v2" : ""
-            let preview = kind == .preview ? "#preview" : ""
+            let preview = kind == .preview ? (file.formatKind == .raster ? "#preview#raster-v2" : "#preview") : ""
             return "\(file.id)\(pair)\(preview)#\(actual.rawValue)#\(maxPixelSize)"
         }
     }
@@ -334,7 +334,7 @@ final class MediaPipeline {
 
     nonisolated func fullRAWCacheKey(for item: MediaItem) -> String {
         let rawFile = item.mediaPair?.rawFile ?? item.primaryFile
-        return "\(rawFile.id)#fullraw#preferRAW"
+        return "\(rawFile.id)#fullraw#native-v2#preferRAW"
     }
 
     func isThumbnailCached(for item: MediaItem, previewSource: PreviewSource, maxPixelSize: Int = 360) async -> Bool {

@@ -98,7 +98,7 @@ struct PicktureApp: App {
     static func handleBackgroundTransition(session: CullingSession) {
         DecodedImageCache.shared.clear()
         MetalDownsampler.clearCaches()
-        session.purgeTransientMemory()
+        session.purgeTransientMemory(includingDisplayedImage: true)
         Task {
             await session.flushPendingWrites()
             await session.flushMediaCacheIndex()

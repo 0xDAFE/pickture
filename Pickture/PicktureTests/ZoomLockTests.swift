@@ -12,11 +12,24 @@ struct ZoomLockTests {
         let preview = FilmstripZoom(imageSize: CGSize(width: 2048, height: 1366), containerSize: canvas, displayScale: 2)
         let raw = FilmstripZoom(imageSize: CGSize(width: 7952, height: 5304), containerSize: canvas, displayScale: 2)
         #expect(preview.doubleTap == 1.28)
-        #expect(preview.percent(at: preview.maximum) == 150)
-        #expect(raw.percent(at: preview.maximum) == 39)
+        #expect(preview.percent(at: preview.maximum) == 400)
+        #expect(raw.percent(at: preview.maximum) == 103)
         #expect(raw.doubleTap == 4.97)
         #expect(raw.percent(at: raw.doubleTap) == 100)
-        #expect(abs(raw.maximum - 7.455) < 0.001)
+        #expect(abs(raw.maximum - 19.88) < 0.001)
+    }
+
+    @Test("Custom zoom limits apply to pinch without changing native double tap", arguments: [100, 150, 400, 650, 1000])
+    func customMaximumZoom(percent: Int) {
+        let zoom = FilmstripZoom(
+            imageSize: CGSize(width: 4000, height: 3000),
+            containerSize: CGSize(width: 800, height: 600),
+            displayScale: 2, maximumPercent: percent
+        )
+        let pinch = FilmstripPinch(start: .zero, location: .zero, magnification: 100)
+        let settled = pinch.scale(from: 1, maximum: zoom.maximum)
+        #expect(zoom.percent(at: settled) == percent)
+        #expect(zoom.percent(at: zoom.doubleTap) == 100)
     }
 
     @Test("Double tap stays fitted when the image already displays at or above native resolution")
@@ -56,7 +69,7 @@ struct ZoomLockTests {
         let tiny = FilmstripZoom(imageSize: CGSize(width: 160, height: 120), containerSize: canvas, displayScale: 2)
         #expect(tiny.maximum == 1)
         #expect(tiny.doubleTap == 1)
-        #expect(tiny.percent(at: 1) > 150)
+        #expect(tiny.percent(at: 1) > 400)
     }
 
     @Test("Pinch overshoot is elastic only during the gesture")

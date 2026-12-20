@@ -81,6 +81,9 @@ public nonisolated final class DecodedImageCache: @unchecked Sendable {
 
     private let thumbnailCache = NSCache<NSString, CGImageBox>()
     private let previewCache = NSCache<NSString, CGImageBox>()
+    // One explicitly requested sensor bitmap may exceed the entire preview
+    // budget. Keep at most one such image, still evictable on memory pressure.
+    private let oversizedRAW = NSCache<NSString, CGImageBox>()
     private let previewCacheDelegate = PreviewCacheEvictionDelegate()
     private let configLock = NSLock()
     private var _totalCostLimitBytes: Int
@@ -116,6 +119,8 @@ public nonisolated final class DecodedImageCache: @unchecked Sendable {
         thumbnailCache.name = "com.pickture.DecodedImageCache.thumbnails"
         previewCache.name = "com.pickture.DecodedImageCache.previews"
         previewCache.delegate = previewCacheDelegate
+        oversizedRAW.countLimit = 1
+        oversizedRAW.delegate = previewCacheDelegate
         applyLimitsLocked()
         self.memoryPressureObserver = MemoryPressureObserver { [weak self] in
             self?.handleMemoryPressure()
@@ -159,6 +164,9 @@ public nonisolated final class DecodedImageCache: @unchecked Sendable {
 
     public func image(forKey key: String) -> CGImage? {
         let nsKey = key as NSString
+        if key.contains("#fullraw#"), let large = oversizedRAW.object(forKey: nsKey) {
+            return large.image
+        }
         if Self.isHighResolutionKey(key) {
             return previewCache.object(forKey: nsKey)?.image ?? thumbnailCache.object(forKey: nsKey)?.image
         } else {
@@ -171,6 +179,14 @@ public nonisolated final class DecodedImageCache: @unchecked Sendable {
         let nsKey = key as NSString
         let box = CGImageBox(key: key, image: image)
         let isHighRes = Self.isHighResolutionKey(key) || max(image.width, image.height) > Self.highResDimensionThreshold
+        if key.contains("#fullraw#") {
+            if cost > previewCache.totalCostLimit {
+                previewCache.removeObject(forKey: nsKey)
+                oversizedRAW.setObject(box, forKey: nsKey, cost: cost)
+                return
+            }
+            oversizedRAW.removeObject(forKey: nsKey)
+        }
         if isHighRes {
             thumbnailCache.removeObject(forKey: nsKey)
             previewCache.setObject(box, forKey: nsKey, cost: cost)
@@ -182,11 +198,13 @@ public nonisolated final class DecodedImageCache: @unchecked Sendable {
 
     public func removeImage(forKey key: String) {
         let nsKey = key as NSString
+        oversizedRAW.removeObject(forKey: nsKey)
         thumbnailCache.removeObject(forKey: nsKey)
         previewCache.removeObject(forKey: nsKey)
     }
 
     public func clear() {
+        oversizedRAW.removeAllObjects()
         thumbnailCache.removeAllObjects()
         previewCache.removeAllObjects()
     }

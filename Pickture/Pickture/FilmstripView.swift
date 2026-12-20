@@ -88,6 +88,14 @@ private struct FilmstripConflictBannerView: View {
     }
 }
 
+private struct FilmstripZoomPercentKey: PreferenceKey {
+    static let defaultValue: Int? = nil
+
+    static func reduce(value: inout Int?, nextValue: () -> Int?) {
+        value = nextValue() ?? value
+    }
+}
+
 struct FilmstripMainCanvasSection<DrawerHandle: View>: View {
     let session: CullingSession
     @ViewBuilder let drawerHandle: () -> DrawerHandle
@@ -165,8 +173,9 @@ struct FilmstripMainCanvasSection<DrawerHandle: View>: View {
                         )
                     }
 
-                    // Top overlay info badge & Bottom floating curation controls
-                    VStack {
+                }
+                .overlayPreferenceValue(FilmstripZoomPercentKey.self) { percent in
+                    VStack(alignment: .trailing, spacing: 0) {
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(currentItem.displayFileName)
@@ -189,6 +198,18 @@ struct FilmstripMainCanvasSection<DrawerHandle: View>: View {
                             }
                         }
                         .padding(isCompactHeight ? 8 : 12)
+
+                        if let percent {
+                            Text("\(percent)%")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(.black.opacity(0.65), in: Capsule())
+                                .padding(.trailing, isCompactHeight ? 8 : 12)
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
+                        }
 
                         Spacer()
 
@@ -1311,7 +1332,6 @@ struct FilmstripImageCanvasView: View {
 
     private var decodedImage: CGImage? {
         if (session.previewSource == .preferRAW || !item.isMediaPair),
-           session.isFullRAWLoaded(for: item),
            let fullRaw = session.inMemoryFullRAWImage(for: item) {
             return fullRaw
         }
@@ -1372,7 +1392,8 @@ struct FilmstripImageCanvasView: View {
             let resolvedImage = decoded ?? session.inMemoryThumbnailImage(for: item, maxPixelSize: 360)
             let imageSize = imageSize(for: resolvedImage)
             let zoom = FilmstripZoom(
-                imageSize: imageSize, containerSize: geo.size, displayScale: displayScale, isPlaceholder: decoded == nil
+                imageSize: imageSize, containerSize: geo.size, displayScale: displayScale,
+                isPlaceholder: decoded == nil, maximumPercent: zoomPreferences.maximumPercent
             )
             let effectiveScale = pinch?.scale(from: zoomScale, maximum: zoom.maximum, elastic: true) ?? zoomScale
             let isSwipeCullingActive = session.isSwipeModeEnabled && effectiveScale <= 1.0
@@ -1389,18 +1410,10 @@ struct FilmstripImageCanvasView: View {
                 : .zero
 
             previewContent(effectiveScale: effectiveScale, resolvedImage: resolvedImage, currentPan: currentPan, tiltAngle: tiltAngle, isSwipeOffsetActive: isSwipeCullingActive || isSwipeNavActive)
-                .overlay(alignment: .topTrailing) {
-                    if zoomPreferences.showZoom && resolvedImage != nil {
-                        Text("\(zoom.percent(at: effectiveScale))%")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(.black.opacity(0.65), in: Capsule())
-                            .padding(12)
-                            .allowsHitTesting(false)
-                    }
-                }
+                .preference(
+                    key: FilmstripZoomPercentKey.self,
+                    value: zoomPreferences.showZoom && resolvedImage != nil ? zoom.percent(at: effectiveScale) : nil
+                )
                 .gesture(
                     SpatialTapGesture(count: 2)
                         .exclusively(before: TapGesture())

@@ -801,6 +801,61 @@ struct CullingSessionFilmstripAndShortcutTests {
         #expect(session.previewRepresentation(for: item) == .rawPreview)
     }
 
+    @Test("The first Full RAW stays on the selected canvas after cache eviction")
+    func activeFullRAWAfterEviction() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let rawURL = root.appendingPathComponent("first.ARW")
+        try createTestJPEG(at: rawURL)
+        try createTestJPEG(at: root.appendingPathComponent("next.ARW"))
+        let cache = DecodedImageCache(totalCostLimitBytes: 1024)
+        let session = CullingSession(storageRootURL: root.appendingPathComponent(".store"), decodedCache: cache)
+        try session.openFolder(at: root)
+        let item = try #require(session.items.first)
+        session.selectedItemID = item.id
+        session.setViewMode(.filmstrip)
+        let image = try #require(await session.loadFullRAW(for: item))
+        #expect(!session.isLoadingFullRAW(for: item))
+        #expect(session.previewRepresentation(for: item) == .fullRAW)
+        cache.handleMemoryPressure()
+        #expect(session.mediaPipeline.inMemoryFullRAWImage(for: item) == nil)
+        #expect(session.previewRepresentation(for: item) == .fullRAW)
+        session.purgeTransientMemory()
+        #expect(session.inMemoryFullRAWImage(for: item) === image)
+        session.selectedItemID = session.items.last?.id
+        #expect(session.inMemoryFullRAWImage(for: item) == nil)
+    }
+
+    @Test("Displayed Full RAW is released on raster switch, explicit cache clear and backgrounding")
+    func releaseDisplayedFullRAW() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try createTestJPEG(at: root.appendingPathComponent("pair.ARW"))
+        try createTestJPEG(at: root.appendingPathComponent("pair.JPG"))
+        let cache = DecodedImageCache()
+        let session = CullingSession(storageRootURL: root.appendingPathComponent(".store"), decodedCache: cache)
+        try session.openFolder(at: root)
+        let item = try #require(session.items.first)
+        #expect(item.isMediaPair)
+        session.selectedItemID = item.id
+        session.setViewMode(.filmstrip)
+        session.setPreviewSource(.preferRAW)
+        _ = try #require(await session.loadFullRAW(for: item))
+        cache.clear()
+        #expect(session.previewRepresentation(for: item) == .fullRAW)
+        session.setPreviewSource(.preferRaster)
+        #expect(session.inMemoryFullRAWImage(for: item) == nil)
+
+        session.setPreviewSource(.preferRAW)
+        _ = try #require(await session.loadFullRAW(for: item))
+        await session.clearMediaCache()
+        #expect(session.previewRepresentation(for: item) == .rawPreview)
+
+        _ = try #require(await session.loadFullRAW(for: item))
+        session.purgeTransientMemory(includingDisplayedImage: true)
+        #expect(session.previewRepresentation(for: item) == .rawPreview)
+    }
+
     @Test("FullRAWActionButton renders stable Button view across idle and loading states")
     func fullRAWActionButtonViewStructureStability() async throws {
         let root = try makeTemporaryDirectory()

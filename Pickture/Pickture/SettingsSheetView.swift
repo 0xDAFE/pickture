@@ -27,6 +27,7 @@ struct FilmstripRatingSection: View {
 }
 
 struct FilmstripZoomPreferences: DynamicProperty {
+    @AppStorage("filmstrip.maximumZoomPercent") var maximumPercent = FilmstripZoom.defaultMaximumPercent
     @AppStorage("filmstrip.showZoom") var showZoom = false
 }
 
@@ -115,6 +116,16 @@ struct SettingsSheetView: View {
                 Section {
                     FilmstripDockPicker(session: session)
 
+                    Stepper(
+                        value: zoomPreferences.$maximumPercent,
+                        in: FilmstripZoom.maximumPercentRange,
+                        step: 50
+                    ) {
+                        LabeledContent("Maximum Zoom") {
+                            Text("\(zoomPreferences.maximumPercent)%")
+                                .monospacedDigit()
+                        }
+                    }
                     Toggle("Show Zoom Percentage", isOn: zoomPreferences.$showZoom)
                     Toggle("Edge Tap Navigation", isOn: $session.isBorderTapNavigationEnabled)
                 } header: {

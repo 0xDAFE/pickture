@@ -1,5 +1,6 @@
 import AVFoundation
 import CoreGraphics
+import CoreImage
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -303,8 +304,13 @@ nonisolated enum PreviewLoader {
         } else {
             embedded = await runEmbedded()
         }
+        // Local camera JPEGs may expose only a tiny EXIF thumbnail. Keep it
+        // as a fallback while requesting a Filmstrip-sized raster decode.
         if let embedded {
-            return embedded
+            guard !isRaw, allowFullDecodeFallback, maxPixelSize >= 1024,
+                  let image = embedded.image, max(image.width, image.height) < 1024 else {
+                return embedded
+            }
         }
 
         guard !Task.isCancelled else { return nil }
@@ -328,13 +334,15 @@ nonisolated enum PreviewLoader {
             }
         }
 
+        let fallback: PreviewExtractionResult?
         if useHeavyDecodeLimiter {
-            return await HeavyDecodeLimiter.shared.withPermitIfNotCancelled {
+            fallback = await HeavyDecodeLimiter.shared.withPermitIfNotCancelled {
                 await runFallback()
             }
         } else {
-            return await runFallback()
+            fallback = await runFallback()
         }
+        return Task.isCancelled ? nil : (fallback ?? embedded)
     }
 
     private static func extractFullDecodeFallback(
@@ -875,11 +883,25 @@ nonisolated enum PreviewLoader {
         }
     }
 
+    #if os(iOS)
+    private static let rawContext = CIContext(options: [.cacheIntermediates: false])
+    #endif
+
     static func extractFullRAW(from url: URL, isCancelled: () -> Bool = { false }) -> (image: CGImage, data: Data)? {
         guard !isCancelled() else { return nil }
         // Scope source and fullCGImage inside autoreleasepool so the unrotated full-resolution
         // bitmap is released before encodeToHEIC allocates its output buffer.
         let oriented: CGImage? = autoreleasepool {
+            #if os(iOS)
+            // ImageIO can return the embedded JPEG even for a full-image
+            // request on iOS. Core Image applies the RAW orientation itself.
+            if let raw = CIRAWFilter(imageURL: url) {
+                raw.scaleFactor = 1
+                guard !isCancelled(), let output = raw.outputImage else { return nil }
+                return rawContext.createCGImage(output, from: output.extent, format: .RGBA8,
+                                                colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
+            }
+            #endif
             let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
             guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary),
                   CGImageSourceGetCount(source) > 0 else {
@@ -903,10 +925,11 @@ nonisolated enum PreviewLoader {
         guard let oriented, !isCancelled() else {
             return nil
         }
-        guard let encoded = encodeToHEIC(cgImage: oriented), !isCancelled() else {
-            return nil
-        }
-        return (image: oriented, data: encoded.data)
+        // A failed cache encode must not discard a usable full-size bitmap.
+        // MediaPipeline skips disk persistence for an empty payload.
+        let encoded = encodeToHEIC(cgImage: oriented)
+        guard !isCancelled() else { return nil }
+        return (image: oriented, data: encoded?.data ?? Data())
     }
 
     static func encodeToHEIC(cgImage: CGImage, quality: Double = 0.88) -> (data: Data, format: String)? {

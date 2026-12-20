@@ -20,6 +20,21 @@ struct DecodedImageCacheTests {
         return ctx.makeImage()!
     }
 
+    @Test("Only one oversized Full RAW survives the preview budget and pressure clears it")
+    func oversizedFullRAW() {
+        let cache = DecodedImageCache(totalCostLimitBytes: 1024)
+        let image = makeTestCGImage()
+        let first = "one#fullraw#native"
+        let second = "two#fullraw#native"
+        cache.setImage(image, forKey: first)
+        #expect(cache.image(forKey: first) != nil)
+        cache.setImage(image, forKey: second)
+        #expect(cache.image(forKey: first) == nil)
+        #expect(cache.image(forKey: second) != nil)
+        cache.handleMemoryPressure()
+        #expect(cache.image(forKey: second) == nil)
+    }
+
     @Test("DecodedImageCache stores, retrieves, and clears decoded CGImages with correct keys")
     func storeRetrieveAndClearImages() {
         let cache = DecodedImageCache(totalCostLimitBytes: 10 * 1024 * 1024)
