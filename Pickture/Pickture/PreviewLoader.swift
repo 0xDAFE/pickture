@@ -1,5 +1,6 @@
 import AVFoundation
 import CoreGraphics
+import CoreImage
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -140,6 +141,7 @@ nonisolated enum PreviewLoader {
         for item: MediaItem,
         previewSource: PreviewSource,
         maxPixelSize: Int = 360,
+        cache: DecodedImageCache = .shared,
         allowFullDecodeFallback: Bool = true,
         useHeavyDecodeLimiter: Bool = true
     ) async -> PreviewExtractionResult? {
@@ -150,6 +152,7 @@ nonisolated enum PreviewLoader {
             if let result = await extractImageThumbnailAsync(
                 from: file.url,
                 maxPixelSize: maxPixelSize,
+                cache: cache,
                 allowFullDecodeFallback: allowFullDecodeFallback,
                 useHeavyDecodeLimiter: useHeavyDecodeLimiter
             ) {
@@ -162,6 +165,7 @@ nonisolated enum PreviewLoader {
                 var result = await extractImageThumbnailAsync(
                     from: item.preferredFile(for: alternate).url,
                     maxPixelSize: maxPixelSize,
+                    cache: cache,
                     allowFullDecodeFallback: allowFullDecodeFallback,
                     useHeavyDecodeLimiter: useHeavyDecodeLimiter
                 )
@@ -259,6 +263,7 @@ nonisolated enum PreviewLoader {
     static func extractImageThumbnailAsync(
         from url: URL,
         maxPixelSize: Int = 360,
+        cache: DecodedImageCache = .shared,
         allowFullDecodeFallback: Bool = true,
         useHeavyDecodeLimiter: Bool = true
     ) async -> PreviewExtractionResult? {
@@ -303,8 +308,13 @@ nonisolated enum PreviewLoader {
         } else {
             embedded = await runEmbedded()
         }
+        // Local camera JPEGs may expose only a tiny EXIF thumbnail. Keep it
+        // as a fallback while requesting a Filmstrip-sized raster decode.
         if let embedded {
-            return embedded
+            guard !isRaw, allowFullDecodeFallback, maxPixelSize >= 1024,
+                  let image = embedded.image, max(image.width, image.height) < 1024 else {
+                return embedded
+            }
         }
 
         guard !Task.isCancelled else { return nil }
@@ -323,69 +333,68 @@ nonisolated enum PreviewLoader {
                     from: url,
                     isRaw: isRaw,
                     maxPixelSize: maxPixelSize,
+                    cache: cache,
                     isCancelled: isCancelled
                 )
             }
         }
 
+        let fallback: PreviewExtractionResult?
         if useHeavyDecodeLimiter {
-            return await HeavyDecodeLimiter.shared.withPermitIfNotCancelled {
+            fallback = await HeavyDecodeLimiter.shared.withPermitIfNotCancelled {
                 await runFallback()
             }
         } else {
-            return await runFallback()
+            fallback = await runFallback()
         }
+        return Task.isCancelled ? nil : (fallback ?? embedded)
     }
 
     private static func extractFullDecodeFallback(
         from url: URL,
         isRaw: Bool,
         maxPixelSize: Int,
+        cache: DecodedImageCache = .shared,
         isCancelled: () -> Bool = { false }
     ) -> PreviewExtractionResult? {
         guard !isCancelled() else { return nil }
-        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
-        let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary)
-        guard let source, CGImageSourceGetCount(source) > 0 else {
-            if isRaw, !isCancelled(),
-               let tiffResult = extractTIFFHintFullDecode(from: url, maxPixelSize: maxPixelSize, isCancelled: isCancelled) {
-                return PreviewExtractionResult(image: tiffResult.image, jpegData: tiffResult.jpegData, strategy: .fullDecodeFallback)
+        // Even a bounded ImageIO thumbnail request may demosaic the entire RAW.
+        let native = isRaw ? CIRAWFilter(imageURL: url)?.nativeSize : nil
+        func attempt(tiffHint: Bool) throws -> PreviewExtractionResult? {
+            var options: [CFString: Any] = [kCGImageSourceShouldCache: false]
+            if tiffHint { options[kCGImageSourceTypeIdentifierHint] = UTType.tiff.identifier }
+            guard !isCancelled(), let source = CGImageSourceCreateWithURL(url as CFURL, options as CFDictionary),
+                  CGImageSourceGetCount(source) > 0 else { return nil }
+            func thumbnail() -> CGImage? {
+                let settings: [CFString: Any] = [
+                    kCGImageSourceShouldCacheImmediately: true,
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+                ]
+                return CGImageSourceCreateThumbnailAtIndex(source, 0, settings as CFDictionary)
             }
-            return nil
-        }
-
-        if let thumbResult: PreviewExtractionResult = autoreleasepool(invoking: {
-            guard !isCancelled() else { return nil }
-            let fallbackOptions: [CFString: Any] = [
-                kCGImageSourceShouldCache: false,
-                kCGImageSourceShouldCacheImmediately: true,
-                kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
-            ]
-            if let fallbackCGImage = CGImageSourceCreateThumbnailAtIndex(source, 0, fallbackOptions as CFDictionary),
-               let jpegData = encodeToJPEG(cgImage: fallbackCGImage) {
-                return PreviewExtractionResult(image: fallbackCGImage, jpegData: jpegData, strategy: .fullDecodeFallback)
+            if !isRaw, let image = thumbnail(), let data = encodeToJPEG(cgImage: image) {
+                return PreviewExtractionResult(image: image, jpegData: data, strategy: .fullDecodeFallback)
             }
-            return nil
-        }) {
-            return thumbResult
+            let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+            let width = max(Int(native?.width ?? 0), props?[kCGImagePropertyPixelWidth] as? Int ?? 0)
+            let height = max(Int(native?.height ?? 0), props?[kCGImagePropertyPixelHeight] as? Int ?? 0)
+            guard width > 0, height > 0 else { return nil }
+            let bitmap = try cache.withFullRAWBudget(width: width, height: height, demosaicing: isRaw) {
+                guard !isCancelled() else { return nil }
+                if isRaw, let image = thumbnail() { return image }
+                return decodeFullImageAndDownsample(
+                    source: source, url: url, maxPixelSize: maxPixelSize, isCancelled: isCancelled
+                )
+            }
+            guard let bitmap, !isCancelled(), let data = encodeToJPEG(cgImage: bitmap.image) else { return nil }
+            return PreviewExtractionResult(image: bitmap.image, jpegData: data, strategy: .fullDecodeFallback)
         }
-
-        guard !isCancelled() else { return nil }
-
-        if let downsampled = decodeFullImageAndDownsample(source: source, url: url, maxPixelSize: maxPixelSize, isCancelled: isCancelled),
-           let jpegData = encodeToJPEG(cgImage: downsampled) {
-            return PreviewExtractionResult(image: downsampled, jpegData: jpegData, strategy: .fullDecodeFallback)
+        return try? autoreleasepool {
+            if let result = try attempt(tiffHint: false) { return result }
+            return isRaw ? try attempt(tiffHint: true) : nil
         }
-
-        if isRaw, !isCancelled(),
-           let tiffResult = extractTIFFHintFullDecode(from: url, maxPixelSize: maxPixelSize, isCancelled: isCancelled) {
-            return PreviewExtractionResult(image: tiffResult.image, jpegData: tiffResult.jpegData, strategy: .fullDecodeFallback)
-        }
-
-        return nil
     }
 
     private static func decodeFullImageAndDownsample(
@@ -413,46 +422,6 @@ nonisolated enum PreviewLoader {
             }
             return scaled
         }
-    }
-
-    private static func extractTIFFHintFullDecode(
-        from url: URL,
-        maxPixelSize: Int,
-        isCancelled: () -> Bool = { false }
-    ) -> (image: CGImage, jpegData: Data)? {
-        guard !isCancelled() else { return nil }
-        let tiffHintOptions: [CFString: Any] = [
-            kCGImageSourceShouldCache: false,
-            kCGImageSourceTypeIdentifierHint: UTType.tiff.identifier
-        ]
-        guard let tiffSource = CGImageSourceCreateWithURL(url as CFURL, tiffHintOptions as CFDictionary),
-              CGImageSourceGetCount(tiffSource) > 0 else {
-            return nil
-        }
-        if let thumbResult: (image: CGImage, jpegData: Data) = autoreleasepool(invoking: {
-            guard !isCancelled() else { return nil }
-            let fallbackOptions: [CFString: Any] = [
-                kCGImageSourceShouldCache: false,
-                kCGImageSourceShouldCacheImmediately: true,
-                kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
-            ]
-            if let cgImage = CGImageSourceCreateThumbnailAtIndex(tiffSource, 0, fallbackOptions as CFDictionary),
-               let jpegData = encodeToJPEG(cgImage: cgImage) {
-                return (cgImage, jpegData)
-            }
-            return nil
-        }) {
-            return thumbResult
-        }
-        guard !isCancelled() else { return nil }
-        if let downsampled = decodeFullImageAndDownsample(source: tiffSource, url: url, maxPixelSize: maxPixelSize, isCancelled: isCancelled),
-           let jpegData = encodeToJPEG(cgImage: downsampled) {
-            return (downsampled, jpegData)
-        }
-        return nil
     }
 
     private static func extractEmbeddedJPEGFromHeaderPrefix(
@@ -866,51 +835,84 @@ nonisolated enum PreviewLoader {
         }
     }
 
-    @concurrent
-    static func extractFullRAWAsync(from url: URL) async -> (image: CGImage, data: Data)? {
-        guard !Task.isCancelled else { return nil }
-        return await BlockingIOExecutor.runCancellable(qos: .userInitiated) { isCancelled in
-            guard !isCancelled() else { return nil }
-            return extractFullRAW(from: url, isCancelled: isCancelled)
-        }
+    nonisolated struct FullRAW: Sendable {
+        let bitmap: DecodedImageCache.DisplayImage
+        let data: Data?
+        var image: CGImage { bitmap.image }
     }
 
-    static func extractFullRAW(from url: URL, isCancelled: () -> Bool = { false }) -> (image: CGImage, data: Data)? {
+    @concurrent
+    static func extractFullRAWAsync(
+        from url: URL, cache: DecodedImageCache = .shared
+    ) async throws -> FullRAW? {
+        let result: Result<FullRAW?, Error>? = await BlockingIOExecutor.runCancellable(qos: .userInitiated) { isCancelled in
+            Result { try extractFullRAW(from: url, cache: cache, isCancelled: isCancelled) }
+        }
+        return try result?.get()
+    }
+
+    private static let rawContext = CIContext(options: [.cacheIntermediates: false])
+
+    static func extractFullRAW(
+        from url: URL, cache: DecodedImageCache = .shared, isCancelled: () -> Bool = { false }
+    ) throws -> FullRAW? {
         guard !isCancelled() else { return nil }
-        // Scope source and fullCGImage inside autoreleasepool so the unrotated full-resolution
-        // bitmap is released before encodeToHEIC allocates its output buffer.
-        let oriented: CGImage? = autoreleasepool {
-            let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
-            guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary),
-                  CGImageSourceGetCount(source) > 0 else {
-                return nil
+        let oriented: DecodedImageCache.DisplayImage? = try autoreleasepool {
+            // ImageIO can return the embedded JPEG even for a full-image
+            // request on iOS. Core Image applies the RAW orientation itself.
+            let options = [kCGImageSourceShouldCache: false] as CFDictionary
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, options),
+                  let identifier = CGImageSourceGetType(source),
+                  let type = UTType(identifier as String) else { return nil }
+            if type.conforms(to: .rawImage), let raw = CIRAWFilter(imageURL: url) {
+                raw.scaleFactor = 1
+                let size = raw.nativeSize
+                return try cache.withFullRAWBudget(width: Int(size.width), height: Int(size.height), demosaicing: true) {
+                    guard !isCancelled(), let output = raw.outputImage else { return nil }
+                    let extent = output.extent
+                    guard (extent.width == size.width && extent.height == size.height)
+                       || (extent.width == size.height && extent.height == size.width) else { return nil }
+                    return rawContext.createCGImage(output, from: extent, format: .RGB10,
+                                                    colorSpace: CGColorSpace(name: CGColorSpace.displayP3))
+                }
             }
-            guard !isCancelled() else { return nil }
-            let decodeOptions: [CFString: Any] = [
-                kCGImageSourceShouldCache: false,
-                kCGImageSourceShouldCacheImmediately: true
-            ]
-            guard let fullCGImage = CGImageSourceCreateImageAtIndex(source, 0, decodeOptions as CFDictionary) else {
-                return nil
+            // Some RAW containers are reported as TIFF or JPEG by ImageIO.
+            guard MediaFormatKind.classify(fileExtension: url.pathExtension) == .raster,
+                  type.conforms(to: .image), !type.conforms(to: .rawImage) else { return nil }
+            return try decodeFullSize(source: source, cache: cache, isCancelled: isCancelled)
+        }
+        guard let oriented, !isCancelled() else { return nil }
+        let encoded = encodeToHEIC(cgImage: oriented.image)
+        guard !isCancelled() else { return nil }
+        return FullRAW(bitmap: oriented, data: encoded?.data)
+    }
+
+    static func decodeFullSize(
+        source: CGImageSource, cache: DecodedImageCache, isCancelled: () -> Bool
+    ) throws -> DecodedImageCache.DisplayImage? {
+        guard let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = props[kCGImagePropertyPixelWidth] as? Int,
+              let height = props[kCGImagePropertyPixelHeight] as? Int else { return nil }
+        return try cache.withFullRAWBudget(width: width, height: height, demosaicing: false) {
+            let options = [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
+            guard !isCancelled(), let image = CGImageSourceCreateImageAtIndex(source, 0, options),
+                  image.width == width, image.height == height, !isCancelled() else { return nil }
+            if let orientation = props[kCGImagePropertyOrientation] as? UInt32 {
+                return applyOrientation(cgImage: image, orientation: orientation)
             }
-            guard !isCancelled() else { return nil }
-            let containerOrientation = extractContainerOrientation(from: source, url: url)
-            if let containerOrientation, containerOrientation != .up {
-                return applyOrientation(cgImage: fullCGImage, orientation: containerOrientation)
-            }
-            return fullCGImage
+            return image
         }
-        guard let oriented, !isCancelled() else {
-            return nil
-        }
-        guard let encoded = encodeToHEIC(cgImage: oriented), !isCancelled() else {
-            return nil
-        }
-        return (image: oriented, data: encoded.data)
     }
 
     static func encodeToHEIC(cgImage: CGImage, quality: Double = 0.88) -> (data: Data, format: String)? {
         autoreleasepool {
+            if cgImage.bitsPerComponent >= 10, let space = cgImage.colorSpace,
+               let data = try? rawContext.heif10Representation(
+                   of: CIImage(cgImage: cgImage), colorSpace: space,
+                   options: [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): quality]
+               ) {
+                return (data, "heic")
+            }
             let cfData = NSMutableData()
             if let destination = CGImageDestinationCreateWithData(cfData, UTType.heic.identifier as CFString, 1, nil) {
                 let options: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]

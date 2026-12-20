@@ -2,196 +2,258 @@ import CoreGraphics
 import Foundation
 import os
 
-nonisolated private final class CGImageBox: NSObject {
-    let key: String
-    let image: CGImage
-
-    init(key: String, image: CGImage) {
-        self.key = key
-        self.image = image
-    }
+nonisolated enum FullRAWFailure: Error, Sendable {
+    case insufficientMemory
+    case unavailable
 }
 
-/// Relays `NSCache` evictions for `#fullraw#` preview keys without holding locks across callbacks.
-///
-/// - Note: Concurrency Safety Invariant: Marked `@unchecked Sendable` because mutable observer
-///   storage is protected solely by `observersLock` (`OSAllocatedUnfairLock`) and handlers are copied
-///   out before invocation.
-nonisolated private final class PreviewCacheEvictionDelegate: NSObject, NSCacheDelegate, @unchecked Sendable {
-    private let observersLock = OSAllocatedUnfairLock<[UUID: @Sendable (String) -> Void]>(initialState: [:])
-
-    func addObserver(_ handler: @escaping @Sendable (String) -> Void) -> UUID {
-        let id = UUID()
-        observersLock.withLock { state in
-            state[id] = handler
-        }
-        return id
-    }
-
-    func removeObserver(_ id: UUID) {
-        observersLock.withLock { state in
-            _ = state.removeValue(forKey: id)
-        }
-    }
-
-    func cache(_ cache: NSCache<AnyObject, AnyObject>, willEvictObject obj: Any) {
-        guard let box = obj as? CGImageBox, box.key.contains("#fullraw#") else { return }
-        let handlers = observersLock.withLock { Array($0.values) }
-        for handler in handlers {
-            handler(box.key)
-        }
-    }
-}
-
-/// A thread-safe, tier-separated bounded in-memory cache of decoded uncompressed pixel buffers (`CGImage`).
-///
-/// Thumbnails (<= 512px) and high-resolution previews / full RAWs are stored in isolated `NSCache` tiers
-/// so scrolling through hundreds of 360px grid or filmstrip thumbnails cannot evict 2048px Filmstrip
-/// previews or the ADR-0007 immediate predecessor (`i - 1`).
-///
-/// - Note: Concurrency Safety Invariant: Marked `@unchecked Sendable` because the underlying storage
-///   uses `NSCache<NSString, CGImageBox>` instances (internally synchronized) and an `NSLock` for
-///   limit configuration updates.
+/// A single byte budget across thumbnails, previews and full-resolution images.
+/// All mutable storage and LRU lists are protected by lock. Observers run unlocked.
 public nonisolated final class DecodedImageCache: @unchecked Sendable {
     public static let shared = DecodedImageCache()
+    public static let defaultTotalCostLimitBytes = recommendedMemoryBudgetBytes()
 
-    private static let highResDimensionThreshold = 512
-    private static let tierSplitBudgetThresholdBytes = 64 * 1024 * 1024
-
-    public static let defaultTotalCostLimitBytes: Int = recommendedMemoryBudgetBytes()
-
-    /// Computes a safe default pixel cache budget scaled to physical device RAM.
-    /// On iOS/iPadOS, caps between 96 MB and 192 MB to stay well below jetsam OOM limits
-    /// while leaving headroom for SwiftUI/CoreAnimation textures and transient decode buffers.
     public static func recommendedMemoryBudgetBytes(
         physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
     ) -> Int {
         #if os(iOS)
-        let minBudget: UInt64 = 96 * 1024 * 1024
-        let maxBudget: UInt64 = 192 * 1024 * 1024
-        let scaled = physicalMemoryBytes / 40
-        return Int(min(maxBudget, max(minBudget, scaled)))
+        // Reported physical RAM can be slightly below the advertised capacity.
+        let gib = UInt64(1024 * 1024 * 1024)
+        let mib = switch physicalMemoryBytes {
+        case ..<(5 * gib): 256
+        case ..<(7 * gib): 320
+        case ..<(11 * gib): 384
+        default: 512
+        }
+        return mib * 1024 * 1024
         #else
-        let minBudget: UInt64 = 128 * 1024 * 1024
-        let maxBudget: UInt64 = 512 * 1024 * 1024
-        let scaled = physicalMemoryBytes / 32
-        return Int(min(maxBudget, max(minBudget, scaled)))
+        return Int(min(512 * 1024 * 1024, max(128 * 1024 * 1024, physicalMemoryBytes / 32)))
         #endif
     }
 
-    private let thumbnailCache = NSCache<NSString, CGImageBox>()
-    private let previewCache = NSCache<NSString, CGImageBox>()
-    private let previewCacheDelegate = PreviewCacheEvictionDelegate()
-    private let configLock = NSLock()
-    private var _totalCostLimitBytes: Int
-    private var _countLimit: Int
+    private let availableMemoryBytes: @Sendable () -> Int
+    private let lock = NSLock()
+    private var images: [String: CGImage] = [:]
+    private let usage = LRUKeyList<String>()
+    private let previews = LRUKeyList<String>()
+    private let thumbnails = LRUKeyList<String>()
+    // Cache and canvas may hold the very same bitmap. Charge its rows once.
+    private var references: [ObjectIdentifier: Int] = [:]
+    private var bytes = 0
+    private var reservedBytes = 0
+    private var pendingDecodeBytes = 0
+    private var budget: Int
+    private var capacity: Int
+    private var observers: [UUID: @Sendable (String) -> Void] = [:]
     private var memoryPressureObserver: MemoryPressureObserver?
 
     public var totalCostLimitBytes: Int {
-        get { configLock.withLock { _totalCostLimitBytes } }
-        set {
-            configLock.withLock {
-                _totalCostLimitBytes = newValue
-                applyLimitsLocked()
-            }
-        }
+        get { lock.withLock { budget } }
+        set { update { budget = max(0, newValue) } }
     }
 
     public var countLimit: Int {
-        get { configLock.withLock { _countLimit } }
-        set {
-            configLock.withLock {
-                _countLimit = newValue
-                applyLimitsLocked()
-            }
-        }
+        get { lock.withLock { capacity } }
+        set { update { capacity = max(0, newValue) } }
     }
 
     public init(
         totalCostLimitBytes: Int = DecodedImageCache.defaultTotalCostLimitBytes,
-        countLimit: Int = 50
+        countLimit: Int = 50,
+        availableMemoryBytes: (@Sendable () -> Int)? = nil
     ) {
-        self._totalCostLimitBytes = totalCostLimitBytes
-        self._countLimit = countLimit
-        thumbnailCache.name = "com.pickture.DecodedImageCache.thumbnails"
-        previewCache.name = "com.pickture.DecodedImageCache.previews"
-        previewCache.delegate = previewCacheDelegate
-        applyLimitsLocked()
-        self.memoryPressureObserver = MemoryPressureObserver { [weak self] in
+        self.availableMemoryBytes = availableMemoryBytes ?? Self.memoryHeadroom
+        budget = max(0, totalCostLimitBytes)
+        capacity = max(0, countLimit)
+        memoryPressureObserver = MemoryPressureObserver { [weak self] in
             self?.handleMemoryPressure()
         }
     }
 
+    private static func memoryHeadroom() -> Int {
+        #if os(iOS) && !targetEnvironment(simulator)
+        return os_proc_available_memory()
+        #else
+        // macOS has no per-process iOS memory limit. Estimate reclaimable
+        // memory from free and inactive pages without counting swap.
+        let host = mach_host_self()
+        defer { mach_port_deallocate(mach_task_self_, host) }
+        var stats = vm_statistics64()
+        var count = mach_msg_type_number_t(MemoryLayout.size(ofValue: stats) / MemoryLayout<integer_t>.size)
+        let status = withUnsafeMutablePointer(to: &stats) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                host_statistics64(host, HOST_VM_INFO64, $0, &count)
+            }
+        }
+        guard status == KERN_SUCCESS else { return Int(ProcessInfo.processInfo.physicalMemory / 4) }
+        return (Int(stats.free_count) + Int(stats.inactive_count)) * Int(getpagesize())
+        #endif
+    }
+
+    /// Reserve the output before rendering. Scratch space is a conservative
+    /// estimate, not part of the persistent cache budget.
+    func withFullRAWBudget(
+        width: Int, height: Int, demosaicing: Bool, render: () -> CGImage?
+    ) throws -> DisplayImage? {
+        let margin = 64 * 1024 * 1024
+        let buffers = demosaicing ? 3 : 2
+        guard width > 0, height > 0, width <= (Int.max - margin) / buffers / 4 / height else {
+            throw FullRAWFailure.unavailable
+        }
+        let output = width * height * 4
+        let required = output * buffers
+        var admitted = false
+        update {
+            guard pendingDecodeBytes <= Int.max - margin - required else { return }
+            pendingDecodeBytes += required
+            reservedBytes += output
+            admitted = true
+        }
+        guard admitted else { throw FullRAWFailure.insufficientMemory }
+        var image: CGImage?
+        defer {
+            // Transfer the reservation directly to the bitmap, including
+            // during encoding and delivery to all waiting views.
+            update {
+                pendingDecodeBytes -= required
+                reservedBytes -= output
+                if let image { retainCost(image) }
+            }
+        }
+        func hasHeadroom() -> Bool {
+            availableMemoryBytes() >= lock.withLock { pendingDecodeBytes + margin }
+        }
+        if !hasHeadroom() {
+            clear()
+            guard hasHeadroom() else { throw FullRAWFailure.insufficientMemory }
+        }
+        image = render()
+        return image.map { DisplayImage($0, cache: self) }
+    }
+
     public func addFullRAWEvictionObserver(_ handler: @escaping @Sendable (String) -> Void) -> UUID {
-        previewCacheDelegate.addObserver(handler)
+        let id = UUID()
+        lock.withLock { observers[id] = handler }
+        return id
     }
 
     public func removeFullRAWEvictionObserver(_ id: UUID) {
-        previewCacheDelegate.removeObserver(id)
+        _ = lock.withLock { observers.removeValue(forKey: id) }
     }
 
     internal func handleMemoryPressure() {
         clear()
-        if self === Self.shared {
-            MetalDownsampler.clearCaches()
-        }
+        if self === Self.shared { MetalDownsampler.clearCaches() }
     }
 
-    private func applyLimitsLocked() {
-        if _totalCostLimitBytes >= Self.tierSplitBudgetThresholdBytes {
-            // Allocate 25% of RAM budget to high-count thumbnail tier and 75% to previews / full RAWs
-            thumbnailCache.totalCostLimit = _totalCostLimitBytes / 4
-            previewCache.totalCostLimit = _totalCostLimitBytes - thumbnailCache.totalCostLimit
-            thumbnailCache.countLimit = max(_countLimit * 10, 500)
-            previewCache.countLimit = _countLimit
+    private func touch(_ key: String, image: CGImage) {
+        usage.touch(key)
+        if key.contains("#preview#") || key.contains("#fullraw#") || max(image.width, image.height) > 512 {
+            previews.touch(key)
         } else {
-            // Small explicit test budgets apply directly to each tier
-            thumbnailCache.totalCostLimit = _totalCostLimitBytes
-            previewCache.totalCostLimit = _totalCostLimitBytes
-            thumbnailCache.countLimit = _countLimit
-            previewCache.countLimit = _countLimit
+            thumbnails.touch(key)
         }
     }
 
-    private static func isHighResolutionKey(_ key: String) -> Bool {
-        key.contains("#preview#") || key.contains("#fullraw#")
+    nonisolated final class DisplayImage: Sendable {
+        let image: CGImage
+        private let cache: DecodedImageCache
+
+        fileprivate init(_ image: CGImage, cache: DecodedImageCache) {
+            self.image = image
+            self.cache = cache
+        }
+
+        deinit { cache.update { cache.releaseCost(image) } }
+    }
+
+    func holdForDisplay(_ image: CGImage) -> DisplayImage {
+        update { retainCost(image) }
+        return DisplayImage(image, cache: self)
+    }
+
+    private func retainCost(_ image: CGImage) {
+        let id = ObjectIdentifier(image)
+        if references[id] == nil { bytes += cost(for: image) }
+        references[id, default: 0] += 1
+    }
+
+    private func releaseCost(_ image: CGImage) {
+        let id = ObjectIdentifier(image)
+        guard let count = references[id] else { return }
+        if count > 1 {
+            references[id] = count - 1
+        } else {
+            references.removeValue(forKey: id)
+            bytes -= cost(for: image)
+        }
     }
 
     public func image(forKey key: String) -> CGImage? {
-        let nsKey = key as NSString
-        if Self.isHighResolutionKey(key) {
-            return previewCache.object(forKey: nsKey)?.image ?? thumbnailCache.object(forKey: nsKey)?.image
-        } else {
-            return thumbnailCache.object(forKey: nsKey)?.image ?? previewCache.object(forKey: nsKey)?.image
+        lock.withLock {
+            guard let image = images[key] else { return nil }
+            touch(key, image: image)
+            return image
         }
     }
 
     public func setImage(_ image: CGImage, forKey key: String) {
-        let cost = self.cost(for: image)
-        let nsKey = key as NSString
-        let box = CGImageBox(key: key, image: image)
-        let isHighRes = Self.isHighResolutionKey(key) || max(image.width, image.height) > Self.highResDimensionThreshold
-        if isHighRes {
-            thumbnailCache.removeObject(forKey: nsKey)
-            previewCache.setObject(box, forKey: nsKey, cost: cost)
-        } else {
-            previewCache.removeObject(forKey: nsKey)
-            thumbnailCache.setObject(box, forKey: nsKey, cost: cost)
+        update {
+            if images[key] === image {
+                touch(key, image: image)
+                return
+            }
+            discard(key)
+            let size = cost(for: image)
+            guard size <= budget else { return }
+            images[key] = image
+            retainCost(image)
+            touch(key, image: image)
         }
     }
 
     public func removeImage(forKey key: String) {
-        let nsKey = key as NSString
-        thumbnailCache.removeObject(forKey: nsKey)
-        previewCache.removeObject(forKey: nsKey)
+        update { discard(key) }
     }
 
     public func clear() {
-        thumbnailCache.removeAllObjects()
-        previewCache.removeAllObjects()
+        update {
+            while let key = usage.popLRU() { discard(key) }
+        }
     }
 
     public func cost(for image: CGImage) -> Int {
         image.bytesPerRow * image.height
+    }
+
+    private var evictedRAWKeys: [String] = []
+
+    private func discard(_ key: String) {
+        guard let image = images.removeValue(forKey: key) else { return }
+        usage.remove(key)
+        previews.remove(key)
+        thumbnails.remove(key)
+        releaseCost(image)
+        if key.contains("#fullraw#") { evictedRAWKeys.append(key) }
+    }
+
+    private func update(_ change: () -> Void) {
+        lock.lock()
+        change()
+        // Keep the independent count ceilings for cheap thumbnails and
+        // prefetch, but let both classes borrow all available bytes.
+        if capacity > 0 {
+            while previews.count > capacity, let key = previews.popLRU() { discard(key) }
+            let thumbnailLimit = max(500, min(capacity, Int.max / 10) * 10)
+            while thumbnails.count > thumbnailLimit, let key = thumbnails.popLRU() { discard(key) }
+        }
+        while bytes > budget - reservedBytes, let key = usage.popLRU() { discard(key) }
+        let evicted = evictedRAWKeys
+        evictedRAWKeys = []
+        let handlers = observers
+        lock.unlock()
+        for key in evicted {
+            for notify in handlers.values { notify(key) }
+        }
     }
 }

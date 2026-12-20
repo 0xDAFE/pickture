@@ -26,7 +26,13 @@ struct FilmstripRatingSection: View {
     }
 }
 
+struct FilmstripZoomPreferences: DynamicProperty {
+    @AppStorage("filmstrip.maximumZoomPercent") var maximumPercent = FilmstripZoom.defaultMaximumPercent
+    @AppStorage("filmstrip.showZoom") var showZoom = false
+}
+
 struct SettingsSheetView: View {
+    private var zoomPreferences = FilmstripZoomPreferences()
     @Bindable var session: CullingSession
     var showsDismissButton: Bool = true
     @Environment(\.dismiss) private var dismiss
@@ -110,11 +116,22 @@ struct SettingsSheetView: View {
                 Section {
                     FilmstripDockPicker(session: session)
 
+                    Stepper(
+                        value: zoomPreferences.$maximumPercent,
+                        in: FilmstripZoom.maximumPercentRange,
+                        step: 50
+                    ) {
+                        LabeledContent("Maximum Zoom") {
+                            Text("\(zoomPreferences.maximumPercent)%")
+                                .monospacedDigit()
+                        }
+                    }
+                    Toggle("Show Zoom Percentage", isOn: zoomPreferences.$showZoom)
                     Toggle("Edge Tap Navigation", isOn: $session.isBorderTapNavigationEnabled)
                 } header: {
                     Text("Filmstrip & Touch")
                 } footer: {
-                    Text("When enabled, tapping the left or right edge of a photo navigates to the previous or next item. Turn off to avoid accidental taps while holding your device.")
+                    Text("With Edge Tap Navigation enabled, tapping the left or right edge of a photo navigates to the previous or next item. Turn off to avoid accidental taps while holding your device.")
                 }
 
                 FilmstripRatingSection()

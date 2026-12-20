@@ -65,3 +65,6 @@ DerivedData/
 .derivedData/
 
 testfiles
+
+# Private camera originals for optional integration tests
+/Pickture/PicktureTests/Fixtures/RAW/

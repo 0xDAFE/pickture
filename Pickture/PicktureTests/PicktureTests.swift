@@ -417,6 +417,16 @@ struct CullingSessionDiscoveryAndCacheTests {
         #expect(embeddedResult.strategy == .embeddedPreview)
         #expect(!embeddedResult.jpegData.isEmpty)
 
+        // Local Filmstrip previews should not stop at a tiny EXIF thumbnail.
+        let raster = root.appendingPathComponent("camera.jpg")
+        try (embeddedData as Data).write(to: raster)
+        let local = try #require(await PreviewLoader.extractImageThumbnailAsync(from: raster, maxPixelSize: 2048))
+        #expect(local.image?.width == cgImage.width)
+        let remote = try #require(await PreviewLoader.extractImageThumbnailAsync(
+            from: raster, maxPixelSize: 2048, allowFullDecodeFallback: false
+        ))
+        #expect(remote.strategy == .embeddedPreview)
+
         // 1b. Verify a spec-compliant 2-IFD DNG (IFD0 reduced-resolution preview + SubIFD0 16-bit Bayer CFA sensor data)
         let twoIFDDNGURL = root.appendingPathComponent("DSC0998_TWO_IFD.DNG")
         try makeTwoIFDDNGData().write(to: twoIFDDNGURL)

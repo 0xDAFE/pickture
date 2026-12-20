@@ -28,10 +28,10 @@ struct RAWPreviewExtractionTests {
         let arwURL = dir.appendingPathComponent("5947067782.ARW")
         guard FileManager.default.fileExists(atPath: arwURL.path) else { return }
 
-        let result = try #require(PreviewLoader.extractFullRAW(from: arwURL))
+        let result = try #require(try PreviewLoader.extractFullRAW(from: arwURL))
         #expect(result.image.height > result.image.width)
-        #expect(result.image.alphaInfo == .noneSkipLast || result.image.alphaInfo == .none)
-        #expect(result.data.count > 0)
+        #expect(!result.image.hasAlpha)
+        #expect(result.data?.isEmpty == false)
     }
 
     @Test("applyOrientation preserves opacity for opaque images and transparency for images with alpha")
@@ -461,5 +461,73 @@ struct RAWPreviewExtractionTests {
             #expect(result.orientation == .left) // Orientation 8
             #expect(result.candidates.contains { $0.offset == 52224 && $0.length == 982593 })
         }
+    }
+}
+
+private final class SonyFixtureBundle {}
+private let sonyCapture = Bundle(for: SonyFixtureBundle.self).url(forResource: "Sony42MP", withExtension: "ARW")
+
+extension RAWPreviewExtractionTests {
+    // Optional local fixture. Place a portrait full-frame A7R III capture in
+    // PicktureTests/Fixtures/RAW as Sony42MP.ARW. Run on iOS as well as Mac.
+    @Test("Full RAW exceeds Sony’s embedded preview and survives a phone-sized cache budget",
+          .enabled(if: sonyCapture != nil, "Requires Fixtures/RAW/Sony42MP.ARW"))
+    func sonyFullResolution() async throws {
+        let url = try #require(sonyCapture)
+        let preview = try #require(await PreviewLoader.extractImageThumbnailAsync(from: url, maxPixelSize: 2048))
+        let image = try #require(preview.image)
+        let full = try #require(try await PreviewLoader.extractFullRAWAsync(from: url))
+        #expect(full.image.height > image.height)
+        #expect(full.image.bitsPerComponent >= 10)
+        #expect(full.image.colorSpace?.name == CGColorSpace.displayP3)
+        #expect(full.image.width == 5304)
+        #expect(full.image.height == 7952)
+        let cache = DecodedImageCache(totalCostLimitBytes: 100 * 1024 * 1024)
+        let key = "sony#fullraw#native"
+        cache.setImage(full.image, forKey: key)
+        // An inactive oversized image must not consume the display exception.
+        #expect(cache.image(forKey: key) == nil)
+        let data = try #require(full.data)
+        let disk = try #require(try await ImageDecoderActor.shared.decodeCachedFullRAW(data, cache: cache))
+        #expect(disk.image.height == full.image.height)
+        #expect(disk.image.bitsPerComponent >= 10)
+        #expect(disk.image.colorSpace?.name == CGColorSpace.displayP3)
+    }
+
+    @MainActor
+    @Test("Full RAW stays selected on a cold Sony load and after reloading from disk",
+          .enabled(if: sonyCapture != nil, "Requires Fixtures/RAW/Sony42MP.ARW"))
+    func sonyFirstLoad() async throws {
+        let url = try #require(sonyCapture)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.copyItem(at: url, to: root.appendingPathComponent("sony.ARW"))
+        let cache = DecodedImageCache()
+        let session = CullingSession(storageRootURL: root.appendingPathComponent(".store"), decodedCache: cache)
+        try session.openFolder(at: root)
+        let item = try #require(session.items.first)
+        session.selectedItemID = item.id
+        session.setViewMode(.filmstrip)
+        _ = try #require(await session.loadPreviewImage(for: item))
+        let pipeline = session.mediaPipeline
+        let key = pipeline.fullRAWCacheKey(for: item)
+        #expect(await pipeline.cache.contains(key: key) == false)
+        #expect(await session.loadFullRAW(for: item)?.height == 7952)
+        #expect(session.previewRepresentation(for: item) == .fullRAW)
+        for _ in 0..<100 {
+            if await pipeline.cache.contains(key: key) { break }
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        #expect(await pipeline.cache.contains(key: key))
+        #expect(session.previewRepresentation(for: item) == .fullRAW)
+        cache.handleMemoryPressure()
+        #expect(session.previewRepresentation(for: item) == .fullRAW)
+        session.setViewMode(.grid)
+        #expect(session.inMemoryFullRAWImage(for: item) == nil)
+        try FileManager.default.removeItem(at: root.appendingPathComponent("sony.ARW"))
+        session.setViewMode(.filmstrip)
+        #expect(await session.loadFullRAW(for: item)?.height == 7952)
+        #expect(session.previewRepresentation(for: item) == .fullRAW)
     }
 }

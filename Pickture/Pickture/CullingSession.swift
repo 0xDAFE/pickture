@@ -150,6 +150,7 @@ final class CullingSession: CullingInteractionTarget {
     let storageRootURL: URL
     private let folderAccessService: FolderAccessService
     let mediaPipeline: MediaPipeline
+    var imageCache: DecodedImageCache { mediaPipeline.decodedCache }
     var mediaCache: MediaCache { mediaPipeline.cache }
     let metadataSyncEngine: MetadataSyncEngine
     var metadataSyncStore: MetadataSyncStore { metadataSyncEngine.syncStore }
@@ -175,6 +176,9 @@ final class CullingSession: CullingInteractionTarget {
         mediaPipeline.cacheSizeLimitBytes
     }
     private(set) var cacheGeneration: Int = 0
+    // The visible bitmap is display state. NSCache can evict its reference
+    // between the decoder returning and SwiftUI reading the next frame.
+    private var displayedFullRAW: (itemID: String, bitmap: DecodedImageCache.DisplayImage)?
     private(set) var loadingFullRAWItemIDs: Set<String> = []
     private(set) var loadedFullRAWItemIDs: Set<String> = []
     @ObservationIgnored
@@ -224,6 +228,7 @@ final class CullingSession: CullingInteractionTarget {
     var selectedItemID: String? {
         didSet {
             guard selectedItemID != oldValue else { return }
+            displayedFullRAW = nil
             triggerPrefetch()
         }
     }
@@ -344,12 +349,19 @@ final class CullingSession: CullingInteractionTarget {
     var isResetSyncStoreAlertPresented: Bool = false
     var activeConflictItemID: String?
     var subfolderMode: SubfolderMode = .immediate
-    var previewSource: PreviewSource = .preferRaster
+    var previewSource: PreviewSource = .preferRaster {
+        didSet {
+            if previewSource == .preferRaster, selectedItem?.isMediaPair == true {
+                displayedFullRAW = nil
+            }
+        }
+    }
     var isBorderTapNavigationEnabled: Bool = true
     var viewMode: ViewMode = .grid {
         didSet {
             guard viewMode != oldValue else { return }
             if viewMode == .grid {
+                displayedFullRAW = nil
                 isPhotoFocusModeEnabled = false
                 clearZoomLock()
                 cancelPendingPrefetch()
@@ -880,7 +892,8 @@ final class CullingSession: CullingInteractionTarget {
     }
 
     /// Purges transient in-memory pixel/GPU/aspect-ratio/full-RAW caches on memory warnings or backgrounding.
-    public func purgeTransientMemory() {
+    public func purgeTransientMemory(includingDisplayedImage: Bool = false) {
+        if includingDisplayedImage { displayedFullRAW = nil }
         mediaPipeline.decodedCache.clear()
         MetalDownsampler.clearCaches()
         if !loadedFullRAWItemIDs.isEmpty {
@@ -1050,6 +1063,7 @@ final class CullingSession: CullingInteractionTarget {
     func clearMediaCache() async {
         mediaPipeline.decodedCache.clear()
         thumbnailAspectRatios.removeAll()
+        displayedFullRAW = nil
         loadedFullRAWItemIDs.removeAll()
         loadedFullRAWCacheKeys.removeAll()
         loadingFullRAWItemIDs.removeAll()
@@ -1609,6 +1623,7 @@ final class CullingSession: CullingInteractionTarget {
         }
         activeConflictItemID = nil
         isConflictSheetPresented = false
+        displayedFullRAW = nil
         loadedFullRAWItemIDs.removeAll()
         loadedFullRAWCacheKeys.removeAll()
         loadingFullRAWItemIDs.removeAll()
@@ -1783,7 +1798,12 @@ final class CullingSession: CullingInteractionTarget {
     }
 
     func inMemoryFullRAWImage(for item: MediaItem) -> CGImage? {
-        mediaPipeline.inMemoryFullRAWImage(for: item)
+        if let displayedFullRAW, displayedFullRAW.itemID == item.id {
+            return displayedFullRAW.bitmap.image
+        }
+        // Observe cache changes even though the cache itself is not observable.
+        _ = loadedFullRAWItemIDs.contains(item.id)
+        return mediaPipeline.inMemoryFullRAWImage(for: item)
     }
 
     func cachedPreviewImage(for item: MediaItem, maxPixelSize: Int = MediaPipeline.filmstripPreviewSize) async -> CGImage? {
@@ -1807,9 +1827,6 @@ final class CullingSession: CullingInteractionTarget {
     }
 
     func isFullRAWLoaded(for item: MediaItem) -> Bool {
-        // Register @Observable dependency on `loadedFullRAWItemIDs` so SwiftUI views
-        // (e.g. `FullRAWActionButton`) invalidate when full-RAW state changes or evicts.
-        _ = loadedFullRAWItemIDs.contains(item.id)
         return inMemoryFullRAWImage(for: item) != nil
     }
 
@@ -1849,23 +1866,44 @@ final class CullingSession: CullingInteractionTarget {
         }
     }
 
-    func loadFullRAW(for item: MediaItem) async -> CGImage? {
+    func holdFullRAWForDisplay(_ image: CGImage, for item: MediaItem) {
+        guard displayedFullRAW?.bitmap.image !== image else { return }
+        holdFullRAWForDisplay(imageCache.holdForDisplay(image), for: item)
+    }
+
+    private func holdFullRAWForDisplay(_ bitmap: DecodedImageCache.DisplayImage, for item: MediaItem) {
+        guard viewMode == .filmstrip, selectedItem?.id == item.id,
+              !item.isMediaPair || previewSource == .preferRAW else { return }
+        displayedFullRAW = (item.id, bitmap)
+    }
+
+    func loadFullRAW(
+        for item: MediaItem, onFailure: (FullRAWFailure) -> Void = { _ in }
+    ) async -> CGImage? {
         pruneEvictedFullRAWIDs()
-        let key = mediaPipeline.fullRAWCacheKey(for: item)
+        let folder = folderOpenGeneration
+        let generation = cacheGeneration
+        let image: CGImage
         if let existing = inMemoryFullRAWImage(for: item) {
-            loadedFullRAWCacheKeys[item.id] = key
-            loadedFullRAWItemIDs.insert(item.id)
-            return existing
+            image = existing
+            holdFullRAWForDisplay(image, for: item)
+        } else {
+            loadingFullRAWItemIDs.insert(item.id)
+            defer { loadingFullRAWItemIDs.remove(item.id) }
+            guard let result = await mediaPipeline.fullRAWResult(for: item),
+                  !Task.isCancelled, folder == folderOpenGeneration, generation == cacheGeneration else { return nil }
+            switch result {
+            case .success(let decoded):
+                image = decoded.image
+                holdFullRAWForDisplay(decoded, for: item)
+            case .failure(let error):
+                onFailure(error)
+                return nil
+            }
         }
-        loadingFullRAWItemIDs.insert(item.id)
-        defer {
-            loadingFullRAWItemIDs.remove(item.id)
-        }
-        let image = await mediaPipeline.loadFullRAW(for: item)
-        if image != nil {
-            loadedFullRAWCacheKeys[item.id] = key
-            loadedFullRAWItemIDs.insert(item.id)
-        }
+
+        loadedFullRAWCacheKeys[item.id] = mediaPipeline.fullRAWCacheKey(for: item)
+        loadedFullRAWItemIDs.insert(item.id)
         return image
     }
 

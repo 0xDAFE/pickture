@@ -20,6 +20,60 @@ struct DecodedImageCacheTests {
         return ctx.makeImage()!
     }
 
+    @Test("Thumbnails, previews and RAW share one byte limit with least-recent eviction")
+    func sharedBudget() {
+        let cache = DecodedImageCache(totalCostLimitBytes: 2 * 128 * 128 * 4)
+        let preview = "one#preview#native"
+        let raw = "two#fullraw#native"
+        cache.setImage(makeTestCGImage(width: 128, height: 128), forKey: preview)
+        cache.setImage(makeTestCGImage(width: 128, height: 128), forKey: "thumb")
+        #expect(cache.image(forKey: preview) != nil)
+        cache.setImage(makeTestCGImage(width: 128, height: 128), forKey: raw)
+        #expect(cache.image(forKey: "thumb") == nil)
+        #expect(cache.image(forKey: preview) != nil)
+        #expect(cache.image(forKey: raw) != nil)
+        cache.totalCostLimitBytes = 1024
+        #expect(cache.image(forKey: raw) == nil)
+        cache.setImage(makeTestCGImage(), forKey: raw)
+        #expect(cache.image(forKey: raw) == nil)
+    }
+
+    @Test("An oversized render keeps prefetch out until the bitmap is released")
+    func oversizeRenderAccounting() throws {
+        let cache = DecodedImageCache(totalCostLimitBytes: 128 * 128 * 4, availableMemoryBytes: { .max })
+        let thumb = makeTestCGImage(width: 128, height: 128)
+        cache.setImage(thumb, forKey: "before")
+        var result = try cache.withFullRAWBudget(width: 256, height: 256, demosaicing: true) {
+            #expect(cache.image(forKey: "before") == nil)
+            cache.setImage(thumb, forKey: "during")
+            #expect(cache.image(forKey: "during") == nil)
+            return makeTestCGImage(width: 256, height: 256)
+        }
+        cache.setImage(thumb, forKey: "handoff")
+        #expect(cache.image(forKey: "handoff") == nil)
+        #expect(result?.image.width == 256)
+        result = nil
+        cache.setImage(thumb, forKey: "after")
+        #expect(cache.image(forKey: "after") === thumb)
+    }
+
+    @Test("A visible thumbnail counts once and remains charged across a purge")
+    func displayAccounting() {
+        let cache = DecodedImageCache(totalCostLimitBytes: 2 * 128 * 128 * 4)
+        let thumbnail = makeTestCGImage(width: 128, height: 128)
+        cache.setImage(thumbnail, forKey: "visible")
+        let display = cache.holdForDisplay(thumbnail)
+        withExtendedLifetime(display) {
+            cache.setImage(makeTestCGImage(width: 128, height: 128), forKey: "other")
+            #expect(cache.image(forKey: "visible") != nil)
+            cache.clear()
+            cache.setImage(makeTestCGImage(width: 128, height: 128), forKey: "first")
+            cache.setImage(makeTestCGImage(width: 128, height: 128), forKey: "second")
+            #expect(cache.image(forKey: "first") == nil)
+            #expect(cache.image(forKey: "second") != nil)
+        }
+    }
+
     @Test("DecodedImageCache stores, retrieves, and clears decoded CGImages with correct keys")
     func storeRetrieveAndClearImages() {
         let cache = DecodedImageCache(totalCostLimitBytes: 10 * 1024 * 1024)
@@ -68,7 +122,7 @@ struct DecodedImageCacheTests {
         #expect(cache.image(forKey: "key1") != nil)
         #expect(cache.image(forKey: "key2") != nil)
 
-        // Adding img3 should trigger eviction under NSCache cost limit
+        // Adding img3 should trigger eviction under the shared cost limit
         cache.setImage(img3, forKey: "key3")
         #expect(cache.image(forKey: "key3") != nil)
     }
@@ -81,6 +135,12 @@ struct DecodedImageCacheTests {
         let budget4GB = DecodedImageCache.recommendedMemoryBudgetBytes(physicalMemoryBytes: fourGB)
         let budget16GB = DecodedImageCache.recommendedMemoryBudgetBytes(physicalMemoryBytes: sixteenGB)
 
+        #if os(iOS)
+        for (ram, expected) in [(4, 256), (6, 320), (8, 384), (12, 512), (16, 512)] {
+            let reported = UInt64(ram * 1024 - 120) * 1024 * 1024
+            #expect(DecodedImageCache.recommendedMemoryBudgetBytes(physicalMemoryBytes: reported) == expected * 1024 * 1024)
+        }
+        #endif
         #expect(budget4GB >= 96 * 1024 * 1024)
         #expect(budget16GB <= 512 * 1024 * 1024)
         #expect(budget4GB <= budget16GB)

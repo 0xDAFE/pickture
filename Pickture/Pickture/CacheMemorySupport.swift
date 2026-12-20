@@ -5,6 +5,10 @@ import SwiftUI
 import UIKit
 #endif
 
+extension EnvironmentValues {
+    @Entry var decodedImageCache: DecodedImageCache = .shared
+}
+
 /// Observes platform memory-pressure signals (`UIApplication.didReceiveMemoryWarningNotification`
 /// on iOS/iPadOS and `DispatchSource.makeMemoryPressureSource` across Apple platforms) and
 /// invokes `onPressure` without retaining its owner.

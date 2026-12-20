@@ -325,13 +325,28 @@ public nonisolated enum RAWPreviewExtractor {
                 return .extracted(RAWPreviewExtraction(cgImage: result.cgImage, jpegData: result.jpegData))
             }
         } else {
-            // For full-size previews (>= 1024px), sort descending by byte length (largest preview first)
-            let descendingCandidates = parseResult.candidates.sorted { $0.length > $1.length }
-            for cand in descendingCandidates {
+            // Byte length is a cheap first guess. If it delivers a small image,
+            // compare other JPEGs already in memory without another range read.
+            var best: RAWPreviewExtraction?
+            var bestDimension = 0
+            for cand in parseResult.candidates.sorted(by: { $0.length > $1.length }) {
+                guard !isCancelled() else { return .matchedFormatNoPreview }
+                if best != nil && !reader.isInInitialBuffer(at: UInt64(cand.offset), length: Int(cand.length)) {
+                    continue
+                }
                 let step = processCandidate(cand) { data in
-                    if let result = decodeJPEG(data: data, maxPixelSize: maxPixelSize, fallbackOrientation: parseResult.orientation) {
-                        return .extracted(RAWPreviewExtraction(cgImage: result.cgImage, jpegData: result.jpegData))
+                    if best != nil, let dimension = jpegPixelMaxDimension(data: data), dimension <= bestDimension {
+                        return .next
                     }
+                    guard let result = decodeJPEG(data: data, maxPixelSize: maxPixelSize, fallbackOrientation: parseResult.orientation) else {
+                        return .next
+                    }
+                    let dimension = max(result.cgImage.width, result.cgImage.height)
+                    guard dimension > bestDimension else { return .next }
+                    let preview = RAWPreviewExtraction(cgImage: result.cgImage, jpegData: result.jpegData)
+                    if dimension >= maxPixelSize { return .extracted(preview) }
+                    best = preview
+                    bestDimension = dimension
                     return .next
                 }
                 switch step {
@@ -340,6 +355,7 @@ public nonisolated enum RAWPreviewExtractor {
                 case .next: break
                 }
             }
+            if let best, !isCancelled() { return .extracted(best) }
         }
 
         return .matchedFormatNoPreview
@@ -577,6 +593,10 @@ public nonisolated enum RAWPreviewExtractor {
             self.readCount = initialBuffer.isEmpty ? 0 : 1
         }
 
+        func isInInitialBuffer(at offset: UInt64, length: Int) -> Bool {
+            length > 0 && length <= initialBuffer.count && offset <= UInt64(initialBuffer.count - length)
+        }
+
         /// Reads `length` bytes starting at `offset`.
         /// 1. Slices in-memory `initialBuffer` if `offset + length <= initialBuffer.count` (0 syscalls).
         /// 2. Reuses `targetedBuffer` if fully contained in previous targeted read (0 syscalls).
@@ -586,7 +606,7 @@ public nonisolated enum RAWPreviewExtractor {
             let endOffset = offset + UInt64(length)
 
             // 1. In-RAM upfront buffer
-            if endOffset <= UInt64(initialBuffer.count) {
+            if isInInitialBuffer(at: offset, length: length) {
                 return initialBuffer.subdata(in: Int(offset)..<Int(endOffset))
             }
 
@@ -619,7 +639,7 @@ public nonisolated enum RAWPreviewExtractor {
         func readPayload(at offset: UInt64, length: Int) -> Data? {
             guard length > 0, offset <= UInt64.max - UInt64(length) else { return nil }
             let endOffset = offset + UInt64(length)
-            if endOffset <= UInt64(initialBuffer.count) {
+            if isInInitialBuffer(at: offset, length: length) {
                 return initialBuffer.subdata(in: Int(offset)..<Int(endOffset))
             }
             do {

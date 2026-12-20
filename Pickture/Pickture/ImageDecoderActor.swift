@@ -15,6 +15,15 @@ import ImageIO
 actor ImageDecoderActor {
     static let shared = ImageDecoderActor()
 
+    @concurrent
+    nonisolated func decodeCachedFullRAW(_ data: Data, cache: DecodedImageCache) async throws -> DecodedImageCache.DisplayImage? {
+        try autoreleasepool {
+            let options = [kCGImageSourceShouldCache: false] as CFDictionary
+            guard !Task.isCancelled, let source = CGImageSourceCreateWithData(data as CFData, options) else { return nil }
+            return try PreviewLoader.decodeFullSize(source: source, cache: cache, isCancelled: { Task.isCancelled })
+        }
+    }
+
     /// Decompresses an image from raw data off `@MainActor`, respecting cooperative cancellation.
     ///
     /// Marked `@concurrent nonisolated` so parallel callers do not serialize behind the actor's
