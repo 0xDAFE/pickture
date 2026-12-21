@@ -22,6 +22,9 @@ struct ContentView: View {
     /// always launches anchored to the sidebar (.sidebar) per ADR 0004.
     @State private var preferredCompactColumn: NavigationSplitViewColumn = .sidebar
     @State private var columnVisibility: NavigationSplitViewVisibility = .detailOnly
+    #if os(iOS)
+    @State private var visibilityBeforeFocus: NavigationSplitViewVisibility?
+    #endif
     @State private var isFolderImporterPresented = false
     @State private var isRatingToolsPresented = false
     @State private var isSettingsPresented = false
@@ -61,6 +64,18 @@ struct ContentView: View {
         }
         #if os(iOS)
         .modifier(WorkspaceStatusBar(hidden: session.isPhotoFocusModeEnabled))
+        .onChange(of: session.isPhotoFocusModeEnabled) { _, focused in
+            if focused {
+                guard horizontalSizeClass == .regular, columnVisibility != .detailOnly else { return }
+                visibilityBeforeFocus = columnVisibility
+                columnVisibility = .detailOnly
+            } else if let previous = visibilityBeforeFocus {
+                visibilityBeforeFocus = nil
+                if horizontalSizeClass == .regular, session.viewMode == .filmstrip, session.currentFolderURL != nil {
+                    columnVisibility = previous
+                }
+            }
+        }
         #endif
         .fileImporter(
             isPresented: $isFolderImporterPresented,

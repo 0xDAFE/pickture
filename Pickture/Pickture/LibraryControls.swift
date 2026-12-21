@@ -61,11 +61,14 @@ struct LibraryFilterStatus: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Spacer(minLength: 4)
-                Button("Reset", action: session.resetFilters)
-                    .font(.subheadline.weight(.semibold))
-                    .frame(minWidth: 44, minHeight: 44)
-                    .accessibilityLabel("Reset Filters")
+                if !session.visibleItems.isEmpty {
+                    Button("Reset", action: session.resetFilters)
+                        .font(.subheadline.weight(.semibold))
+                        .frame(minWidth: 44, minHeight: 44)
+                        .accessibilityLabel("Reset Filters")
+                }
             }
+            .frame(minHeight: 44)
             .padding(.horizontal)
         }
     }

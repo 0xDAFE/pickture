@@ -229,6 +229,18 @@ struct FilmstripMainCanvasSection: View {
 }
 
 #if os(iOS)
+/// Keep a stable home for the preview's failure alert and dismissal handler.
+/// Only the controls leave the view and accessibility hierarchies in full screen.
+private struct ViewerControlVisibility: ViewModifier {
+    let hidden: Bool
+
+    func body(content: Content) -> some View {
+        ZStack {
+            if !hidden { content }
+        }
+    }
+}
+
 private struct ViewerOverlay: View {
     let item: MediaItem
     let session: CullingSession
@@ -260,6 +272,7 @@ private struct ViewerOverlay: View {
             .foregroundStyle(.white)
             .padding(.vertical, 8)
             .allowsHitTesting(false)
+            .modifier(ViewerControlVisibility(hidden: session.isPhotoFocusModeEnabled))
         }
         .padding(.horizontal, 12)
         .frame(maxHeight: .infinity, alignment: .top)
@@ -889,6 +902,9 @@ struct FilmstripRepresentationControls: View {
     var body: some View {
         HStack(spacing: 8) {
             representationPill
+                #if os(iOS)
+                .modifier(ViewerControlVisibility(hidden: session.isPhotoFocusModeEnabled))
+                #endif
 
             if item.hasRAWFile && (session.previewSource == .preferRAW || !item.isMediaPair) {
                 FullRAWActionButton(item: item, session: session)
@@ -1051,6 +1067,9 @@ struct FullRAWActionButton: View {
             .buttonStyle(.plain)
             .disabled(isLoading)
             .help(isLoading ? "Demosaicing RAW…" : "Load full-resolution RAW image for critical focus inspection")
+            #if os(iOS)
+            .modifier(ViewerControlVisibility(hidden: session.isPhotoFocusModeEnabled))
+            #endif
             .alert(
                 "Full RAW unavailable",
                 isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } }),
@@ -1398,12 +1417,8 @@ private struct FilmstripSwipePinchModifier: ViewModifier {
             }
         }
         .overlayPreferenceValue(FilmstripZoomPercentKey.self) { percent in
-            // Keep the preview controls alive while hidden. Removing the
-            // full-resolution button would cancel a load in progress.
             ViewerOverlay(item: item, session: session, zoomPercent: percent)
-                .opacity(session.isPhotoFocusModeEnabled ? 0 : 1)
                 .allowsHitTesting(!session.isPhotoFocusModeEnabled)
-                .accessibilityHidden(session.isPhotoFocusModeEnabled)
         }
         .modifier(PinchMidpointTracker(pinch: $pinch))
         #endif
