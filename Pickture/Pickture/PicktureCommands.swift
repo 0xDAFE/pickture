@@ -1,15 +1,11 @@
 import SwiftUI
 
-#if os(iOS)
 extension FocusedValues {
     @Entry var isMediaInfoPresented: Binding<Bool>?
 }
-#endif
 
 struct PicktureCommands: Commands {
-    #if os(iOS)
     @FocusedBinding(\.isMediaInfoPresented) private var isMediaInfoPresented: Bool?
-    #endif
     @Bindable var session: CullingSession
     let onOpenFolder: () -> Void
     let onCloseFolder: () -> Void
@@ -78,13 +74,11 @@ struct PicktureCommands: Commands {
             .keyboardShortcut("e", modifiers: [.command, .option])
             .disabled(session.currentFolderURL == nil)
 
-            #if os(iOS)
             Button(isMediaInfoPresented == true ? "Hide Info" : "Show Info") {
                 isMediaInfoPresented?.toggle()
             }
             .keyboardShortcut("i", modifiers: .command)
             .disabled(isMediaInfoPresented == nil || session.isSearchFieldFocused)
-            #endif
 
             Button("Toggle Preview Source") {
                 session.togglePreviewSource()

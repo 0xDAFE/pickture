@@ -1,5 +1,24 @@
 import SwiftUI
 
+struct PickFlagFilterOptions: View {
+    let session: CullingSession
+
+    var body: some View {
+        ForEach(PickFlag.allCases, id: \.self) { flag in
+            Toggle(flag.displayName, isOn: Binding(
+                get: { session.filterCriteria.pickFlags.contains(flag) },
+                set: { included in
+                    if included {
+                        session.filterCriteria.pickFlags.insert(flag)
+                    } else {
+                        session.filterCriteria.pickFlags.remove(flag)
+                    }
+                }
+            ))
+        }
+    }
+}
+
 struct FilterCriteriaBarView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
@@ -236,22 +255,7 @@ struct FilterCriteriaBarView: View {
         }
 
         Section("Pick Flags") {
-            ForEach(PickFlag.allCases, id: \.self) { flag in
-                let isSelected = session.filterCriteria.pickFlags.contains(flag)
-                Toggle(
-                    flag.displayName,
-                    isOn: Binding(
-                        get: { isSelected },
-                        set: { selected in
-                            if selected {
-                                session.filterCriteria.pickFlags.insert(flag)
-                            } else {
-                                session.filterCriteria.pickFlags.remove(flag)
-                            }
-                        }
-                    )
-                )
-            }
+            PickFlagFilterOptions(session: session)
         }
 
         if isActive {

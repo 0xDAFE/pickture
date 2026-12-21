@@ -95,7 +95,6 @@ struct LibraryGridOptions: View {
 struct LibraryGrid: View {
     let session: CullingSession
     let customColumns: [GridItem]?
-    let namespace: Namespace.ID?
     private var preferences = LibraryGridPreferences()
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -113,26 +112,10 @@ struct LibraryGrid: View {
             let columns = customColumns ?? Array(repeating: GridItem(.flexible(), spacing: spacing), count: count)
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVGrid(columns: columns, spacing: spacing) {
-                        ForEach(session.visibleItems) { item in
-                            GridCellContainerView(item: item, session: session, style: style)
-                                .modifier(LibraryZoomSource(id: item.id, namespace: namespace))
-                                .background {
-                                    if let point = pinch?.startLocation {
-                                        // Only measure visible tiles during a pinch. This includes
-                                        // partial rows, rating controls and larger text sizes.
-                                        Color.clear
-                                            .onGeometryChange(for: Bool.self) { tile in
-                                                tile.frame(in: .scrollView)
-                                                    .insetBy(dx: -spacing / 2, dy: -spacing / 2)
-                                                    .contains(point)
-                                            } action: { containsPoint in
-                                                if containsPoint { pinchTarget = item.id }
-                                            }
-                                    }
-                                }
-                        }
-                    }
+                    MediaGrid(
+                        session: session, columns: columns, spacing: spacing, style: style,
+                        pinchLocation: pinch?.startLocation, onPinchTarget: { pinchTarget = $0 }
+                    )
                     .padding(.horizontal, style == .details ? 6 : 0)
                     .scrollTargetLayout()
                     LibraryFooter(session: session)
@@ -150,16 +133,11 @@ struct LibraryGrid: View {
                 )) { _, value in
                     value != preferences.zoom
                 }
-                .onChange(of: session.selectedItemID) { _, id in
-                    guard let id, session.cullingSequence.index(for: id) != nil else { return }
-                    withAnimation(reduceMotion || session.viewMode == .filmstrip ? nil : .snappy) {
-                        proxy.scrollTo(id)
-                    }
-                }
-                .onAppear {
-                    if let selection = session.selectedItemID, scrollID == nil {
-                        proxy.scrollTo(selection, anchor: .center)
-                    }
+                .background {
+                    GridScrollSyncView(
+                        session: session, proxy: proxy, reduceMotion: reduceMotion,
+                        hasScrollPosition: scrollID != nil
+                    )
                 }
             }
         }
@@ -183,20 +161,6 @@ struct LibraryGrid: View {
                     preferences.zoom = zoom
                 }
             }
-    }
-}
-
-private struct LibraryZoomSource: ViewModifier {
-    let id: MediaItem.ID
-    let namespace: Namespace.ID?
-
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if #available(iOS 18, *), let namespace {
-            content.matchedTransitionSource(id: id, in: namespace)
-        } else {
-            content
-        }
     }
 }
 

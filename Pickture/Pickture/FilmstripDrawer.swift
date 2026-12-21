@@ -7,8 +7,9 @@ struct FilmstripDrawer: View {
     @Environment(\.layoutDirection) private var layoutDirection
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @State private var isScrubbing = false
     @State private var expanded = true
-    @State private var showsInfo = false
+    @Binding var showsInfo: Bool
     @GestureState private var translation = CGSize.zero
 
     var body: some View {
@@ -26,10 +27,6 @@ struct FilmstripDrawer: View {
             .background(session.isPhotoFocusModeEnabled ? Color.black : Color(uiColor: .systemBackground))
         }
         .ignoresSafeArea(.container, edges: session.isPhotoFocusModeEnabled ? .all : [])
-        .focusedSceneValue(\.isMediaInfoPresented, $showsInfo)
-        .inspector(isPresented: $showsInfo) {
-            MediaInfoView(session: session, isPresented: $showsInfo)
-        }
         .onChange(of: session.isPhotoFocusModeEnabled) { _, focused in
             if focused {
                 showsInfo = false
@@ -47,10 +44,12 @@ struct FilmstripDrawer: View {
 
         return layout {
             FilmstripMainCanvasSection(session: session, onShowInfo: { showsInfo = true })
+                .environment(\.isFilmstripScrubbing, isScrubbing)
 
             // Clip a fixed-size strip so thumbnail cells don't reflow during a drag.
             if !session.isPhotoFocusModeEnabled && (expanded || reveal > 0) {
-                FilmstripThumbnailStripSection(session: session, position: position)
+                FilmstripScrubber(session: session, position: position, isScrubbing: $isScrubbing)
+                    .id(position)
                     .frame(width: side ? extent : nil, height: side ? nil : extent)
                     .frame(width: side ? reveal : nil, height: side ? nil : reveal, alignment: .topLeading)
                     .clipped()

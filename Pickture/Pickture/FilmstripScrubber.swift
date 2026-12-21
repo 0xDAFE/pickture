@@ -1,66 +1,66 @@
-#if os(iOS)
 import SwiftUI
 
-/// Fixed intervals keep the item under the center stable as previews arrive.
+/// Both platforms follow selection. Only touch scrolling changes the selected item.
 struct FilmstripScrubber: View {
     let session: CullingSession
     let position: FilmstripDockPosition
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var centerID: MediaItem.ID?
-    @State private var isScrubbing = false
+    #if os(iOS)
+    @Binding var isScrubbing: Bool
+    #else
+    private let isScrubbing = false
+    #endif
 
     private var horizontal: Bool { position == .bottom }
 
     var body: some View {
         GeometryReader { geometry in
             let length = horizontal ? geometry.size.width : geometry.size.height
-            let size = FilmstripScrubberThumbnail.size(for: position)
+            #if os(iOS)
+            let size = FilmstripThumbnail.scrubberSize(for: position)
             // Pad the stack itself. Changing the scroll view's safe area during
             // rotation makes it compensate again for the new navigation bar.
             let inset = max(0, (length - (horizontal ? size.width : size.height)) / 2)
+            #endif
             ScrollView(horizontal ? .horizontal : .vertical) {
-                if horizontal {
-                    LazyHStack(spacing: 2) { thumbnails }
-                        .scrollTargetLayout()
-                        .padding(.horizontal, inset)
-                } else {
-                    LazyVStack(spacing: 2) { thumbnails }
-                        .scrollTargetLayout()
-                        .padding(.vertical, inset)
-                }
+                #if os(iOS)
+                FilmstripThumbnails(session: session, position: position, spacing: 2)
+                    .padding(horizontal ? .horizontal : .vertical, inset)
+                #else
+                FilmstripThumbnails(session: session, position: position, spacing: 8)
+                    .padding(.horizontal, horizontal ? 12 : 8)
+                    .padding(.vertical, horizontal ? 8 : 12)
+                #endif
             }
-            .modifier(AlignThumbnails())
             .scrollPosition(id: $centerID, anchor: .center)
+            #if os(iOS)
+            .modifier(AlignThumbnails())
             .scrollIndicators(.hidden)
-            .modifier(ScrubActivity(isScrubbing: $isScrubbing))
-            .accessibilityIdentifier("Thumbnails")
-            .onChange(of: geometry.size, initial: true) {
-                isScrubbing = false
-                centerID = session.selectedItem?.id
-            }
+            .modifier(ScrubActivity(isScrubbing: $isScrubbing, centerID: centerID))
+            .onDisappear { isScrubbing = false }
             .onChange(of: centerID) { _, id in
                 guard isScrubbing, let id, id != session.selectedItemID,
                       session.cullingSequence.index(for: id) != nil else { return }
                 session.selectItemDirectly(id: id)
             }
+            #endif
+            .accessibilityIdentifier("Thumbnails")
+            .onChange(of: length, initial: true) {
+                if !isScrubbing { centerID = session.selectedItem?.id }
+            }
             .onChange(of: session.selectedItem?.id) { _, id in
-                guard let id, id != centerID else { return }
-                isScrubbing = false
+                guard !isScrubbing, let id, id != centerID else { return }
                 withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
                     centerID = id
                 }
             }
         }
     }
-
-    private var thumbnails: some View {
-        ForEach(session.visibleItems) { item in
-            FilmstripThumbnailCellContainerView(item: item, session: session, dockPosition: position)
-        }
-    }
 }
 
+#if os(iOS)
 private struct AlignThumbnails: ViewModifier {
     func body(content: Content) -> some View {
         if #available(iOS 26, *) {
@@ -72,7 +72,9 @@ private struct AlignThumbnails: ViewModifier {
 }
 
 private struct ScrubActivity: ViewModifier {
+    @GestureState private var dragging = false
     @Binding var isScrubbing: Bool
+    let centerID: MediaItem.ID?
 
     func body(content: Content) -> some View {
         if #available(iOS 18, *) {
@@ -80,61 +82,25 @@ private struct ScrubActivity: ViewModifier {
                 isScrubbing = phase == .interacting || phase == .decelerating
             }
         } else {
-            // iOS 17 doesn't report deceleration. Keep following the center
-            // after lift-off until an external selection or a resize.
             content.simultaneousGesture(
                 DragGesture(minimumDistance: 5)
-                    .onChanged { _ in isScrubbing = true }
+                    .updating($dragging) { _, active, _ in active = true }
             )
+            .onChange(of: dragging) {
+                if dragging { isScrubbing = true }
+            }
+            // iOS 17 has no scroll phases. Keep following deceleration until
+            // the center stops changing, cancelling the wait on every new tile.
+            .task(id: dragging ? nil : (centerID ?? "")) {
+                guard !dragging, isScrubbing else { return }
+                do {
+                    try await Task.sleep(for: .milliseconds(200))
+                    isScrubbing = false
+                } catch {
+                    // The strip moved again or disappeared.
+                }
+            }
         }
-    }
-}
-
-struct FilmstripScrubberThumbnail: View {
-    let item: MediaItem
-    let curation: CurationMetadata
-    let syncState: SyncState
-    let isSelected: Bool
-    let position: FilmstripDockPosition
-    let image: CGImage?
-
-    static func size(for position: FilmstripDockPosition) -> CGSize {
-        position == .bottom ? CGSize(width: 44, height: 54) : CGSize(width: 72, height: 58)
-    }
-
-    var body: some View {
-        let size = Self.size(for: position)
-        let bounds = CGSize(
-            width: position == .right && !isSelected ? size.width - 12 : size.width,
-            height: position == .bottom && !isSelected ? size.height - 10 : size.height
-        )
-        let shape = RoundedRectangle(cornerRadius: 4, style: .continuous)
-        Rectangle()
-            .fill(.quaternary)
-            .frame(width: bounds.width, height: bounds.height)
-            .overlay {
-                if let image {
-                    Image(decorative: image, scale: 1)
-                        .resizable()
-                        .scaledToFill()
-                } else {
-                    Image(systemName: item.kind == .video ? "video" : "photo")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .overlay {
-                ThumbnailBadges(item: item, curation: curation, syncState: syncState, size: bounds)
-            }
-            .clipShape(shape)
-            .overlay {
-                if isSelected {
-                    shape.strokeBorder(.white, lineWidth: 3)
-                    shape.strokeBorder(.tint, lineWidth: 2)
-                }
-            }
-            .frame(width: size.width, height: size.height)
-            .contentShape(Rectangle())
     }
 }
 #endif

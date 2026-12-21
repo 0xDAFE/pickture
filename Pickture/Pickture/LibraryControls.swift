@@ -12,18 +12,7 @@ struct LibraryFlagPicker: View {
         if dynamicTypeSize.isAccessibilitySize || flags.count > 1 || flags.contains(.unflagged) {
             Menu {
                 Button("All Flags") { session.filterCriteria.pickFlags = [] }
-                ForEach(PickFlag.allCases, id: \.self) { flag in
-                    Toggle(flag.displayName, isOn: Binding(
-                        get: { session.filterCriteria.pickFlags.contains(flag) },
-                        set: { included in
-                            if included {
-                                session.filterCriteria.pickFlags.insert(flag)
-                            } else {
-                                session.filterCriteria.pickFlags.remove(flag)
-                            }
-                        }
-                    ))
-                }
+                PickFlagFilterOptions(session: session)
             } label: {
                 let title = flags.count > 1 ? "Flags (\(flags.count))" : (flags.first?.displayName ?? "All")
                 Label(title, systemImage: "flag")

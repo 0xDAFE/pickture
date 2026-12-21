@@ -1,4 +1,3 @@
-#if os(iOS)
 import SwiftUI
 
 /// Read-only presentation of information already held by the workspace.
@@ -34,11 +33,17 @@ struct MediaInfoView: View {
                     )
                 }
             }
+            #if os(iOS)
             .listStyle(.insetGrouped)
+            #else
+            .listStyle(.inset)
+            #endif
             .contentMargins(.top, 8, for: .scrollContent)
         }
+        #if os(iOS)
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
+        #endif
         .inspectorColumnWidth(min: 300, ideal: 340, max: 440)
     }
 }
@@ -162,4 +167,3 @@ private struct CurationInfoSection: View {
         }
     }
 }
-#endif

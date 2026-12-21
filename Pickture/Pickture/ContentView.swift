@@ -12,8 +12,6 @@ import UniformTypeIdentifiers
 
 struct ContentView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Namespace private var libraryNamespace
     @State private var libraryWidth: CGFloat = 0
     @Bindable var session: CullingSession
     let openFolderRequestID: Int
@@ -74,6 +72,17 @@ struct ContentView: View {
                 if horizontalSizeClass == .regular, session.viewMode == .filmstrip, session.currentFolderURL != nil {
                     columnVisibility = previous
                 }
+            }
+        }
+        #endif
+        #if DEBUG && targetEnvironment(simulator)
+        .onAppear {
+            guard let root = PicktureApp.testRoot, session.currentFolderURL == nil else { return }
+            do {
+                try session.openFolder(at: root.appending(path: "Photos"))
+                showWorkspace()
+            } catch {
+                session.lastErrorMessage = error.localizedDescription
             }
         }
         #endif
@@ -223,12 +232,9 @@ struct ContentView: View {
         NavigationStack {
             workspace(.grid)
                 .navigationDestination(isPresented: viewerPresented) {
-                    if #available(iOS 18, *), !reduceMotion {
-                        workspace(.filmstrip)
-                            .navigationTransition(.zoom(sourceID: session.selectedItem?.id ?? "", in: libraryNamespace))
-                    } else {
-                        workspace(.filmstrip)
-                    }
+                    // A zoom navigation transition installs an interactive pinch-to-pop
+                    // on the entire destination. Only the canvas should handle pinches.
+                    workspace(.filmstrip)
                 }
         }
         #else
@@ -287,7 +293,7 @@ struct ContentView: View {
                 if session.visibleItems.isEmpty {
                     noMatchingItemsView
                 } else if mode == .grid {
-                    GridContentView(session: session, namespace: libraryNamespace)
+                    GridContentView(session: session)
                 } else {
                     FilmstripView(session: session)
                 }

@@ -475,44 +475,21 @@ extension MediaGridCellView {
         let iconFont: Font = .caption.weight(.medium)
         #endif
         return HStack(spacing: gap) {
-            Button {
-                let next: PickFlag = (curation.pickFlag == .picked) ? .unflagged : .picked
-                onCurationAction?(.pickFlag(next))
-            } label: {
-                Image(systemName: curation.pickFlag == .picked ? "flag.fill" : "flag")
-                    .font(iconFont)
-                    .foregroundStyle(curation.pickFlag == .picked ? .green : .secondary)
-                    #if !os(macOS)
-                    .frame(minWidth: 44, minHeight: 44)
-                    .contentShape(Rectangle())
-                    #endif
+            ForEach([PickFlag.picked, .rejected], id: \.self) { flag in
+                CurationFlagButton(flag: flag, selection: curation.pickFlag, inGrid: true) {
+                    onCurationAction?(.pickFlag(curation.pickFlag == flag ? .unflagged : flag))
+                }
+                .font(iconFont)
             }
-            .buttonStyle(.plain)
-            .help("Flag as Picked")
-
-            Button {
-                let next: PickFlag = (curation.pickFlag == .rejected) ? .unflagged : .rejected
-                onCurationAction?(.pickFlag(next))
-            } label: {
-                Image(systemName: curation.pickFlag == .rejected ? "xmark.circle.fill" : "xmark.circle")
-                    .font(iconFont)
-                    .foregroundStyle(curation.pickFlag == .rejected ? .red : .secondary)
-                    #if !os(macOS)
-                    .frame(minWidth: 44, minHeight: 44)
-                    .contentShape(Rectangle())
-                    #endif
-            }
-            .buttonStyle(.plain)
-            .help("Mark as Rejected")
 
             Spacer(minLength: 0)
 
             // Star Ratings
             #if os(macOS)
-            inlineStarButtons(hitTargetMinHeight: nil)
+            inlineStarButtons(spacing: 1)
             #else
             ViewThatFits(in: .horizontal) {
-                inlineStarButtons(hitTargetMinHeight: 44)
+                inlineStarButtons(spacing: 0)
                 compactTouchStarMenu
             }
             #endif
@@ -525,20 +502,10 @@ extension MediaGridCellView {
         .padding(.top, 2)
     }
 
-    private func inlineStarButtons(hitTargetMinHeight: CGFloat?) -> some View {
-        HStack(spacing: hitTargetMinHeight == nil ? 1 : 0) {
-            ForEach(1...5, id: \.self) { star in
-                Button {
-                    let newRating: StarRating = (curation.starRating.value == star) ? StarRating(0) : StarRating(star)
-                    onCurationAction?(.starRating(newRating))
-                } label: {
-                    Image(systemName: star <= curation.starRating.value ? "star.fill" : "star")
-                        .font(.caption2)
-                        .foregroundStyle(star <= curation.starRating.value ? .yellow : .secondary.opacity(0.5))
-                        .frame(minWidth: hitTargetMinHeight, minHeight: hitTargetMinHeight)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
+    private func inlineStarButtons(spacing: CGFloat) -> some View {
+        HStack(spacing: spacing) {
+            RatingStars(rating: curation.starRating, inGrid: true) { rating in
+                onCurationAction?(.starRating(curation.starRating == rating ? 0 : rating))
             }
         }
     }

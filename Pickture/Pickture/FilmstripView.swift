@@ -12,6 +12,7 @@ import UIKit
 struct FilmstripView: View {
     let session: CullingSession
 
+    @State private var showsInfo = false
     @ScaledMetric(relativeTo: .caption) private var bottomDockHeight: CGFloat = 138
     @ScaledMetric(relativeTo: .caption) private var rightDockWidth: CGFloat = 144
 
@@ -19,19 +20,34 @@ struct FilmstripView: View {
         VStack(spacing: 0) {
             FilmstripConflictBannerView(session: session)
             #if os(iOS)
-            FilmstripDrawer(session: session)
+            FilmstripDrawer(session: session, showsInfo: $showsInfo)
             #else
             let side = session.filmstripDockPosition == .right
             let layout = side ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
             layout {
                 FilmstripMainCanvasSection(session: session)
                 Divider()
-                FilmstripThumbnailStripSection(session: session, position: session.filmstripDockPosition)
+                FilmstripScrubber(session: session, position: session.filmstripDockPosition)
+                    .id(session.filmstripDockPosition)
                     .frame(width: side ? max(144, rightDockWidth) : nil, height: side ? nil : max(138, bottomDockHeight))
                     .background(.bar)
             }
             #endif
         }
+        .focusedSceneValue(\.isMediaInfoPresented, $showsInfo)
+        .inspector(isPresented: $showsInfo) {
+            MediaInfoView(session: session, isPresented: $showsInfo)
+        }
+        #if os(macOS)
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button("Info", systemImage: showsInfo ? "info.circle.fill" : "info.circle") {
+                    showsInfo.toggle()
+                }
+                .help("Show or hide Info (⌘I)")
+            }
+        }
+        #endif
     }
 }
 
@@ -149,7 +165,9 @@ struct FilmstripMainCanvasSection: View {
     private var mainCanvasArea: some View {
         if let currentItem = session.selectedItem {
             #if os(iOS)
-            FilmstripActiveMediaCanvas(item: currentItem, session: session, onShowInfo: onShowInfo)
+            FilmstripActiveMediaCanvas(
+                item: currentItem, session: session, onShowInfo: onShowInfo
+            )
             #else
             GeometryReader { geo in
                 let zoneWidth = CullingLayoutCalculator.borderTapZoneWidth(for: geo.size.width)
@@ -287,7 +305,10 @@ private struct FilmstripActiveMediaCanvas: View {
 
     var body: some View {
         if item.kind == .video {
-            FilmstripVideoCanvasView(url: item.primaryFile.url, item: item, session: session, onShowInfo: onShowInfo)
+            FilmstripVideoCanvasView(
+                url: item.primaryFile.url, item: item, session: session,
+                onShowInfo: onShowInfo
+            )
                 .id(item.id)
         } else {
             FilmstripImageCanvasView(item: item, session: session, onShowInfo: onShowInfo)
@@ -406,7 +427,7 @@ struct FilmstripCurationBarView: View {
     private var controls: some View {
         let curation = session.curationMetadata(for: item)
         let stars = starRatingCapsule(for: item, curation: curation, minButtonWidth: buttonWidth, minButtonHeight: buttonHeight)
-        let flags = pickFlagCapsule(for: item, curation: curation, minButtonWidth: buttonWidth, minButtonHeight: buttonHeight)
+        let flags = pickFlagCapsule(for: item, curation: curation)
         let colors = colorLabelCapsule(for: item, curation: curation, minButtonWidth: buttonWidth, minButtonHeight: buttonHeight)
 
         @ViewBuilder var selectedTools: some View {
@@ -546,28 +567,9 @@ struct FilmstripCurationBarView: View {
             .accessibilityAddTraits(curation.starRating == 0 ? .isSelected : [])
             .help("Clear Rating (0)")
 
-            ForEach(1...5, id: \.self) { star in
-                let isActiveStar = star <= curation.starRating.value
-                let isExactStar = curation.starRating.value == star
-                Button {
-                    session.setStarRating(StarRating(star), for: item)
-                    curationFeedbackCounter &+= 1
-                } label: {
-                    Image(systemName: isActiveStar ? "star.fill" : "star")
-                        .font(.subheadline)
-                        #if os(macOS)
-                        .foregroundStyle(isActiveStar ? .yellow : .white.opacity(0.55))
-                        #else
-                        .foregroundStyle(isActiveStar ? .orange : Color.primary.opacity(0.62))
-                        .frame(minWidth: minButtonWidth, minHeight: minButtonHeight)
-                        .contentShape(Rectangle())
-                        #endif
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("\(star) Star\(star == 1 ? "" : "s")")
-                .accessibilityValue(isExactStar ? "Selected" : "")
-                .accessibilityAddTraits(isExactStar ? .isSelected : [])
-                .help("Set Rating \(star) (\(star))")
+            RatingStars(rating: curation.starRating, inGrid: false) { rating in
+                session.setStarRating(rating, for: item)
+                curationFeedbackCounter &+= 1
             }
         }
         .padding(.horizontal, minButtonWidth < 40 ? 6 : 8)
@@ -577,72 +579,17 @@ struct FilmstripCurationBarView: View {
         .background(capsuleFill, in: Capsule())
     }
 
-    private func pickFlagCapsule(
-        for item: MediaItem,
-        curation: CurationMetadata,
-        minButtonWidth: CGFloat = 44,
-        minButtonHeight: CGFloat = 44
-    ) -> some View {
+    private func pickFlagCapsule(for item: MediaItem, curation: CurationMetadata) -> some View {
         HStack(spacing: touchAdjustedSpacing(6)) {
-            Button {
-                session.setPickFlag(.picked, for: item)
-                curationFeedbackCounter &+= 1
-            } label: {
-                Image(systemName: "flag.fill")
-                    .foregroundStyle(curation.pickFlag == .picked ? .white : Color.primary.opacity(0.62))
-                    .padding(6)
-                    .background(curation.pickFlag == .picked ? Color.green : Color.clear, in: Circle())
-                    #if !os(macOS)
-                    .frame(minWidth: minButtonWidth, minHeight: minButtonHeight)
-                    .contentShape(Rectangle())
-                    #endif
+            ForEach(PickFlag.allCases, id: \.self) { flag in
+                CurationFlagButton(flag: flag, selection: curation.pickFlag, inGrid: false) {
+                    session.setPickFlag(flag, for: item)
+                    curationFeedbackCounter &+= 1
+                }
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Picked")
-            .accessibilityValue(curation.pickFlag == .picked ? "Selected" : "")
-            .accessibilityAddTraits(curation.pickFlag == .picked ? .isSelected : [])
-            .help("Pick (P or +)")
-
-            Button {
-                session.setPickFlag(.unflagged, for: item)
-                curationFeedbackCounter &+= 1
-            } label: {
-                Image(systemName: "flag.slash")
-                    .foregroundStyle(curation.pickFlag == .unflagged ? .white : Color.primary.opacity(0.62))
-                    .padding(6)
-                    .background(curation.pickFlag == .unflagged ? Color.secondary : Color.clear, in: Circle())
-                    #if !os(macOS)
-                    .frame(minWidth: minButtonWidth, minHeight: minButtonHeight)
-                    .contentShape(Rectangle())
-                    #endif
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Unflagged")
-            .accessibilityValue(curation.pickFlag == .unflagged ? "Selected" : "")
-            .accessibilityAddTraits(curation.pickFlag == .unflagged ? .isSelected : [])
-            .help("Unflag (U)")
-
-            Button {
-                session.setPickFlag(.rejected, for: item)
-                curationFeedbackCounter &+= 1
-            } label: {
-                Image(systemName: "xmark")
-                    .foregroundStyle(curation.pickFlag == .rejected ? .white : Color.primary.opacity(0.62))
-                    .padding(6)
-                    .background(curation.pickFlag == .rejected ? Color.red : Color.clear, in: Circle())
-                    #if !os(macOS)
-                    .frame(minWidth: minButtonWidth, minHeight: minButtonHeight)
-                    .contentShape(Rectangle())
-                    #endif
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Rejected")
-            .accessibilityValue(curation.pickFlag == .rejected ? "Selected" : "")
-            .accessibilityAddTraits(curation.pickFlag == .rejected ? .isSelected : [])
-            .help("Reject (X or -)")
         }
         #if os(macOS)
-        .padding(.horizontal, minButtonWidth < 40 ? 6 : 8)
+        .padding(.horizontal, 8)
         .padding(.vertical, 4)
         #endif
         .background(capsuleFill, in: Capsule())
@@ -772,55 +719,26 @@ struct FilmstripCurationBarView: View {
     }
 }
 
-struct FilmstripThumbnailStripSection: View {
+struct FilmstripThumbnails: View {
     let session: CullingSession
     let position: FilmstripDockPosition
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let spacing: CGFloat
 
     var body: some View {
-        #if os(iOS)
-        FilmstripScrubber(session: session, position: position)
-            .id(position)
-        #else
-        ScrollViewReader { proxy in
-            let isHorizontal = position == .bottom
-            let axis: Axis.Set = isHorizontal ? .horizontal : .vertical
-            ScrollView(axis) {
-                if isHorizontal {
-                    LazyHStack(spacing: 8) {
-                        ForEach(session.visibleItems) { item in
-                            FilmstripThumbnailCellContainerView(
-                                item: item,
-                                session: session,
-                                dockPosition: .bottom
-                            )
-                        }
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                } else {
-                    LazyVStack(spacing: 8) {
-                        ForEach(session.visibleItems) { item in
-                            FilmstripThumbnailCellContainerView(
-                                item: item,
-                                session: session,
-                                dockPosition: .right
-                            )
-                            .frame(maxWidth: .infinity)
-                        }
-                    }
-                    .padding(.vertical, 12)
-                    .padding(.horizontal, 8)
-                }
-            }
-            .scrollIndicators(.visible, axes: axis)
-            .background {
-                FilmstripScrollSyncView(session: session, proxy: proxy, reduceMotion: reduceMotion)
-                    .id(position)
-            }
+        if position == .bottom {
+            LazyHStack(spacing: spacing) { thumbnails }
+                .scrollTargetLayout()
+        } else {
+            LazyVStack(spacing: spacing) { thumbnails }
+                .scrollTargetLayout()
         }
-        #endif
+    }
+
+    private var thumbnails: some View {
+        ForEach(session.visibleItems) { item in
+            FilmstripThumbnailCellContainerView(item: item, session: session, dockPosition: position)
+                .frame(maxWidth: position == .right ? .infinity : nil)
+        }
     }
 }
 
@@ -830,12 +748,8 @@ struct FilmstripThumbnailCellContainerView: View {
     let dockPosition: FilmstripDockPosition
 
     var body: some View {
-        #if os(iOS)
         // Opening Filmstrip directly can show the first item without an explicit selection.
         let selectedID = session.selectedItem?.id
-        #else
-        let selectedID = session.selectedItemID
-        #endif
         FilmstripThumbnailCell(
             item: item,
             curation: session.curationMetadata(for: item),
@@ -863,27 +777,6 @@ struct FilmstripThumbnailCellContainerView: View {
             }
         )
         .equatable()
-    }
-}
-
-private struct FilmstripScrollSyncView: View {
-    let session: CullingSession
-    let proxy: ScrollViewProxy
-    let reduceMotion: Bool
-
-    var body: some View {
-        Color.clear
-            .onChange(of: session.selectedItemID, initial: true) { oldID, newID in
-                if let newID {
-                    if reduceMotion || oldID == newID {
-                        proxy.scrollTo(newID, anchor: .center)
-                    } else {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            proxy.scrollTo(newID, anchor: .center)
-                        }
-                    }
-                }
-            }
     }
 }
 
@@ -1905,7 +1798,12 @@ private struct FilmstripImageAccessibilityModifier: ViewModifier {
 
 // MARK: - Filmstrip Video Canvas View
 
+extension EnvironmentValues {
+    @Entry var isFilmstripScrubbing = false
+}
+
 struct FilmstripVideoCanvasView: View {
+    @Environment(\.isFilmstripScrubbing) private var isScrubbing
     let url: URL
     let item: MediaItem
     let session: CullingSession
@@ -1926,14 +1824,18 @@ struct FilmstripVideoCanvasView: View {
                 ? Angle.degrees(Double(min(12.0, max(-12.0, swipeTranslation / 25.0))))
                 : .zero
 
-            Group {
+            ZStack {
                 if let player {
                     VideoPlayer(player: player)
                 } else {
-                    ProgressView()
-                        .tint(.white)
+                    #if os(iOS)
+                    AdjacentPreview(item: item, session: session)
+                    #else
+                    ProgressView().tint(.white)
+                    #endif
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .scaleEffect(min(1.0, max(0.75, pinch?.magnification ?? 1)))
             .offset(x: (isSwipeCullingActive || isSwipeNavActive) ? swipeTranslation : 0)
             .rotationEffect(tiltAngle)
@@ -1952,8 +1854,10 @@ struct FilmstripVideoCanvasView: View {
                     onShowInfo: onShowInfo
                 )
             )
-            .onAppear {
-                player = AVPlayer(url: url)
+            // A new VideoPlayer can interrupt a moving strip. Keep an existing
+            // player alive when a short drag leaves the same video selected.
+            .onChange(of: isScrubbing, initial: true) { _, moving in
+                if !moving && player == nil { player = AVPlayer(url: url) }
             }
             .onChange(of: scenePhase) { _, newPhase in
                 if newPhase == .background {
@@ -2007,7 +1911,6 @@ struct FilmstripThumbnailCell: View, Equatable {
     @State private var thumbnail: DecodedImageCache.DisplayImage?
     @State private var memoryPurgeGeneration = 0
     @State private var isCellVisible = false
-    @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
 
     var thumbnailTaskKey: String {
         "\(item.id)-\(previewSource.rawValue)-\(cacheGeneration)"
@@ -2034,150 +1937,16 @@ struct FilmstripThumbnailCell: View, Equatable {
         )
     }
 
-    private var neutralMattingColor: Color {
-        #if canImport(AppKit)
-        Color(nsColor: .controlBackgroundColor)
-        #else
-        Color.secondary.opacity(0.15)
-        #endif
-    }
-
     var body: some View {
         Button(action: {
             onSelect?()
         }) {
             #if os(iOS)
-            FilmstripScrubberThumbnail(
-                item: item, curation: curation, syncState: syncState,
-                isSelected: isSelected, position: dockPosition, image: displayedImage
-            )
+            thumbnail(size: FilmstripThumbnail.scrubberSize(for: dockPosition))
             #else
             let size = thumbnailSize
-            let isCompact = size.width < 70
             VStack(spacing: 4) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(neutralMattingColor)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6)
-                                .strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.5)
-                        )
-
-                    if let cgImage = displayedImage {
-                        Image(decorative: cgImage, scale: 1.0, orientation: .up)
-                            .resizable()
-                            .scaledToFit()
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    } else {
-                        Image(systemName: item.kind == .video ? "film" : "photo")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    // Color label indicator: A sleek vertical accent stripe on the left edge (plus monogram when Differentiate Without Color is enabled)
-                    if curation.colorLabel != .none {
-                        HStack(spacing: 3) {
-                            RoundedRectangle(cornerRadius: 1.5)
-                                .fill(curation.colorLabel.displayColor)
-                                .frame(width: 4)
-                                .padding(.vertical, 6)
-                                .padding(.leading, 3.5)
-
-                            if differentiateWithoutColor {
-                                Text(curation.colorLabel.shortBadgeText)
-                                    .font(.caption2.weight(.bold))
-                                    .foregroundStyle(curation.colorLabel == .yellow ? .black : .white)
-                                    .padding(.horizontal, 4)
-                                    .padding(.vertical, 1)
-                                    .background(curation.colorLabel.displayColor, in: Capsule())
-                                    .overlay(
-                                        Capsule()
-                                            .strokeBorder(.black.opacity(0.3), lineWidth: 0.5)
-                                    )
-                            }
-
-                            Spacer()
-                        }
-                    }
-
-                    // Rating & Flag overlays
-                    VStack {
-                        // Top row: format and sync badges with 3pt spacing and corner offsets
-                        HStack(spacing: 3) {
-                            if item.isMediaPair {
-                                Text(item.badgeText)
-                                    .font(.caption2.weight(.bold))
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.55)
-                                    .allowsTightening(true)
-                                    .padding(.horizontal, isCompact ? 3 : 4)
-                                    .padding(.vertical, 2)
-                                    .background(.black.opacity(0.8), in: Capsule())
-                                    .foregroundStyle(.yellow)
-                            } else if item.kind == .video {
-                                Image(systemName: "video.fill")
-                                    .font(.caption2)
-                                    .padding(3)
-                                    .background(.black.opacity(0.8), in: Circle())
-                                    .foregroundStyle(.white)
-                            }
-
-                            Spacer()
-
-                            thumbnailSyncBadge
-                        }
-                        .padding(.top, 3)
-                        .padding(.leading, (curation.colorLabel != .none) ? (isCompact ? 7 : 8) : 3)
-                        .padding(.trailing, 3)
-
-                        Spacer()
-
-                        // Bottom row: star rating pill and pick flag circle with compact adjustments
-                        HStack(spacing: isCompact ? 1 : 2) {
-                            if curation.starRating > 0 {
-                                HStack(spacing: 1) {
-                                    Image(systemName: "star.fill")
-                                        .font(.caption2)
-                                        .foregroundStyle(.yellow)
-                                    Text("\(curation.starRating.value)")
-                                        .font(.caption2.weight(.bold))
-                                        .foregroundStyle(.white)
-                                }
-                                .padding(.horizontal, isCompact ? 2.5 : 4)
-                                .padding(.vertical, 2)
-                                .background(.black.opacity(0.8), in: Capsule())
-                            }
-
-                            Spacer()
-
-                            switch curation.pickFlag {
-                            case .picked:
-                                Image(systemName: "flag.fill")
-                                    .font(.caption2)
-                                    .foregroundStyle(.green)
-                                    .padding(isCompact ? 2 : 3)
-                                    .background(.black.opacity(0.8), in: Circle())
-                            case .rejected:
-                                Image(systemName: "xmark")
-                                    .font(.caption2.weight(.bold))
-                                    .foregroundStyle(.red)
-                                    .padding(isCompact ? 2 : 3)
-                                    .background(.black.opacity(0.8), in: Circle())
-                            case .unflagged:
-                                EmptyView()
-                            }
-                        }
-                        .padding(.bottom, 3)
-                        .padding(.horizontal, (curation.colorLabel != .none) ? (isCompact ? 8 : 9) : (isCompact ? 3 : 4))
-                    }
-                }
-                .frame(width: size.width, height: size.height)
-                .clipShape(RoundedRectangle(cornerRadius: 6))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6)
-                        .strokeBorder(isSelected ? Color.accentColor : Color.clear, lineWidth: 2.5)
-                )
-
+                thumbnail(size: size)
                 Text(item.baseName)
                     .font(.caption.weight(isSelected ? .bold : .regular))
                     .lineLimit(1)
@@ -2241,34 +2010,11 @@ struct FilmstripThumbnailCell: View, Equatable {
     }
 
     @ViewBuilder
-    private var thumbnailSyncBadge: some View {
-        switch syncState {
-        case .synced:
-            EmptyView()
-        case .pendingWrite:
-            Image(systemName: "arrow.triangle.2.circlepath")
-                .font(.caption2)
-                .foregroundStyle(.orange)
-                .padding(3)
-                .background(.black.opacity(0.8), in: Circle())
-        case .conflicted:
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.caption2)
-                .foregroundStyle(.orange)
-                .padding(3)
-                .background(.black.opacity(0.8), in: Circle())
-        case .loading:
-            ProgressView()
-                .controlSize(.mini)
-                .padding(3)
-                .background(.black.opacity(0.7), in: Circle())
-        case .syncError:
-            Image(systemName: "exclamationmark.circle.fill")
-                .font(.caption2)
-                .foregroundStyle(.red)
-                .padding(3)
-                .background(.black.opacity(0.8), in: Circle())
-        }
+    private func thumbnail(size: CGSize) -> some View {
+        FilmstripThumbnail(
+            item: item, curation: curation, syncState: syncState, isSelected: isSelected,
+            position: dockPosition, image: displayedImage, size: size
+        )
     }
 }
 

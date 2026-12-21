@@ -4,15 +4,12 @@ struct GridContentView: View {
     let session: CullingSession
     var gridColumns: [GridItem]
     private let usesCustomGridColumns: Bool
-    private let namespace: Namespace.ID?
 
     init(
         session: CullingSession,
-        gridColumns: [GridItem]? = nil,
-        namespace: Namespace.ID? = nil
+        gridColumns: [GridItem]? = nil
     ) {
         self.session = session
-        self.namespace = namespace
         self.usesCustomGridColumns = gridColumns != nil
         self.gridColumns = gridColumns ?? [GridItem(.adaptive(minimum: 185, maximum: 260), spacing: 12)]
     }
@@ -23,8 +20,7 @@ struct GridContentView: View {
             #if os(iOS)
             LibraryGrid(
                 session: session,
-                customColumns: usesCustomGridColumns ? gridColumns : nil,
-                namespace: namespace
+                customColumns: usesCustomGridColumns ? gridColumns : nil
             )
             #else
             GridStatusSummaryBarView(session: session)
@@ -197,11 +193,7 @@ private struct GridItemsScrollView: View {
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVGrid(columns: effectiveGridColumns, spacing: gridPaddingAndSpacing) {
-                    ForEach(session.visibleItems) { item in
-                        GridCellContainerView(item: item, session: session)
-                    }
-                }
+                MediaGrid(session: session, columns: effectiveGridColumns, spacing: gridPaddingAndSpacing)
                 .padding(horizontalSizeClass == .compact ? 12 : 16)
             }
             .modifier(GridScrollActivityModifier(onScrollActivity: {
@@ -209,6 +201,34 @@ private struct GridItemsScrollView: View {
             }))
             .background {
                 GridScrollSyncView(session: session, proxy: proxy, reduceMotion: reduceMotion)
+            }
+        }
+    }
+}
+
+struct MediaGrid: View {
+    let session: CullingSession
+    let columns: [GridItem]
+    let spacing: CGFloat
+    var style: LibraryGridStyle = .details
+    var pinchLocation: CGPoint?
+    var onPinchTarget: ((MediaItem.ID) -> Void)?
+
+    var body: some View {
+        LazyVGrid(columns: columns, spacing: spacing) {
+            ForEach(session.visibleItems) { item in
+                GridCellContainerView(item: item, session: session, style: style)
+                    .background {
+                        if let pinchLocation {
+                            Color.clear.onGeometryChange(for: Bool.self) { tile in
+                                tile.frame(in: .scrollView)
+                                    .insetBy(dx: -spacing / 2, dy: -spacing / 2)
+                                    .contains(pinchLocation)
+                            } action: { containsPoint in
+                                if containsPoint { onPinchTarget?(item.id) }
+                            }
+                        }
+                    }
             }
         }
     }
@@ -271,15 +291,16 @@ struct GridCellContainerView: View {
     }
 }
 
-private struct GridScrollSyncView: View {
+struct GridScrollSyncView: View {
     let session: CullingSession
     let proxy: ScrollViewProxy
     let reduceMotion: Bool
+    var hasScrollPosition = false
 
     var body: some View {
         Color.clear
             .onChange(of: session.selectedItemID) { _, newID in
-                if let newID, session.viewMode == .grid {
+                if let newID, session.cullingSequence.index(for: newID) != nil {
                     scrollToItem(newID, using: proxy)
                 }
             }
@@ -289,14 +310,14 @@ private struct GridScrollSyncView: View {
                 }
             }
             .onAppear {
-                if let currentID = session.selectedItemID {
+                if !hasScrollPosition, let currentID = session.selectedItemID {
                     proxy.scrollTo(currentID, anchor: .center)
                 }
             }
     }
 
     private func scrollToItem(_ id: String, anchor: UnitPoint? = nil, using proxy: ScrollViewProxy) {
-        if reduceMotion {
+        if reduceMotion || session.viewMode == .filmstrip {
             proxy.scrollTo(id, anchor: anchor)
         } else {
             withAnimation(.easeInOut(duration: 0.15)) {
