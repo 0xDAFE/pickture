@@ -21,7 +21,11 @@ struct FilmstripRatingSection: View {
         } header: {
             Text("Filmstrip Rating Tools")
         } footer: {
+            #if os(iOS)
+            Text("Automatic keeps flags in reach and puts stars and colors in menus when space is limited. Turn it off to choose your tools.")
+            #else
             Text("Automatic shows all three tools when they fit in one row and only flags otherwise. Turn it off to choose which tools to show.")
+            #endif
         }
     }
 }
@@ -31,15 +35,110 @@ struct FilmstripZoomPreferences: DynamicProperty {
     @AppStorage("filmstrip.showZoom") var showZoom = false
 }
 
+#if os(iOS)
+private struct LibraryAppearanceSection: View {
+    private var preferences = LibraryGridPreferences()
+
+    var body: some View {
+        Section {
+            LibraryStylePicker(selection: preferences.$style)
+                .accessibilityIdentifier("LibraryGridStyle")
+        } header: {
+            Text("Library")
+        } footer: {
+            Text("Pinch the grid to change thumbnail size. Touch and hold a thumbnail to rate, flag, or select it.")
+        }
+    }
+}
+#endif
+
 struct SettingsSheetView: View {
     private var zoomPreferences = FilmstripZoomPreferences()
     @Bindable var session: CullingSession
     var showsDismissButton: Bool = true
     @Environment(\.dismiss) private var dismiss
 
+    @ViewBuilder
+    private var filmstripSettings: some View {
+        Section {
+            FilmstripDockPicker(session: session)
+
+            Stepper(
+                value: zoomPreferences.$maximumPercent,
+                in: FilmstripZoom.maximumPercentRange,
+                step: 50
+            ) {
+                LabeledContent("Maximum Zoom") {
+                    Text("\(zoomPreferences.maximumPercent)%")
+                        .monospacedDigit()
+                }
+            }
+            Toggle("Show Zoom Percentage", isOn: zoomPreferences.$showZoom)
+            Toggle("Edge Tap Navigation", isOn: $session.isBorderTapNavigationEnabled)
+        } header: {
+            Text("Filmstrip & Touch")
+        } footer: {
+            #if os(iOS)
+            Text("Tap a photo to hide the controls. Double-tap to zoom. At full view, swipe up for Info or down to return to the grid. With Edge Tap Navigation on, tap either side to change photos.")
+            #else
+            Text("With Edge Tap Navigation enabled, tapping the left or right edge of a photo navigates to the previous or next item. Turn off to avoid accidental taps while holding your device.")
+            #endif
+        }
+
+        FilmstripRatingSection()
+
+        Section {
+            Toggle("Swipe Culling", isOn: $session.isSwipeModeEnabled)
+
+            NavigationLink {
+                SwipeActionDetailEditorView(
+                    title: "Swipe Right Action",
+                    direction: .right,
+                    action: $session.swipeRightAction
+                )
+            } label: {
+                HStack {
+                    Label("Swipe Right", systemImage: "arrow.right.circle.fill")
+                        .foregroundStyle(.green)
+                    Spacer()
+                    Text(session.swipeRightAction.displayName)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            NavigationLink {
+                SwipeActionDetailEditorView(
+                    title: "Swipe Left Action",
+                    direction: .left,
+                    action: $session.swipeLeftAction
+                )
+            } label: {
+                HStack {
+                    Label("Swipe Left", systemImage: "arrow.left.circle.fill")
+                        .foregroundStyle(.red)
+                    Spacer()
+                    Text(session.swipeLeftAction.displayName)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        } header: {
+            Text("Swipe Culling")
+        } footer: {
+            #if os(iOS)
+            Text("Swipe left or right to apply your choices and advance. When zoomed in, drag to pan. Tap Undo or press ⌘Z to undo the last swipe.")
+            #else
+            Text("Swipe left or right on the central view in Filmstrip View to quickly apply single or combined ratings, flags, and color labels with auto-advance. Pinch to zoom (1x – 4x) remains active; panning when zoomed will not trigger a swipe. Undo anytime with ⌘Z.")
+            #endif
+        }
+    }
+
     var body: some View {
         NavigationStack {
             Form {
+                #if os(iOS)
+                LibraryAppearanceSection()
+                filmstripSettings
+                #endif
                 Section {
                     HStack {
                         Text("Current Cache Usage")
@@ -113,68 +212,9 @@ struct SettingsSheetView: View {
                     Text("Oldest cached thumbnails are removed automatically when usage exceeds your limit (250 MB – 20 GB). Clearing the cache never deletes your ratings, flags, or unsynced changes.")
                 }
 
-                Section {
-                    FilmstripDockPicker(session: session)
-
-                    Stepper(
-                        value: zoomPreferences.$maximumPercent,
-                        in: FilmstripZoom.maximumPercentRange,
-                        step: 50
-                    ) {
-                        LabeledContent("Maximum Zoom") {
-                            Text("\(zoomPreferences.maximumPercent)%")
-                                .monospacedDigit()
-                        }
-                    }
-                    Toggle("Show Zoom Percentage", isOn: zoomPreferences.$showZoom)
-                    Toggle("Edge Tap Navigation", isOn: $session.isBorderTapNavigationEnabled)
-                } header: {
-                    Text("Filmstrip & Touch")
-                } footer: {
-                    Text("With Edge Tap Navigation enabled, tapping the left or right edge of a photo navigates to the previous or next item. Turn off to avoid accidental taps while holding your device.")
-                }
-
-                FilmstripRatingSection()
-
-                Section {
-                    Toggle("Swipe Culling", isOn: $session.isSwipeModeEnabled)
-
-                    NavigationLink {
-                        SwipeActionDetailEditorView(
-                            title: "Swipe Right Action",
-                            direction: .right,
-                            action: $session.swipeRightAction
-                        )
-                    } label: {
-                        HStack {
-                            Label("Swipe Right", systemImage: "arrow.right.circle.fill")
-                                .foregroundStyle(.green)
-                            Spacer()
-                            Text(session.swipeRightAction.displayName)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-
-                    NavigationLink {
-                        SwipeActionDetailEditorView(
-                            title: "Swipe Left Action",
-                            direction: .left,
-                            action: $session.swipeLeftAction
-                        )
-                    } label: {
-                        HStack {
-                            Label("Swipe Left", systemImage: "arrow.left.circle.fill")
-                                .foregroundStyle(.red)
-                            Spacer()
-                            Text(session.swipeLeftAction.displayName)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                } header: {
-                    Text("Swipe Culling")
-                } footer: {
-                    Text("Swipe left or right on the central view in Filmstrip View to quickly apply single or combined ratings, flags, and color labels with auto-advance. Pinch to zoom (1x – 4x) remains active; panning when zoomed will not trigger a swipe. Undo anytime with ⌘Z.")
-                }
+                #if os(macOS)
+                filmstripSettings
+                #endif
 
                 Section {
                     Picker("Shortcut Profile", selection: $session.shortcutProfileKind) {

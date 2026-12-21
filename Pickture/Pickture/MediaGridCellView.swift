@@ -7,6 +7,7 @@ struct MediaGridCellView: View, Equatable {
     let curation: CurationMetadata
     let syncState: SyncState
     let isSelected: Bool
+    var style: LibraryGridStyle = .details
     var isRecursiveMode: Bool = false
     var previewSource: PreviewSource = .preferRaster
     var cacheGeneration: Int = 0
@@ -24,7 +25,6 @@ struct MediaGridCellView: View, Equatable {
 
     @State private var isHovered = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @ScaledMetric(relativeTo: .caption) private var scaledDeckReference: CGFloat = 48.0
 
     var thumbnailTaskKey: String {
@@ -67,11 +67,13 @@ struct MediaGridCellView: View, Equatable {
                     }
                 }
             }
+            #if os(macOS)
             .simultaneousGesture(
                 TapGesture(count: 2).onEnded {
                     onDoubleClick?()
                 }
             )
+            #endif
             .contextMenu {
                 contextMenuContent
             }
@@ -82,6 +84,7 @@ struct MediaGridCellView: View, Equatable {
                     isConflicted: syncState == .conflicted,
                     nextColorLabel: nextColorLabel,
                     onPrimaryAction: handlePrimarySelection,
+                    onSelect: onSelect,
                     onDoubleClick: onDoubleClick,
                     onResolveConflict: onResolveConflict,
                     onCurationAction: onCurationAction
@@ -98,42 +101,64 @@ struct MediaGridCellView: View, Equatable {
         if syncState == .conflicted {
             onResolveConflict?()
         } else {
+            #if os(iOS)
+            onDoubleClick?()
+            #else
             onSelect?()
+            #endif
         }
     }
 
-    private var cellContent: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            // Primary selection Button: image stage + filename (no nested interactive controls)
-            Button {
-                handlePrimarySelection()
-            } label: {
-                VStack(alignment: .leading, spacing: 6) {
-                    // Tier 1: Image Stage (upper zone with fixed maximum height & uniform baseline shelf)
-                    GridImageStage(
-                        item: item,
-                        syncState: syncState,
-                        isSelected: isSelected,
-                        aspectRatio: aspectRatio,
-                        thumbnailTaskKey: thumbnailTaskKey,
-                        cachedThumbnailProvider: cachedThumbnailProvider,
-                        loadThumbnail: loadThumbnail,
-                        onThumbnailLoaded: onThumbnailLoaded
-                    )
+    private var imageButton: some View {
+        Button(action: handlePrimarySelection) {
+            VStack(spacing: 6) {
+                GridImageStage(
+                    item: item,
+                    syncState: syncState,
+                    isSelected: isSelected,
+                    curation: curation,
+                    style: style,
+                    aspectRatio: aspectRatio,
+                    thumbnailTaskKey: thumbnailTaskKey,
+                    cachedThumbnailProvider: cachedThumbnailProvider,
+                    loadThumbnail: loadThumbnail,
+                    onThumbnailLoaded: onThumbnailLoaded
+                )
 
-                    // Tier 2 (Row 1): Centered basename with middle truncation
+                if style == .details {
                     filenameRowView
                 }
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
 
-            // Tier 2 (Row 2): Sibling interactive curation toolbar
+    @ViewBuilder
+    private var cellContent: some View {
+        if style == .details {
+            detailedCell
+        } else {
+            imageButton
+        }
+    }
+
+    private var detailedCell: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            imageButton
+                #if os(iOS)
+                .padding([.top, .horizontal], 6)
+                #endif
+
             curationToolbarView
+                #if os(macOS)
                 .padding(.horizontal, 2)
                 .frame(minHeight: max(28, effectiveMetadataDeckHeight - 20), alignment: .top)
+                #endif
         }
+        #if os(macOS)
         .padding(6)
+        #endif
         .background(
             RoundedRectangle(cornerRadius: 10)
                 .fill(
@@ -152,6 +177,8 @@ private struct GridImageStage: View {
     let item: MediaItem
     let syncState: SyncState
     let isSelected: Bool
+    let curation: CurationMetadata
+    let style: LibraryGridStyle
     let aspectRatio: CGFloat?
     let thumbnailTaskKey: String
     let cachedThumbnailProvider: (() -> CGImage?)?
@@ -232,10 +259,48 @@ private struct GridImageStage: View {
     private var imageStageView: some View {
         GeometryReader { proxy in
             if isCellVisible {
-                silhouette(in: proxy.size)
+                if style == .details {
+                    silhouette(in: proxy.size)
+                } else {
+                    thumbnailTile(in: proxy.size)
+                }
             }
         }
-        .aspectRatio(4.0 / 3.0, contentMode: .fit)
+        .aspectRatio(style == .details ? 4.0 / 3.0 : 1, contentMode: .fit)
+    }
+
+    private func thumbnailTile(in size: CGSize) -> some View {
+        let fit = style == .aspectRatio
+        let bounds = fit ? CullingLayoutCalculator.gridItemSilhouetteSize(
+            aspectRatio: currentAspectRatio, stageWidth: size.width, stageHeight: size.height
+        ) : size
+        return Rectangle()
+            .fill(.quaternary)
+            .frame(width: bounds.width, height: bounds.height)
+            .overlay {
+                if let image = thumbnailImage?.image {
+                    Image(decorative: image, scale: 1)
+                        .resizable()
+                        .aspectRatio(contentMode: fit ? .fit : .fill)
+                } else if isLoadingThumbnail {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: item.kind == .video ? "video" : "photo")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .clipped()
+            .overlay {
+                ThumbnailBadges(item: item, curation: curation, syncState: syncState, size: bounds)
+            }
+            .overlay {
+                if isSelected {
+                    Rectangle().strokeBorder(.white, lineWidth: 4)
+                    Rectangle().strokeBorder(.tint, lineWidth: 2.5)
+                }
+            }
+            .frame(width: size.width, height: size.height)
+            .clipped()
     }
 
     private func silhouette(in size: CGSize) -> some View {
@@ -402,17 +467,23 @@ extension MediaGridCellView {
     }
 
     private var curationToolbarView: some View {
-        HStack(spacing: 4) {
-            // Pick / Unflag / Reject
+        #if os(iOS)
+        let gap: CGFloat = 0
+        let iconFont: Font = .subheadline.weight(.medium)
+        #else
+        let gap: CGFloat = 4
+        let iconFont: Font = .caption.weight(.medium)
+        #endif
+        return HStack(spacing: gap) {
             Button {
                 let next: PickFlag = (curation.pickFlag == .picked) ? .unflagged : .picked
                 onCurationAction?(.pickFlag(next))
             } label: {
                 Image(systemName: curation.pickFlag == .picked ? "flag.fill" : "flag")
-                    .font(.caption.weight(.medium))
+                    .font(iconFont)
                     .foregroundStyle(curation.pickFlag == .picked ? .green : .secondary)
                     #if !os(macOS)
-                    .frame(minWidth: 32, minHeight: 36)
+                    .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
                     #endif
             }
@@ -424,30 +495,29 @@ extension MediaGridCellView {
                 onCurationAction?(.pickFlag(next))
             } label: {
                 Image(systemName: curation.pickFlag == .rejected ? "xmark.circle.fill" : "xmark.circle")
-                    .font(.caption.weight(.medium))
+                    .font(iconFont)
                     .foregroundStyle(curation.pickFlag == .rejected ? .red : .secondary)
                     #if !os(macOS)
-                    .frame(minWidth: 32, minHeight: 36)
+                    .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
                     #endif
             }
             .buttonStyle(.plain)
             .help("Mark as Rejected")
 
-            Spacer(minLength: 2)
+            Spacer(minLength: 0)
 
             // Star Ratings
             #if os(macOS)
             inlineStarButtons(hitTargetMinHeight: nil)
             #else
-            if horizontalSizeClass == .compact {
+            ViewThatFits(in: .horizontal) {
+                inlineStarButtons(hitTargetMinHeight: 44)
                 compactTouchStarMenu
-            } else {
-                inlineStarButtons(hitTargetMinHeight: 36)
             }
             #endif
 
-            Spacer(minLength: 2)
+            Spacer(minLength: 0)
 
             // Color label menu
             colorLabelMenu
@@ -456,7 +526,7 @@ extension MediaGridCellView {
     }
 
     private func inlineStarButtons(hitTargetMinHeight: CGFloat?) -> some View {
-        HStack(spacing: hitTargetMinHeight == nil ? 1 : 2) {
+        HStack(spacing: hitTargetMinHeight == nil ? 1 : 0) {
             ForEach(1...5, id: \.self) { star in
                 Button {
                     let newRating: StarRating = (curation.starRating.value == star) ? StarRating(0) : StarRating(star)
@@ -465,7 +535,7 @@ extension MediaGridCellView {
                     Image(systemName: star <= curation.starRating.value ? "star.fill" : "star")
                         .font(.caption2)
                         .foregroundStyle(star <= curation.starRating.value ? .yellow : .secondary.opacity(0.5))
-                        .frame(minHeight: hitTargetMinHeight)
+                        .frame(minWidth: hitTargetMinHeight, minHeight: hitTargetMinHeight)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -499,10 +569,11 @@ extension MediaGridCellView {
                         .foregroundStyle(.primary)
                 }
             }
-            .padding(.horizontal, 6)
-            .frame(minWidth: 38, minHeight: 36)
+            .frame(width: 44, height: 44)
             .contentShape(Rectangle())
         }
+        .accessibilityLabel("Star Rating")
+        .accessibilityValue("\(curation.starRating.value) stars")
         .help("Set Star Rating")
     }
 
@@ -530,7 +601,7 @@ extension MediaGridCellView {
         } label: {
             colorLabelIndicator
                 #if !os(macOS)
-                .frame(minWidth: 32, minHeight: 36)
+                .frame(minWidth: 44, minHeight: 44)
                 .contentShape(Rectangle())
                 #endif
         }
@@ -553,6 +624,10 @@ extension MediaGridCellView {
         } label: {
             Label("Inspect in Filmstrip", systemImage: "rectangle.split.3x1")
         }
+
+        #if os(iOS)
+        Button("Select", systemImage: "checkmark.circle") { onSelect?() }
+        #endif
 
         if syncState == .conflicted {
             Button {
@@ -591,23 +666,32 @@ private struct MediaGridCellAccessibilityModifier: ViewModifier {
     let isConflicted: Bool
     let nextColorLabel: ColorLabel
     let onPrimaryAction: (() -> Void)?
+    let onSelect: (() -> Void)?
     let onDoubleClick: (() -> Void)?
     let onResolveConflict: (() -> Void)?
     let onCurationAction: ((CurationAction) -> Void)?
+
+    private var actionHint: String {
+        if isConflicted { return "Resolves metadata conflict" }
+        #if os(iOS)
+        return "Opens in Filmstrip. Use actions to rate or select."
+        #else
+        return "Selects item. Double-click or use actions to inspect in Filmstrip."
+        #endif
+    }
 
     func body(content: Content) -> some View {
         content
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(summary)
             .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
-            .accessibilityHint(
-                isConflicted
-                    ? "Resolves metadata conflict"
-                    : "Selects item. Double-tap or use actions to inspect in Filmstrip."
-            )
+            .accessibilityHint(actionHint)
             .accessibilityAction {
                 onPrimaryAction?()
             }
+            #if os(iOS)
+            .accessibilityAction(named: "Select") { onSelect?() }
+            #endif
             .accessibilityAction(named: "Inspect in Filmstrip") {
                 onDoubleClick?()
             }
@@ -688,6 +772,7 @@ extension MediaGridCellView {
         lhs.curation == rhs.curation &&
         lhs.syncState == rhs.syncState &&
         lhs.isSelected == rhs.isSelected &&
+        lhs.style == rhs.style &&
         lhs.isRecursiveMode == rhs.isRecursiveMode &&
         lhs.previewSource == rhs.previewSource &&
         lhs.cacheGeneration == rhs.cacheGeneration &&

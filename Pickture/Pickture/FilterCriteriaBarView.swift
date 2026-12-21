@@ -5,8 +5,32 @@ struct FilterCriteriaBarView: View {
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @ScaledMetric(relativeTo: .caption) private var rowSpacing: CGFloat = 6
     let session: CullingSession
+    var libraryWidth: CGFloat = 0
 
     var body: some View {
+        #if os(iOS)
+        Menu {
+            Section {
+                Menu("Sort By", systemImage: "arrow.up.arrow.down") {
+                    sortOptions
+                        .pickerStyle(.inline)
+                }
+                if session.viewMode == .grid {
+                    Menu("View Options", systemImage: "square.grid.3x3") {
+                        LibraryGridOptions(width: libraryWidth)
+                    }
+                }
+            }
+            Section("Filter By") {
+                allFiltersContent
+            }
+        } label: {
+            Label("Sort and Filter", systemImage: session.filterCriteria.isActive
+                ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease")
+        }
+        .accessibilityIdentifier("LibraryFilters")
+        .accessibilityValue("\(session.filterCriteria.activeFilterCount) active. Sorted by \(session.sortOption.field.displayName), \(session.sortOption.order.displayName).")
+        #else
         VStack(spacing: 0) {
             ViewThatFits(in: .horizontal) {
                 filterRow(searchWidth: 160) { fullBarContent }
@@ -23,6 +47,7 @@ struct FilterCriteriaBarView: View {
 
             Divider()
         }
+        #endif
     }
 
     // MARK: - Layout Tiers
@@ -511,50 +536,7 @@ struct FilterCriteriaBarView: View {
         let isActive = session.filterCriteria.isActive
 
         return Menu {
-            Menu {
-                ratingAndPickMenuContent
-            } label: {
-                Label(session.filterCriteria.isStarRatingActive || session.filterCriteria.isPickFlagActive ? "Rating & Pick (\(ratingAndPickTitle))" : "Rating & Pick", systemImage: "star")
-            }
-
-            Menu {
-                colorLabelMenuContent
-            } label: {
-                Label(session.filterCriteria.isColorLabelActive ? "Color (\(session.filterCriteria.colorLabels.count))" : "Color", systemImage: "tag")
-            }
-
-            Menu {
-                CameraModelFilterMenuContent(session: session)
-            } label: {
-                Label(session.filterCriteria.isCameraModelActive ? "Camera (\(session.filterCriteria.cameraModels.count))" : "Camera", systemImage: "camera")
-            }
-
-            Menu {
-                LensModelFilterMenuContent(session: session)
-            } label: {
-                Label(session.filterCriteria.isLensModelActive ? "Lens (\(session.filterCriteria.lensModels.count))" : "Lens", systemImage: "circle.circle")
-            }
-
-            Menu {
-                mediaTypeMenuContent
-            } label: {
-                Label(session.filterCriteria.isMediaTypeActive ? "Type (\(session.filterCriteria.mediaTypes.count))" : "Media Type", systemImage: "photo.stack")
-            }
-
-            Menu {
-                syncStateMenuContent
-            } label: {
-                Label(session.filterCriteria.isSyncStateActive ? "Sync (\(session.filterCriteria.syncStates.count))" : "Sync Status", systemImage: "arrow.triangle.2.circlepath")
-            }
-
-            if isActive {
-                Divider()
-                Button {
-                    session.resetFilters()
-                } label: {
-                    Label("Reset All Filters", systemImage: "xmark")
-                }
-            }
+            allFiltersContent
         } label: {
             FilterPillLabel(
                 systemImage: "line.3.horizontal.decrease",
@@ -567,6 +549,54 @@ struct FilterCriteriaBarView: View {
         .accessibilityLabel("All Filters")
         .accessibilityValue(isActive ? "\(session.filterCriteria.activeFilterCount) active" : "None")
         .accessibilityHint("Opens all filter options")
+    }
+
+    @ViewBuilder
+    private var allFiltersContent: some View {
+        Menu {
+            ratingAndPickMenuContent
+        } label: {
+            Label(session.filterCriteria.isStarRatingActive || session.filterCriteria.isPickFlagActive ? "Rating & Pick (\(ratingAndPickTitle))" : "Rating & Pick", systemImage: "star")
+        }
+
+        Menu {
+            colorLabelMenuContent
+        } label: {
+            Label(session.filterCriteria.isColorLabelActive ? "Color (\(session.filterCriteria.colorLabels.count))" : "Color", systemImage: "tag")
+        }
+
+        Menu {
+            CameraModelFilterMenuContent(session: session)
+        } label: {
+            Label(session.filterCriteria.isCameraModelActive ? "Camera (\(session.filterCriteria.cameraModels.count))" : "Camera", systemImage: "camera")
+        }
+
+        Menu {
+            LensModelFilterMenuContent(session: session)
+        } label: {
+            Label(session.filterCriteria.isLensModelActive ? "Lens (\(session.filterCriteria.lensModels.count))" : "Lens", systemImage: "circle.circle")
+        }
+
+        Menu {
+            mediaTypeMenuContent
+        } label: {
+            Label(session.filterCriteria.isMediaTypeActive ? "Type (\(session.filterCriteria.mediaTypes.count))" : "Media Type", systemImage: "photo.stack")
+        }
+
+        Menu {
+            syncStateMenuContent
+        } label: {
+            Label(session.filterCriteria.isSyncStateActive ? "Sync (\(session.filterCriteria.syncStates.count))" : "Sync Status", systemImage: "arrow.triangle.2.circlepath")
+        }
+
+        if session.filterCriteria.isActive {
+            Divider()
+            Button {
+                session.resetFilters()
+            } label: {
+                Label("Reset All Filters", systemImage: "xmark")
+            }
+        }
     }
 
     // MARK: - Reset Filters
@@ -610,25 +640,30 @@ struct FilterCriteriaBarView: View {
         return "\(shortField) \(arrow)"
     }
 
+    @ViewBuilder
+    private var sortOptions: some View {
+        Picker("Sort Field", selection: Binding(
+            get: { session.sortOption.field },
+            set: { session.setSortField($0) }
+        )) {
+            ForEach(SortField.allCases, id: \.self) { field in
+                Text(field.displayName).tag(field)
+            }
+        }
+
+        Picker("Sort Direction", selection: Binding(
+            get: { session.sortOption.order },
+            set: { session.setSortOrder($0) }
+        )) {
+            ForEach(SortOrder.allCases, id: \.self) { order in
+                Text(order.displayName).tag(order)
+            }
+        }
+    }
+
     private var sortMenu: some View {
         Menu {
-            Picker("Sort Field", selection: Binding(
-                get: { session.sortOption.field },
-                set: { session.setSortField($0) }
-            )) {
-                ForEach(SortField.allCases, id: \.self) { field in
-                    Text(field.displayName).tag(field)
-                }
-            }
-
-            Picker("Sort Direction", selection: Binding(
-                get: { session.sortOption.order },
-                set: { session.setSortOrder($0) }
-            )) {
-                ForEach(SortOrder.allCases, id: \.self) { order in
-                    Text(order.displayName).tag(order)
-                }
-            }
+            sortOptions
         } label: {
             FilterPillLabel(
                 systemImage: horizontalSizeClass == .compact ? nil : "arrow.up.arrow.down",
@@ -841,10 +876,9 @@ private struct LensModelFilterMenuContent: View {
     }
 }
 
-private struct FilterSearchFieldView: View {
+struct FilterSearchFieldView: View {
     let session: CullingSession
 
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @FocusState private var isSearchFocused: Bool
     @State private var draftQuery: String = ""
     @State private var debounceTask: Task<Void, Never>?
@@ -861,15 +895,22 @@ private struct FilterSearchFieldView: View {
         HStack(spacing: 6) {
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(.secondary)
-                .font(.caption)
+                .font(.subheadline)
                 .accessibilityHidden(true)
 
             TextField(
-                horizontalSizeClass == .compact ? "Filter…" : "Filter filename…",
+                "Search filenames",
                 text: $draftQuery
             )
                 .textFieldStyle(.plain)
+                #if os(iOS)
+                .font(.body)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .submitLabel(.search)
+                #else
                 .font(.caption)
+                #endif
                 .focused($isSearchFocused)
                 .onAppear {
                     draftQuery = session.filterCriteria.searchQuery
@@ -961,7 +1002,7 @@ private struct FilterSearchFieldView: View {
     }
 }
 
-private struct MetadataIndexingIndicatorView: View {
+struct MetadataIndexingIndicatorView: View {
     let session: CullingSession
 
     var body: some View {

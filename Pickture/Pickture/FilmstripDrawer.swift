@@ -5,72 +5,110 @@ struct FilmstripDrawer: View {
     let session: CullingSession
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.layoutDirection) private var layoutDirection
-    @ScaledMetric(relativeTo: .caption) private var captionHeight: CGFloat = 16
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var expanded = true
+    @State private var showsInfo = false
     @GestureState private var translation = CGSize.zero
-
-    static let handleWidth: CGFloat = 64
-    static let handleClearance = handleWidth + 12
 
     var body: some View {
         GeometryReader { geometry in
             let position = CullingLayoutCalculator.drawerPosition(
                 in: geometry.size, override: session.filmstripDockOverride
             )
-            let side = position == .right
-            let extent = side ? 140 : 102 + max(16, captionHeight)
-            let amount = (expanded ? extent : 0) - position.drawerTravel(translation)
-            let reveal = min(extent, max(0, amount))
-            let layout = side ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
-            layout {
-                FilmstripMainCanvasSection(session: session) {
-                    if !session.isPhotoFocusModeEnabled {
-                        handle(for: position)
-                            .padding(.trailing, 8)
-                    }
-                }
-
-                // Clip a fixed-size strip so thumbnail cells don't reflow during a drag.
-                if !session.isPhotoFocusModeEnabled && (expanded || reveal > 0) {
-                    FilmstripThumbnailStripSection(session: session, position: position)
-                        .frame(width: side ? extent : nil, height: side ? nil : extent)
-                        .background(.bar)
-                        .frame(width: side ? reveal : nil, height: side ? nil : reveal, alignment: .topLeading)
-                        .clipped()
-                        .accessibilityHidden(!expanded)
-                        .allowsHitTesting(expanded)
-                        .transition(reduceMotion ? .identity : .move(edge: side ? .trailing : .bottom))
+            VStack(spacing: 0) {
+                mediaAndThumbnails(position: position)
+                if !session.isPhotoFocusModeEnabled {
+                    footer(position: position)
                 }
             }
-            .clipped()
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: expanded)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(session.isPhotoFocusModeEnabled ? Color.black : Color(uiColor: .systemBackground))
         }
+        .ignoresSafeArea(.container, edges: session.isPhotoFocusModeEnabled ? .all : [])
+        .focusedSceneValue(\.isMediaInfoPresented, $showsInfo)
+        .inspector(isPresented: $showsInfo) {
+            MediaInfoView(session: session, isPresented: $showsInfo)
+        }
+        .onChange(of: session.isPhotoFocusModeEnabled) { _, focused in
+            if focused {
+                showsInfo = false
+                session.isSearchFieldFocused = false
+            }
+        }
+    }
+
+    private func mediaAndThumbnails(position: FilmstripDockPosition) -> some View {
+        let side = position == .right
+        let extent: CGFloat = side ? 86 : 68
+        let amount = (expanded ? extent : 0) - position.drawerTravel(translation)
+        let reveal = min(extent, max(0, amount))
+        let layout = side ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
+
+        return layout {
+            FilmstripMainCanvasSection(session: session, onShowInfo: { showsInfo = true })
+
+            // Clip a fixed-size strip so thumbnail cells don't reflow during a drag.
+            if !session.isPhotoFocusModeEnabled && (expanded || reveal > 0) {
+                FilmstripThumbnailStripSection(session: session, position: position)
+                    .frame(width: side ? extent : nil, height: side ? nil : extent)
+                    .frame(width: side ? reveal : nil, height: side ? nil : reveal, alignment: .topLeading)
+                    .clipped()
+                    .accessibilityHidden(!expanded)
+                    .allowsHitTesting(expanded)
+                    .transition(reduceMotion ? .identity : .move(edge: side ? .trailing : .bottom))
+            }
+        }
+        .clipped()
+        .animation(reduceMotion ? nil : .snappy(duration: 0.24), value: expanded)
+    }
+
+    private func footer(position: FilmstripDockPosition) -> some View {
+        HStack(spacing: 0) {
+            Button {
+                showsInfo.toggle()
+            } label: {
+                Image(systemName: showsInfo ? "info.circle.fill" : "info.circle")
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Info")
+            .accessibilityIdentifier("MediaInfo")
+            .help("Show Info (⌘I)")
+
+            Spacer(minLength: 0)
+            if let item = session.selectedItem {
+                FilmstripCurationBarView(
+                    item: item,
+                    session: session,
+                    isCompactLayout: horizontalSizeClass == .compact || verticalSizeClass == .compact,
+                    isCompactHeight: verticalSizeClass == .compact
+                )
+                .layoutPriority(1)
+            }
+            Spacer(minLength: 0)
+            handle(for: position)
+        }
+        .font(.title3)
+        .padding(.horizontal, horizontalSizeClass == .compact ? 6 : 16)
+        .padding(.vertical, verticalSizeClass == .compact ? 0 : 4)
     }
 
     private func handle(for position: FilmstripDockPosition) -> some View {
         Button {
             expanded.toggle()
         } label: {
-            HStack(spacing: 5) {
-                Image(systemName: "film")
-                Image(systemName: position == .right
-                      ? (expanded ? "chevron.forward" : "chevron.backward")
-                      : (expanded ? "chevron.down" : "chevron.up"))
-                    .font(.caption.bold())
-            }
-            .font(.body.weight(.medium))
-            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-            .foregroundStyle(.white)
-            .frame(width: Self.handleWidth, height: 44)
-            .background(.black.opacity(0.84), in: Capsule())
-            .overlay { Capsule().strokeBorder(.white.opacity(0.36)) }
-            .contentShape(Rectangle())
+            Image(systemName: position == .right
+                  ? (expanded ? "sidebar.right" : "rectangle.righthalf.inset.filled")
+                  : (expanded ? "rectangle.bottomthird.inset.filled" : "rectangle"))
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("FilmstripDrawer")
         .accessibilityLabel(expanded ? "Hide thumbnails" : "Show thumbnails")
         .accessibilityValue(expanded ? "Expanded" : "Collapsed")
-        // Use global coordinates because the handle travels with the edge of the canvas.
         .highPriorityGesture(DragGesture(minimumDistance: 8, coordinateSpace: .global)
             .updating($translation) { value, state, _ in
                 state = logicalTranslation(value.translation)

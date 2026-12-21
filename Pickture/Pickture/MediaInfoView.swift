@@ -1,0 +1,165 @@
+#if os(iOS)
+import SwiftUI
+
+/// Read-only presentation of information already held by the workspace.
+struct MediaInfoView: View {
+    let session: CullingSession
+    @Binding var isPresented: Bool
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("Info")
+                    .font(.title2.bold())
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                Button("Done") { isPresented = false }
+                    .keyboardShortcut(.cancelAction)
+                    .font(.body.weight(.semibold))
+                    .frame(minWidth: 44, minHeight: 44)
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 10)
+            List {
+                if let item = session.selectedItem {
+                    let _ = session.indexedExifCount
+                    MediaFileSection(item: item, session: session, date: session.captureDate(for: item))
+                    CameraSection(
+                        metadata: session.exifMetadata(for: item),
+                        indexing: session.isExifPreloading
+                    )
+                    CurationInfoSection(
+                        curation: session.curationMetadata(for: item),
+                        syncState: session.syncState(for: item)
+                    )
+                }
+            }
+            .listStyle(.insetGrouped)
+            .contentMargins(.top, 8, for: .scrollContent)
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .inspectorColumnWidth(min: 300, ideal: 340, max: 440)
+    }
+}
+
+private struct MediaFileSection: View {
+    let item: MediaItem
+    let session: CullingSession
+    let date: Date?
+
+    var body: some View {
+        Section {
+            VStack(alignment: .leading, spacing: 6) {
+                if let pair = item.mediaPair {
+                    Text(pair.rawFile.fileName)
+                    Text(pair.rasterFile.fileName)
+                } else {
+                    Text(item.displayFileName)
+                }
+                if let folder = session.currentFolderURL?.lastPathComponent {
+                    Label(
+                        item.relativeDirectoryPath.isEmpty ? folder : "\(folder) / \(item.relativeDirectoryPath)",
+                        systemImage: "folder"
+                    )
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                }
+            }
+            .font(.headline)
+            .textSelection(.enabled)
+
+            if let date {
+                Label {
+                    Text(date, format: .dateTime.weekday().month(.wide).day().year().hour().minute().second())
+                } icon: {
+                    Image(systemName: "calendar")
+                }
+            }
+            if item.hasRAWFile {
+                LabeledContent("Preview", value: session.previewRepresentation(for: item).titleText)
+            }
+        }
+    }
+}
+
+private struct CameraSection: View {
+    let metadata: ExifMetadata
+    let indexing: Bool
+
+    var body: some View {
+        if metadata.cameraModel != nil || metadata.lensModel != nil || !settings.isEmpty {
+            Section("Camera") {
+                if let camera = metadata.cameraModel {
+                    Label(camera, systemImage: "camera")
+                }
+                if let lens = metadata.lensModel {
+                    Label(lens, systemImage: "camera.aperture")
+                }
+                if !settings.isEmpty {
+                    Text(settings.joined(separator: "  ·  "))
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+        } else if indexing {
+            Section {
+                HStack {
+                    ProgressView()
+                    Text("Reading camera details…").foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private var settings: [String] {
+        var result: [String] = []
+        if let iso = metadata.isoSpeedRatings.first, iso > 0 {
+            result.append("ISO \(iso)")
+        }
+        if let length = metadata.focalLength, length.isFinite, length > 0 {
+            result.append("\(length.formatted(.number.precision(.fractionLength(0...1)))) mm")
+        }
+        if let aperture = metadata.fNumber, aperture.isFinite, aperture > 0 {
+            result.append("ƒ/\(aperture.formatted(.number.precision(.fractionLength(0...1))))")
+        }
+        if let time = metadata.exposureTime, time.isFinite, time > 0 {
+            if time < 0.5, (1 / time).isFinite {
+                result.append("1/\((1 / time).rounded().formatted(.number.grouping(.never))) s")
+            } else {
+                result.append("\(time.formatted(.number.precision(.fractionLength(0...2)))) s")
+            }
+        }
+        return result
+    }
+}
+
+private struct CurationInfoSection: View {
+    let curation: CurationMetadata
+    let syncState: SyncState
+
+    var body: some View {
+        Section("Curation") {
+            LabeledContent("Rating") {
+                if curation.starRating.value > 0 {
+                    Text(String(repeating: "★", count: curation.starRating.value))
+                        .foregroundStyle(.orange)
+                        .accessibilityLabel("\(curation.starRating.value) stars")
+                } else {
+                    Text("Unrated")
+                }
+            }
+            LabeledContent("Flag", value: curation.pickFlag.displayName)
+            LabeledContent("Color Label") {
+                HStack(spacing: 6) {
+                    if curation.colorLabel != .none {
+                        ColorLabelIndicatorView(label: curation.colorLabel)
+                    }
+                    Text(curation.colorLabel.displayName)
+                }
+            }
+            LabeledContent("Sync Status", value: syncState.displayName)
+        }
+    }
+}
+#endif

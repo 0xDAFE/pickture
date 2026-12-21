@@ -4,12 +4,15 @@ struct GridContentView: View {
     let session: CullingSession
     var gridColumns: [GridItem]
     private let usesCustomGridColumns: Bool
+    private let namespace: Namespace.ID?
 
     init(
         session: CullingSession,
-        gridColumns: [GridItem]? = nil
+        gridColumns: [GridItem]? = nil,
+        namespace: Namespace.ID? = nil
     ) {
         self.session = session
+        self.namespace = namespace
         self.usesCustomGridColumns = gridColumns != nil
         self.gridColumns = gridColumns ?? [GridItem(.adaptive(minimum: 185, maximum: 260), spacing: 12)]
     }
@@ -17,6 +20,13 @@ struct GridContentView: View {
     var body: some View {
         VStack(spacing: 0) {
             GridConflictBannerView(session: session)
+            #if os(iOS)
+            LibraryGrid(
+                session: session,
+                customColumns: usesCustomGridColumns ? gridColumns : nil,
+                namespace: namespace
+            )
+            #else
             GridStatusSummaryBarView(session: session)
             Divider()
             GridItemsScrollView(
@@ -24,6 +34,7 @@ struct GridContentView: View {
                 gridColumns: gridColumns,
                 usesCustomGridColumns: usesCustomGridColumns
             )
+            #endif
         }
     }
 }
@@ -203,9 +214,10 @@ private struct GridItemsScrollView: View {
     }
 }
 
-private struct GridCellContainerView: View {
+struct GridCellContainerView: View {
     let item: MediaItem
     let session: CullingSession
+    var style: LibraryGridStyle = .details
 
     @State private var curationFeedbackCounter = 0
 
@@ -215,6 +227,7 @@ private struct GridCellContainerView: View {
             curation: session.curationMetadata(for: item),
             syncState: session.syncState(for: item),
             isSelected: session.selectedItemID == item.id,
+            style: style,
             isRecursiveMode: session.subfolderMode == .recursive,
             previewSource: session.previewSource,
             cacheGeneration: session.cacheGeneration,
@@ -228,6 +241,7 @@ private struct GridCellContainerView: View {
                 session.selectedItemID = item.id
             },
             onDoubleClick: {
+                session.isSearchFieldFocused = false
                 session.selectedItemID = item.id
                 session.setViewMode(.filmstrip)
             },
@@ -292,7 +306,7 @@ private struct GridScrollSyncView: View {
     }
 }
 
-private struct GridScrollActivityModifier: ViewModifier {
+struct GridScrollActivityModifier: ViewModifier {
     let onScrollActivity: () -> Void
 
     func body(content: Content) -> some View {

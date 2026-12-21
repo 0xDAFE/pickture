@@ -24,7 +24,7 @@ struct FilmstripView: View {
             let side = session.filmstripDockPosition == .right
             let layout = side ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
             layout {
-                FilmstripMainCanvasSection(session: session) { EmptyView() }
+                FilmstripMainCanvasSection(session: session)
                 Divider()
                 FilmstripThumbnailStripSection(session: session, position: session.filmstripDockPosition)
                     .frame(width: side ? max(144, rightDockWidth) : nil, height: side ? nil : max(138, bottomDockHeight))
@@ -96,9 +96,9 @@ private struct FilmstripZoomPercentKey: PreferenceKey {
     }
 }
 
-struct FilmstripMainCanvasSection<DrawerHandle: View>: View {
+struct FilmstripMainCanvasSection: View {
     let session: CullingSession
-    @ViewBuilder let drawerHandle: () -> DrawerHandle
+    var onShowInfo: () -> Void = {}
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
@@ -116,53 +116,48 @@ struct FilmstripMainCanvasSection<DrawerHandle: View>: View {
     }
 
     var body: some View {
-        canvasWithOptionalFooter
-    }
-
-    @ViewBuilder
-    private var canvasWithOptionalFooter: some View {
         VStack(spacing: 0) {
             mainCanvasArea
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .clipped()
-
+            #if os(macOS)
             if usesDedicatedCurationFooter, let currentItem = session.selectedItem {
                 curationRow(for: currentItem)
-                #if os(iOS)
-                .frame(minHeight: 56)
-                #endif
             }
+            #endif
         }
+        #if os(macOS)
         .background(Color.black.opacity(0.92), ignoresSafeAreaEdges: [.leading, .bottom])
+        #endif
     }
 
+    #if os(macOS)
     private func curationRow(for item: MediaItem) -> some View {
-        // Align both centers without taking the handle's width out of the canvas.
-        ZStack(alignment: .trailing) {
-            FilmstripCurationBarView(
-                item: item,
-                session: session,
-                isCompactLayout: isCompactWidth || isCompactHeight,
-                isCompactHeight: isCompactHeight
-            )
-            .frame(maxWidth: .infinity)
-            drawerHandle()
-        }
-        .frame(maxWidth: .infinity, alignment: .trailing)
+        FilmstripCurationBarView(
+            item: item,
+            session: session,
+            isCompactLayout: isCompactWidth || isCompactHeight,
+            isCompactHeight: isCompactHeight
+        )
+        .frame(maxWidth: .infinity)
     }
+    #endif
 
     // MARK: - Main Canvas Area
 
     @ViewBuilder
     private var mainCanvasArea: some View {
         if let currentItem = session.selectedItem {
+            #if os(iOS)
+            FilmstripActiveMediaCanvas(item: currentItem, session: session, onShowInfo: onShowInfo)
+            #else
             GeometryReader { geo in
                 let zoneWidth = CullingLayoutCalculator.borderTapZoneWidth(for: geo.size.width)
 
                 ZStack {
                     Color.black.opacity(0.92)
 
-                    FilmstripActiveMediaCanvas(item: currentItem, session: session)
+                    FilmstripActiveMediaCanvas(item: currentItem, session: session, onShowInfo: onShowInfo)
 
                     // BorderTapNavigation Edge Tap Zones (applies across both image and video)
                     if session.isBorderTapNavigationEnabled {
@@ -172,7 +167,6 @@ struct FilmstripMainCanvasSection<DrawerHandle: View>: View {
                             isCompactHeight: isCompactHeight
                         )
                     }
-
                 }
                 .overlayPreferenceValue(FilmstripZoomPercentKey.self) { percent in
                     VStack(alignment: .trailing, spacing: 0) {
@@ -223,29 +217,67 @@ struct FilmstripMainCanvasSection<DrawerHandle: View>: View {
                     .accessibilityHidden(session.isPhotoFocusModeEnabled)
                 }
             }
+            #endif
         } else {
             ContentUnavailableView(
                 "No Item Selected",
                 systemImage: "photo.on.rectangle",
                 description: Text("Select an item in the filmstrip or grid to preview.")
             )
-            .overlay(alignment: .bottomTrailing) {
-                drawerHandle().padding(.bottom, 12)
-            }
         }
     }
 }
 
+#if os(iOS)
+private struct ViewerOverlay: View {
+    let item: MediaItem
+    let session: CullingSession
+    let zoomPercent: Int?
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 6) {
+            if item.hasRAWFile {
+                FilmstripRepresentationControls(item: item, session: session)
+            }
+            Spacer(minLength: 0)
+            VStack(alignment: .trailing) {
+                if let zoomPercent {
+                    Text("\(zoomPercent)%")
+                        .monospacedDigit()
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6)
+                        .background(.black.opacity(0.64), in: Capsule())
+                        .accessibilityHidden(true)
+                }
+                if session.isSwipeModeEnabled {
+                    Label("Swipe Culling", systemImage: "hand.draw.fill")
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6)
+                        .background(.black.opacity(0.64), in: Capsule())
+                }
+            }
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.white)
+            .padding(.vertical, 8)
+            .allowsHitTesting(false)
+        }
+        .padding(.horizontal, 12)
+        .frame(maxHeight: .infinity, alignment: .top)
+    }
+}
+#endif
+
 private struct FilmstripActiveMediaCanvas: View {
     let item: MediaItem
     let session: CullingSession
+    let onShowInfo: () -> Void
 
     var body: some View {
         if item.kind == .video {
-            FilmstripVideoCanvasView(url: item.primaryFile.url, item: item, session: session)
+            FilmstripVideoCanvasView(url: item.primaryFile.url, item: item, session: session, onShowInfo: onShowInfo)
                 .id(item.id)
         } else {
-            FilmstripImageCanvasView(item: item, session: session)
+            FilmstripImageCanvasView(item: item, session: session, onShowInfo: onShowInfo)
                 .id(item.id)
         }
     }
@@ -263,6 +295,7 @@ private struct FilmstripBorderTapOverlayView: View {
             } label: {
                 Color.white.opacity(0.001)
                     .frame(width: max(zoneWidth, 44))
+                    #if os(macOS)
                     .overlay(alignment: .leading) {
                         if !session.isPhotoFocusModeEnabled && session.canSelectPreviousItem {
                             Image(systemName: "chevron.left")
@@ -276,6 +309,7 @@ private struct FilmstripBorderTapOverlayView: View {
                                 .accessibilityHidden(true)
                         }
                     }
+                    #endif
             }
             .buttonStyle(.plain)
             .disabled(!session.canSelectPreviousItem)
@@ -289,6 +323,7 @@ private struct FilmstripBorderTapOverlayView: View {
             } label: {
                 Color.white.opacity(0.001)
                     .frame(width: max(zoneWidth, 44))
+                    #if os(macOS)
                     .overlay(alignment: .trailing) {
                         if !session.isPhotoFocusModeEnabled && session.canSelectNextItem {
                             Image(systemName: "chevron.right")
@@ -302,6 +337,7 @@ private struct FilmstripBorderTapOverlayView: View {
                                 .accessibilityHidden(true)
                         }
                     }
+                    #endif
             }
             .buttonStyle(.plain)
             .disabled(!session.canSelectNextItem)
@@ -311,29 +347,6 @@ private struct FilmstripBorderTapOverlayView: View {
         .padding(.vertical, isCompactHeight ? 44 : 72)
     }
 }
-
-#if os(iOS)
-/// Keep the selected tool set centered until its trailing edge reaches the drawer handle.
-private struct RatingToolsLayout: Layout {
-    let clearance: CGFloat
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        guard let tools = subviews.first else { return .zero }
-        let available = proposal.width.map { max(0, $0 - clearance) }
-        let size = tools.sizeThatFits(ProposedViewSize(width: available, height: proposal.height))
-        let centeredWidth = size.width + 2 * clearance
-        return CGSize(width: min(proposal.width ?? centeredWidth, centeredWidth), height: size.height)
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        guard let tools = subviews.first else { return }
-        let available = ProposedViewSize(width: max(0, bounds.width - clearance), height: bounds.height)
-        let width = tools.sizeThatFits(available).width
-        let center = min(bounds.midX, bounds.maxX - clearance - width / 2)
-        tools.place(at: CGPoint(x: center, y: bounds.midY), anchor: .center, proposal: available)
-    }
-}
-#endif
 
 struct FilmstripCurationBarView: View {
     let item: MediaItem
@@ -354,21 +367,26 @@ struct FilmstripCurationBarView: View {
         isCompactLayout || item.kind == .video
     }
 
+    private var capsuleFill: Color {
+        #if os(iOS)
+        Color.clear
+        #else
+        Color.black.opacity(0.65)
+        #endif
+    }
+
     var body: some View {
         if tools.automatic || tools.stars || tools.flags || tools.colors {
-            let inset: CGFloat = isCompactLayout ? 8 : 6
-            Group {
+            controls
+                .frame(maxWidth: isFooter ? .infinity : nil)
                 #if os(iOS)
-                RatingToolsLayout(clearance: FilmstripDrawer.handleClearance - inset) {
-                    controls
-                }
+                .font(.title3)
+                .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                 #else
-                controls
+                .environment(\.colorScheme, .dark)
+                .padding(.horizontal, isCompactLayout ? 8 : 6)
+                .padding(.vertical, isFooter ? (isCompactHeight ? 4 : 6) : 0)
                 #endif
-            }
-            .frame(maxWidth: isFooter ? .infinity : nil)
-            .padding(.horizontal, inset)
-            .padding(.vertical, isFooter ? (isCompactHeight ? 4 : 6) : 0)
         }
     }
 
@@ -388,6 +406,18 @@ struct FilmstripCurationBarView: View {
             HStack(spacing: isCompactLayout ? 8 : 12) { selectedTools }
 
             if tools.automatic {
+                #if os(iOS)
+                HStack(spacing: 8) {
+                    stars
+                    flags
+                    colorMenu(curation)
+                }
+                HStack(spacing: 0) {
+                    starMenu(curation)
+                    flags
+                    colorMenu(curation)
+                }
+                #endif
                 flags
             } else {
                 if tools.stars && tools.flags && tools.colors {
@@ -414,6 +444,70 @@ struct FilmstripCurationBarView: View {
         .sensoryFeedback(.selection, trigger: curationFeedbackCounter)
     }
 
+    #if os(iOS)
+    private func starMenu(_ curation: CurationMetadata) -> some View {
+        Menu {
+            Picker("Rating", selection: Binding(
+                get: { curation.starRating },
+                set: { rating in
+                    session.setStarRating(rating, for: item)
+                    curationFeedbackCounter &+= 1
+                }
+            )) {
+                Text("Unrated").tag(StarRating(0))
+                ForEach(1...5, id: \.self) { rating in
+                    Text("\(rating) Star\(rating == 1 ? "" : "s")").tag(StarRating(rating))
+                }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            let rating = curation.starRating.value
+            Image(systemName: rating == 0 ? "star" : "star.fill")
+                .foregroundStyle(rating == 0 ? Color.primary : .orange)
+                .overlay(alignment: .bottomTrailing) {
+                    if rating > 0 {
+                        Text("\(rating)")
+                            .font(.caption2.bold().monospacedDigit())
+                            .foregroundStyle(Color(uiColor: .label))
+                            .padding(2)
+                            .background(.background, in: Circle())
+                            .offset(x: 6, y: 5)
+                    }
+                }
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel("Star Rating")
+        .accessibilityValue("\(curation.starRating.value) stars")
+    }
+
+    private func colorMenu(_ curation: CurationMetadata) -> some View {
+        Menu {
+            Picker("Color Label", selection: Binding(
+                get: { curation.colorLabel },
+                set: { label in
+                    session.setColorLabel(label, for: item)
+                    curationFeedbackCounter &+= 1
+                }
+            )) {
+                ForEach(ColorLabel.allCases, id: \.self) { label in
+                    Label(label.displayName, systemImage: label == .none ? "circle.slash" : "circle.fill")
+                        .tint(label == .none ? .primary : label.displayColor)
+                        .tag(label)
+                }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            Image(systemName: curation.colorLabel == .none ? "tag" : "tag.fill")
+                .foregroundStyle(curation.colorLabel == .none ? Color.primary : curation.colorLabel.displayColor)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel("Color Label")
+        .accessibilityValue(curation.colorLabel.displayName)
+    }
+    #endif
+
     private func starRatingCapsule(
         for item: MediaItem,
         curation: CurationMetadata,
@@ -427,7 +521,7 @@ struct FilmstripCurationBarView: View {
             } label: {
                 Image(systemName: "star.slash")
                     .font(.caption)
-                    .foregroundStyle(curation.starRating == 0 ? .white : .white.opacity(0.55))
+                    .foregroundStyle(curation.starRating == 0 ? Color.primary : Color.primary.opacity(0.62))
                     #if !os(macOS)
                     .frame(minWidth: minButtonWidth, minHeight: minButtonHeight)
                     .contentShape(Rectangle())
@@ -448,8 +542,10 @@ struct FilmstripCurationBarView: View {
                 } label: {
                     Image(systemName: isActiveStar ? "star.fill" : "star")
                         .font(.subheadline)
+                        #if os(macOS)
                         .foregroundStyle(isActiveStar ? .yellow : .white.opacity(0.55))
-                        #if !os(macOS)
+                        #else
+                        .foregroundStyle(isActiveStar ? .orange : Color.primary.opacity(0.62))
                         .frame(minWidth: minButtonWidth, minHeight: minButtonHeight)
                         .contentShape(Rectangle())
                         #endif
@@ -465,7 +561,7 @@ struct FilmstripCurationBarView: View {
         #if os(macOS)
         .padding(.vertical, 6)
         #endif
-        .background(.black.opacity(0.65), in: Capsule())
+        .background(capsuleFill, in: Capsule())
     }
 
     private func pickFlagCapsule(
@@ -480,7 +576,7 @@ struct FilmstripCurationBarView: View {
                 curationFeedbackCounter &+= 1
             } label: {
                 Image(systemName: "flag.fill")
-                    .foregroundStyle(curation.pickFlag == .picked ? .white : .white.opacity(0.55))
+                    .foregroundStyle(curation.pickFlag == .picked ? .white : Color.primary.opacity(0.62))
                     .padding(6)
                     .background(curation.pickFlag == .picked ? Color.green : Color.clear, in: Circle())
                     #if !os(macOS)
@@ -499,7 +595,7 @@ struct FilmstripCurationBarView: View {
                 curationFeedbackCounter &+= 1
             } label: {
                 Image(systemName: "flag.slash")
-                    .foregroundStyle(curation.pickFlag == .unflagged ? .white : .white.opacity(0.55))
+                    .foregroundStyle(curation.pickFlag == .unflagged ? .white : Color.primary.opacity(0.62))
                     .padding(6)
                     .background(curation.pickFlag == .unflagged ? Color.secondary : Color.clear, in: Circle())
                     #if !os(macOS)
@@ -518,7 +614,7 @@ struct FilmstripCurationBarView: View {
                 curationFeedbackCounter &+= 1
             } label: {
                 Image(systemName: "xmark")
-                    .foregroundStyle(curation.pickFlag == .rejected ? .white : .white.opacity(0.55))
+                    .foregroundStyle(curation.pickFlag == .rejected ? .white : Color.primary.opacity(0.62))
                     .padding(6)
                     .background(curation.pickFlag == .rejected ? Color.red : Color.clear, in: Circle())
                     #if !os(macOS)
@@ -532,11 +628,11 @@ struct FilmstripCurationBarView: View {
             .accessibilityAddTraits(curation.pickFlag == .rejected ? .isSelected : [])
             .help("Reject (X or -)")
         }
-        .padding(.horizontal, minButtonWidth < 40 ? 6 : 8)
         #if os(macOS)
+        .padding(.horizontal, minButtonWidth < 40 ? 6 : 8)
         .padding(.vertical, 4)
         #endif
-        .background(.black.opacity(0.65), in: Capsule())
+        .background(capsuleFill, in: Capsule())
     }
 
     private func colorLabelCapsule(
@@ -558,10 +654,10 @@ struct FilmstripCurationBarView: View {
                     if differentiateWithoutColor {
                         Image(systemName: "circle.slash")
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(curation.colorLabel == .none ? .white : .white.opacity(0.6))
+                            .foregroundStyle(curation.colorLabel == .none ? Color.primary : Color.primary.opacity(0.6))
                     } else {
                         Circle()
-                            .strokeBorder(curation.colorLabel == .none ? Color.white : Color.white.opacity(0.5), lineWidth: curation.colorLabel == .none ? 2 : 1)
+                            .strokeBorder(curation.colorLabel == .none ? Color.primary : Color.primary.opacity(0.5), lineWidth: curation.colorLabel == .none ? 2 : 1)
                             .frame(width: 14, height: 14)
                     }
                 }
@@ -619,7 +715,7 @@ struct FilmstripCurationBarView: View {
                     } else {
                         Image(systemName: "ellipsis.circle")
                             .font(.subheadline)
-                            .foregroundStyle(.white.opacity(0.75))
+                            .foregroundStyle(.primary.opacity(0.75))
                     }
                 }
                 #if !os(macOS)
@@ -640,7 +736,7 @@ struct FilmstripCurationBarView: View {
         #if os(macOS)
         .padding(.vertical, 6)
         #endif
-        .background(.black.opacity(0.65), in: Capsule())
+        .background(capsuleFill, in: Capsule())
     }
 
     @ViewBuilder
@@ -649,7 +745,7 @@ struct FilmstripCurationBarView: View {
             label: color,
             diameter: differentiateWithoutColor ? 20 : 14,
             showEmptyAsTagIcon: false,
-            strokeColor: .white,
+            strokeColor: .primary,
             strokeLineWidth: isSelected ? 2 : 0.5
         )
     }
@@ -670,6 +766,10 @@ struct FilmstripThumbnailStripSection: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
+        #if os(iOS)
+        FilmstripScrubber(session: session, position: position)
+            .id(position)
+        #else
         ScrollViewReader { proxy in
             let isHorizontal = position == .bottom
             let axis: Axis.Set = isHorizontal ? .horizontal : .vertical
@@ -707,20 +807,27 @@ struct FilmstripThumbnailStripSection: View {
                     .id(position)
             }
         }
+        #endif
     }
 }
 
-private struct FilmstripThumbnailCellContainerView: View {
+struct FilmstripThumbnailCellContainerView: View {
     let item: MediaItem
     let session: CullingSession
     let dockPosition: FilmstripDockPosition
 
     var body: some View {
+        #if os(iOS)
+        // Opening Filmstrip directly can show the first item without an explicit selection.
+        let selectedID = session.selectedItem?.id
+        #else
+        let selectedID = session.selectedItemID
+        #endif
         FilmstripThumbnailCell(
             item: item,
             curation: session.curationMetadata(for: item),
             syncState: session.syncState(for: item),
-            isSelected: session.selectedItemID == item.id,
+            isSelected: selectedID == item.id,
             dockPosition: dockPosition,
             previewSource: session.previewSource,
             cacheGeneration: session.cacheGeneration,
@@ -817,13 +924,27 @@ struct FilmstripRepresentationControls: View {
         HStack(spacing: 4) {
             Image(systemName: state.iconName)
                 .accessibilityHidden(true)
+            #if os(iOS)
+            Text(state == .raster ? item.preferredFile(for: .preferRaster).fileExtension.uppercased() : state.titleText)
+                .font(.caption.weight(.semibold))
+            if item.isMediaPair {
+                Image(systemName: "arrow.left.arrow.right")
+                    .font(.caption2)
+                    .accessibilityHidden(true)
+            }
+            #else
             Text(state.titleText)
                 .font(.caption.weight(.bold))
+            #endif
         }
         .accessibilityElement(children: .combine)
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
+        #if os(iOS)
+        .background(.black.opacity(0.64), in: Capsule())
+        #else
         .background(state.backgroundColor, in: Capsule())
+        #endif
         .foregroundStyle(.white)
     }
 }
@@ -916,7 +1037,11 @@ struct FullRAWActionButton: View {
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
+                #if os(iOS)
+                .background(.black.opacity(0.64), in: Capsule())
+                #else
                 .background(.ultraThinMaterial, in: Capsule())
+                #endif
                 .foregroundStyle(.white)
                 #if !os(macOS)
                 .frame(minHeight: 44)
@@ -1013,6 +1138,33 @@ struct SwipeActionBadgeView: View {
 
 // MARK: - Shared Swipe / Pinch / Navigation Gesture & Accessibility Helpers
 
+#if os(iOS)
+// MagnifyGesture reports the initial focal point. Follow both fingers
+// while they move, retaining their last midpoint when one lifts.
+private struct PinchMidpointTracker: ViewModifier {
+    @Binding var pinch: FilmstripPinch?
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18, *) {
+            content.simultaneousGesture(SpatialEventGesture().onChanged(updatePinchMidpoint))
+        } else {
+            content
+        }
+    }
+
+    @available(iOS 18, *)
+    private func updatePinchMidpoint(_ events: SpatialEventCollection) {
+        guard pinch != nil else { return }
+        let touches = events.filter { $0.kind == .touch && $0.phase == .active }
+        guard touches.count == 2 else { return }
+        pinch?.location = CGPoint(
+            x: (touches[0].location.x + touches[1].location.x) / 2,
+            y: (touches[0].location.y + touches[1].location.y) / 2
+        )
+    }
+}
+#endif
+
 private struct FilmstripSwipePinchModifier: ViewModifier {
     let item: MediaItem
     let session: CullingSession
@@ -1022,16 +1174,20 @@ private struct FilmstripSwipePinchModifier: ViewModifier {
     let allowBottomTransportClearance: Bool
     @Binding var swipeTranslation: CGFloat
     @Binding var pinch: FilmstripPinch?
+    let onShowInfo: () -> Void
     var onZoomPanChanged: ((CGSize) -> Void)? = nil
     var onZoomPanEnded: ((CGSize) -> Void)? = nil
     var onPinchZoomEnded: ((FilmstripPinch) -> Void)? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @GestureState private var isInteracting = false
     @State private var initialPinchTranslation: CGSize = .zero
     @State private var hasCrossedSwipeThreshold = false
     @State private var hasCrossedPinchToGridThreshold = false
     @State private var isExecutingSwipeTransition = false
+    @State private var dragAxis: FilmstripDrag?
+    @State private var verticalDrag: CGFloat = 0
 
     private var threshold: CGFloat {
         CullingLayoutCalculator.swipeNavigationThreshold(for: containerSize.width)
@@ -1071,6 +1227,18 @@ private struct FilmstripSwipePinchModifier: ViewModifier {
         guard pinch == nil, let value = eligibleDrag(interaction) else { return }
         if effectiveScale > 1.0 {
             onZoomPanChanged?(value.translation)
+            return
+        }
+        if dragAxis == nil {
+            dragAxis = FilmstripDrag(translation: value.translation)
+        }
+        guard let dragAxis else { return }
+        if dragAxis == .vertical {
+            #if os(iOS)
+            if !reduceMotion {
+                verticalDrag = value.translation.height
+            }
+            #endif
         } else if isSwipeCullingActive {
             swipeTranslation = value.translation.width
             hasCrossedSwipeThreshold = abs(value.translation.width) >= threshold
@@ -1100,28 +1268,37 @@ private struct FilmstripSwipePinchModifier: ViewModifier {
         guard let value = eligibleDrag(interaction) else { return }
         if effectiveScale > 1.0 {
             onZoomPanEnded?(value.translation)
-        } else if isSwipeCullingActive {
-            if value.translation.width >= threshold {
-                commitSwipe(.right)
-            } else if value.translation.width <= -threshold {
-                commitSwipe(.left)
-            } else {
-                resetSwipeTranslation()
-            }
-        } else if isSwipeNavActive {
-            if value.translation.width <= -threshold && session.canSelectNextItem {
-                commitNavigation(direction: .next)
-            } else if value.translation.width >= threshold && session.canSelectPreviousItem {
-                commitNavigation(direction: .previous)
-            } else {
-                resetSwipeTranslation()
-            }
+            return
+        }
+        let action = dragAxis?.action(
+            translation: value.translation, predicted: value.predictedEndTranslation,
+            viewport: containerSize, swipeCulling: session.isSwipeModeEnabled
+        )
+        dragAxis = nil
+        switch action {
+        case .curate(let direction):
+            commitSwipe(direction)
+        case .navigate(.next) where session.canSelectNextItem:
+            commitNavigation(direction: .next)
+        case .navigate(.previous) where session.canSelectPreviousItem:
+            commitNavigation(direction: .previous)
+        #if os(iOS)
+        case .returnToGrid:
+            session.setViewMode(.grid)
+        case .showInfo:
+            resetSwipeTranslation()
+            onShowInfo()
+        #endif
+        default:
+            resetSwipeTranslation()
         }
     }
 
     private func updatePinch(_ value: MagnifyGesture.Value, translation: CGSize?) {
         if pinch == nil {
             initialPinchTranslation = translation ?? .zero
+            dragAxis = nil
+            verticalDrag = 0
             if swipeTranslation != 0 { swipeTranslation = 0 }
             hasCrossedSwipeThreshold = false
         }
@@ -1145,6 +1322,8 @@ private struct FilmstripSwipePinchModifier: ViewModifier {
     private func resetCancelledInteraction() {
         guard !isExecutingSwipeTransition else { return }
         if pinch != nil { pinch = nil }
+        if dragAxis != nil { dragAxis = nil }
+        if verticalDrag != 0 { verticalDrag = 0 }
         if swipeTranslation != 0 { swipeTranslation = 0 }
         if hasCrossedSwipeThreshold { hasCrossedSwipeThreshold = false }
         if hasCrossedPinchToGridThreshold { hasCrossedPinchToGridThreshold = false }
@@ -1169,7 +1348,22 @@ private struct FilmstripSwipePinchModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         ZStack {
+            #if os(iOS)
+            if isSwipeNavActive, swipeTranslation != 0, !reduceMotion,
+               let index = session.currentSequenceIndex {
+                let adjacentIndex = index + (swipeTranslation < 0 ? 1 : -1)
+                if session.visibleItems.indices.contains(adjacentIndex) {
+                    AdjacentPreview(item: session.visibleItems[adjacentIndex], session: session)
+                        .offset(x: swipeTranslation + (swipeTranslation < 0 ? containerSize.width : -containerSize.width))
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
+            #endif
+
             content
+                .scaleEffect(1 - min(0.22, max(0, verticalDrag) / max(1, containerSize.height) * 0.5))
+                .offset(y: verticalDrag > 0 ? verticalDrag * 0.8 : max(-44, verticalDrag * 0.24))
 
             if isSwipeCullingActive {
                 if swipeTranslation > 20 {
@@ -1191,6 +1385,28 @@ private struct FilmstripSwipePinchModifier: ViewModifier {
                 }
             }
         }
+        #if os(iOS)
+        // Recognize a pinch across the entire canvas, even when one finger
+        // starts on an edge button or the preview source control.
+        .overlay {
+            if session.isBorderTapNavigationEnabled {
+                FilmstripBorderTapOverlayView(
+                    session: session,
+                    zoneWidth: CullingLayoutCalculator.borderTapZoneWidth(for: containerSize.width),
+                    isCompactHeight: verticalSizeClass == .compact
+                )
+            }
+        }
+        .overlayPreferenceValue(FilmstripZoomPercentKey.self) { percent in
+            // Keep the preview controls alive while hidden. Removing the
+            // full-resolution button would cancel a load in progress.
+            ViewerOverlay(item: item, session: session, zoomPercent: percent)
+                .opacity(session.isPhotoFocusModeEnabled ? 0 : 1)
+                .allowsHitTesting(!session.isPhotoFocusModeEnabled)
+                .accessibilityHidden(session.isPhotoFocusModeEnabled)
+        }
+        .modifier(PinchMidpointTracker(pinch: $pinch))
+        #endif
         .contentShape(Rectangle())
         .simultaneousGesture(
             MagnifyGesture().simultaneously(with: DragGesture())
@@ -1255,15 +1471,32 @@ private struct FilmstripSwipePinchModifier: ViewModifier {
     }
 
     private func resetSwipeTranslation() {
-        if reduceMotion {
+        withAnimation(reduceMotion ? nil : .snappy(duration: 0.24)) {
             swipeTranslation = 0
-        } else {
-            withAnimation(.spring(response: 0.35, dampingFraction: 0.7)) {
-                swipeTranslation = 0
-            }
+            verticalDrag = 0
         }
     }
 }
+
+#if os(iOS)
+/// Use the already-prefetched page while dragging. Do not start another
+/// preview load, player, or RAW decode before selection commits.
+private struct AdjacentPreview: View {
+    let item: MediaItem
+    let session: CullingSession
+
+    var body: some View {
+        if let image = session.inMemoryPreviewImage(for: item) ?? session.inMemoryThumbnailImage(for: item) {
+            Image(decorative: image, scale: 1)
+                .resizable()
+                .scaledToFit()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ProgressView()
+        }
+    }
+}
+#endif
 
 private struct FilmstripPreviewAccessibilityActionsModifier: ViewModifier {
     let item: MediaItem
@@ -1316,6 +1549,7 @@ private struct OptionalAccessibilityActionModifier: ViewModifier {
 struct FilmstripImageCanvasView: View {
     let item: MediaItem
     let session: CullingSession
+    var onShowInfo: () -> Void = {}
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -1335,8 +1569,9 @@ struct FilmstripImageCanvasView: View {
 
     /// Intentional one-time view-owned @State initialization from parent session.zoomLockState.
     /// Subsequent scale and anchor mutations are driven locally by canvas gestures and synced back.
-    init(item: MediaItem, session: CullingSession) {
+    init(item: MediaItem, session: CullingSession, onShowInfo: @escaping () -> Void = {}) {
         self.item = item
+        self.onShowInfo = onShowInfo
         self.session = session
         if let lock = session.zoomLockState, lock.scale > 1.0 {
             _zoomScale = State(initialValue: lock.scale)
@@ -1429,7 +1664,7 @@ struct FilmstripImageCanvasView: View {
                     key: FilmstripZoomPercentKey.self,
                     value: zoomPreferences.showZoom && resolvedImage != nil ? zoom.percent(at: effectiveScale) : nil
                 )
-                .gesture(
+                .simultaneousGesture(
                     SpatialTapGesture(count: 2)
                         .exclusively(before: TapGesture())
                         .onEnded { event in
@@ -1437,9 +1672,27 @@ struct FilmstripImageCanvasView: View {
                             case .first(let tap):
                                 handleDoubleTap(at: tap.location, zoom: zoom)
                             case .second:
-                                session.isPhotoFocusModeEnabled = false
+                                #if os(iOS)
+                                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
+                                    session.isPhotoFocusModeEnabled.toggle()
+                                }
+                                #endif
                             }
                         }
+                )
+                .clipped()
+                .contentShape(Rectangle())
+                .modifier(
+                    FilmstripImageAccessibilityModifier(
+                        item: item,
+                        session: session,
+                        effectiveScale: effectiveScale,
+                        zoomPercent: zoom.percent(at: effectiveScale),
+                        onShowInfo: onShowInfo,
+                        onToggleZoom: {
+                            handleDoubleTap(at: CGPoint(x: geo.size.width / 2, y: geo.size.height / 2), zoom: zoom)
+                        }
+                    )
                 )
                 .modifier(
                     FilmstripSwipePinchModifier(
@@ -1451,20 +1704,10 @@ struct FilmstripImageCanvasView: View {
                         allowBottomTransportClearance: false,
                         swipeTranslation: $swipeTranslation,
                         pinch: $pinch,
+                        onShowInfo: onShowInfo,
                         onZoomPanChanged: { dragOffset = $0 },
                         onZoomPanEnded: { handleZoomPanEnded($0, zoom: zoom) },
                         onPinchZoomEnded: { handlePinchZoomEnded($0, initialPan: basePan, zoom: zoom) }
-                    )
-                )
-                .modifier(
-                    FilmstripImageAccessibilityModifier(
-                        item: item,
-                        session: session,
-                        effectiveScale: effectiveScale,
-                        zoomPercent: zoom.percent(at: effectiveScale),
-                        onToggleZoom: {
-                            handleDoubleTap(at: CGPoint(x: geo.size.width / 2, y: geo.size.height / 2), zoom: zoom)
-                        }
                     )
                 )
                 .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.6), trigger: zoomScale > 1.0)
@@ -1524,7 +1767,7 @@ struct FilmstripImageCanvasView: View {
         tiltAngle: Angle,
         isSwipeOffsetActive: Bool
     ) -> some View {
-        let preview = ZStack {
+        ZStack {
             Color.clear
 
             if let cgImage = resolvedImage {
@@ -1543,33 +1786,7 @@ struct FilmstripImageCanvasView: View {
                     .tint(.white)
             }
         }
-        // MagnifyGesture reports the initial focal point. Follow both fingers
-        // while they move, retaining their last midpoint when one lifts.
-        #if os(iOS)
-        if #available(iOS 18, *) {
-            preview.simultaneousGesture(
-                SpatialEventGesture().onChanged(updatePinchMidpoint)
-            )
-        } else {
-            preview
-        }
-        #else
-        preview
-        #endif
     }
-
-    #if os(iOS)
-    @available(iOS 18, *)
-    private func updatePinchMidpoint(_ events: SpatialEventCollection) {
-        guard pinch != nil else { return }
-        let touches = events.filter { $0.kind == .touch && $0.phase == .active }
-        guard touches.count == 2 else { return }
-        pinch?.location = CGPoint(
-            x: (touches[0].location.x + touches[1].location.x) / 2,
-            y: (touches[0].location.y + touches[1].location.y) / 2
-        )
-    }
-    #endif
 
     private func handleZoomPanEnded(_ translation: CGSize, zoom: FilmstripZoom) {
         let newOffset = CGSize(
@@ -1627,6 +1844,7 @@ private struct FilmstripImageAccessibilityModifier: ViewModifier {
     let session: CullingSession
     let effectiveScale: CGFloat
     let zoomPercent: Int
+    let onShowInfo: () -> Void
     let onToggleZoom: () -> Void
 
     func body(content: Content) -> some View {
@@ -1638,18 +1856,34 @@ private struct FilmstripImageAccessibilityModifier: ViewModifier {
         content
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("\(item.displayFileName), \(repTitle)")
+            .accessibilityIdentifier("PhotoCanvas")
             .accessibilityValue("Zoom \(zoomPercent) percent, \(curationSummary)")
+            #if os(iOS)
+            .accessibilityHint("Toggles photo controls. Use actions to zoom, view information, or return to the grid.")
+            .accessibilityAction(named: "Info", onShowInfo)
+            .accessibilityAction(.escape) {
+                if session.isPhotoFocusModeEnabled {
+                    session.isPhotoFocusModeEnabled = false
+                } else {
+                    session.setViewMode(.grid)
+                }
+            }
+            #else
             .accessibilityHint(
                 session.isSwipeModeEnabled
                     ? "Swipe left or right to curate, double-tap to zoom, or pinch to return to grid"
                     : "Double-tap to zoom, or pinch to return to grid"
             )
+            #endif
             .accessibilityAction(named: effectiveScale > 1.0 ? "Reset Zoom" : "Zoom In", onToggleZoom)
-            .accessibilityActions {
-                if session.isPhotoFocusModeEnabled {
-                    Button("Show controls") { session.isPhotoFocusModeEnabled = false }
-                }
+            #if os(iOS)
+            .accessibilityAction {
+                session.isPhotoFocusModeEnabled.toggle()
             }
+            .accessibilityAction(named: session.isPhotoFocusModeEnabled ? "Show Controls" : "Hide Controls") {
+                session.isPhotoFocusModeEnabled.toggle()
+            }
+            #endif
             .modifier(FilmstripPreviewAccessibilityActionsModifier(item: item, session: session))
     }
 }
@@ -1660,6 +1894,7 @@ struct FilmstripVideoCanvasView: View {
     let url: URL
     let item: MediaItem
     let session: CullingSession
+    var onShowInfo: () -> Void = {}
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
@@ -1687,6 +1922,8 @@ struct FilmstripVideoCanvasView: View {
             .scaleEffect(min(1.0, max(0.75, pinch?.magnification ?? 1)))
             .offset(x: (isSwipeCullingActive || isSwipeNavActive) ? swipeTranslation : 0)
             .rotationEffect(tiltAngle)
+            .modifier(FilmstripVideoAccessibilityModifier(item: item, session: session))
+            .modifier(FilmstripPreviewAccessibilityActionsModifier(item: item, session: session))
             .modifier(
                 FilmstripSwipePinchModifier(
                     item: item,
@@ -1696,11 +1933,10 @@ struct FilmstripVideoCanvasView: View {
                     effectiveScale: 1.0,
                     allowBottomTransportClearance: true,
                     swipeTranslation: $swipeTranslation,
-                    pinch: $pinch
+                    pinch: $pinch,
+                    onShowInfo: onShowInfo
                 )
             )
-            .modifier(FilmstripVideoAccessibilityModifier(item: item, session: session))
-            .modifier(FilmstripPreviewAccessibilityActionsModifier(item: item, session: session))
             .onAppear {
                 player = AVPlayer(url: url)
             }
@@ -1792,12 +2028,17 @@ struct FilmstripThumbnailCell: View, Equatable {
     }
 
     var body: some View {
-        let size = thumbnailSize
-        let isCompact = size.width < 70
-
         Button(action: {
             onSelect?()
         }) {
+            #if os(iOS)
+            FilmstripScrubberThumbnail(
+                item: item, curation: curation, syncState: syncState,
+                isSelected: isSelected, position: dockPosition, image: displayedImage
+            )
+            #else
+            let size = thumbnailSize
+            let isCompact = size.width < 70
             VStack(spacing: 4) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 6)
@@ -1931,6 +2172,7 @@ struct FilmstripThumbnailCell: View, Equatable {
                     .frame(width: max(size.width, 64))
             }
             .contentShape(Rectangle())
+            #endif
         }
         .buttonStyle(.plain)
         .accessibilityElement(children: .combine)

@@ -6,7 +6,8 @@ struct PicktureToolbarContent: ToolbarContent {
     @Binding var isFolderImporterPresented: Bool
     @Binding var isSettingsPresented: Bool
     @Binding var isRatingToolsPresented: Bool
-    @Binding var showFilmstripFilters: Bool
+    let mode: ViewMode
+    let libraryWidth: CGFloat
     var horizontalSizeClass: UserInterfaceSizeClass?
     var onReopenRecentFolder: (RecentFolder) -> Void
 
@@ -16,7 +17,8 @@ struct PicktureToolbarContent: ToolbarContent {
         isFolderImporterPresented: Binding<Bool> = .constant(false),
         isSettingsPresented: Binding<Bool> = .constant(false),
         isRatingToolsPresented: Binding<Bool> = .constant(false),
-        showFilmstripFilters: Binding<Bool> = .constant(false),
+        mode: ViewMode? = nil,
+        libraryWidth: CGFloat = 0,
         onReopenRecentFolder: @escaping (RecentFolder) -> Void = { _ in }
     ) {
         self.session = session
@@ -24,7 +26,8 @@ struct PicktureToolbarContent: ToolbarContent {
         self._isFolderImporterPresented = isFolderImporterPresented
         self._isSettingsPresented = isSettingsPresented
         self._isRatingToolsPresented = isRatingToolsPresented
-        self._showFilmstripFilters = showFilmstripFilters
+        self.mode = mode ?? session.viewMode
+        self.libraryWidth = libraryWidth
         self.onReopenRecentFolder = onReopenRecentFolder
     }
 
@@ -33,71 +36,83 @@ struct PicktureToolbarContent: ToolbarContent {
     }
 
     var body: some ToolbarContent {
+        #if os(iOS)
+        if session.currentFolderURL == nil {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Settings", systemImage: "gearshape") {
+                    isSettingsPresented = true
+                }
+            }
+        } else {
+            if mode == .grid {
+                if !session.items.isEmpty {
+                    ToolbarItem(placement: .bottomBar) {
+                        FilterCriteriaBarView(session: session, libraryWidth: libraryWidth)
+                    }
+                    ToolbarItem(placement: .bottomBar) { Spacer() }
+                    ToolbarItem(placement: .bottomBar) {
+                        LibraryFlagPicker(session: session)
+                    }
+                    ToolbarItem(placement: .bottomBar) { Spacer() }
+                    ToolbarItem(placement: .bottomBar) { searchButton }
+                }
+            } else {
+                ToolbarItem(placement: .principal) { ViewerTitle(session: session) }
+                if session.canUndoSwipe {
+                    ToolbarItem(placement: .topBarTrailing) { undoSwipeButton }
+                }
+                if effectiveHorizontalSizeClass != .compact {
+                    ToolbarItem(placement: .topBarTrailing) { swipeCullingButton }
+                    ToolbarItem(placement: .topBarTrailing) { autoAdvanceToolbarButton }
+                }
+            }
+            ToolbarItem(placement: .topBarTrailing) { syncStateBadge }
+                .highVisibilityPriorityIfAvailable()
+            ToolbarItem(placement: .topBarTrailing) { libraryMenu }
+        }
+        #else
         if session.currentFolderURL != nil {
             ToolbarTitleMenu {
                 workspaceMenuItems
             }
         }
 
-        if effectiveHorizontalSizeClass == .compact {
-            if session.currentFolderURL != nil {
-                if session.viewMode == .filmstrip && (session.isSwipeModeEnabled || session.canUndoSwipe) {
-                    ToolbarItem(placement: .primaryAction) { undoSwipeButton }
-                }
-                modeSwitcher
+        if session.currentFolderURL != nil {
+            modeSwitcher
 
-                if #available(macOS 26, iOS 26, *) {
-                    ToolbarSpacer(.fixed, placement: .primaryAction)
-                }
+            if #available(macOS 26, iOS 26, *) {
+                ToolbarSpacer(.fixed, placement: .primaryAction)
             }
 
-            if session.currentFolderURL != nil || session.syncSummaryState != .synced {
-                ToolbarItem(placement: .primaryAction) {
-                    syncStateBadge
+            ToolbarItemGroup(placement: .primaryAction) {
+                if session.viewMode == .filmstrip {
+                    filmstripControls
                 }
-                .highVisibilityPriorityIfAvailable()
+
+                Button {
+                    session.togglePreviewSource()
+                } label: {
+                    Label(session.previewSource.shortLabel, systemImage: "photo.stack")
+                }
+                .help("Switch between Raster (JPEG/HEIC) and RAW preview (J)")
             }
 
-            ToolbarItem(placement: .primaryAction) {
-                moreMenu
-            }
-        } else {
-            if session.currentFolderURL != nil {
-                modeSwitcher
-
-                if #available(macOS 26, iOS 26, *) {
-                    ToolbarSpacer(.fixed, placement: .primaryAction)
-                }
-
-                ToolbarItemGroup(placement: .primaryAction) {
-                    if session.viewMode == .filmstrip {
-                        filmstripControls
-                    }
-
-                    Button {
-                        session.togglePreviewSource()
-                    } label: {
-                        Label(session.previewSource.shortLabel, systemImage: "photo.stack")
-                    }
-                    .help("Switch between Raster (JPEG/HEIC) and RAW preview (J)")
-                }
-
-                if #available(macOS 26, iOS 26, *) {
-                    ToolbarSpacer(.fixed, placement: .primaryAction)
-                }
-            }
-
-            if session.currentFolderURL != nil || session.syncSummaryState != .synced {
-                ToolbarItem(placement: .primaryAction) {
-                    syncStateBadge
-                }
-                .highVisibilityPriorityIfAvailable()
-            }
-
-            ToolbarItem(placement: .primaryAction) {
-                regularMoreMenu
+            if #available(macOS 26, iOS 26, *) {
+                ToolbarSpacer(.fixed, placement: .primaryAction)
             }
         }
+
+        if session.currentFolderURL != nil || session.syncSummaryState != .synced {
+            ToolbarItem(placement: .primaryAction) {
+                syncStateBadge
+            }
+            .highVisibilityPriorityIfAvailable()
+        }
+
+        ToolbarItem(placement: .primaryAction) {
+            regularMoreMenu
+        }
+        #endif
     }
 
     private var ratingToolsButton: some View {
@@ -106,50 +121,74 @@ struct PicktureToolbarContent: ToolbarContent {
         }
     }
 
-    // MARK: - Compact Menus
+    #if os(iOS)
+    private var searchButton: some View {
+        Button("Search", systemImage: "magnifyingglass") {
+            session.isSearchFieldFocused = true
+        }
+        .accessibilityIdentifier("LibrarySearch")
+    }
 
-    @ViewBuilder
-    private var moreMenu: some View {
+    private var swipeCullingButton: some View {
+        Button {
+            session.toggleSwipeMode()
+        } label: {
+            Label(
+                session.isSwipeModeEnabled ? "Turn Off Swipe Culling" : "Swipe Culling",
+                systemImage: session.isSwipeModeEnabled ? "hand.draw.fill" : "hand.draw"
+            )
+            .foregroundStyle(session.isSwipeModeEnabled ? Color.accentColor : Color.primary)
+        }
+    }
+
+    private var libraryMenu: some View {
         Menu("More", systemImage: "ellipsis") {
-            filmstripDisplayActions
-            if session.currentFolderURL != nil {
-                if session.viewMode == .filmstrip {
-                    ratingToolsButton
-
-                    FilmstripDockPicker(session: session)
-
-                    Button {
-                        session.toggleBorderTapNavigation()
-                    } label: {
-                        Label(
-                            session.isBorderTapNavigationEnabled ? "Edge Tap: On" : "Edge Tap: Off",
-                            systemImage: session.isBorderTapNavigationEnabled ? "hand.tap.fill" : "hand.tap"
-                        )
+            if !session.items.isEmpty {
+                if mode == .grid {
+                    Section {
+                        Button("Open Filmstrip", systemImage: "rectangle.stack") {
+                            session.isSearchFieldFocused = false
+                            session.setViewMode(.filmstrip)
+                        }
+                        .disabled(session.visibleItems.isEmpty)
+                        Menu("View Options", systemImage: "square.grid.3x3") {
+                            LibraryGridOptions(width: libraryWidth)
+                        }
                     }
-
-                    Button {
-                        session.toggleSwipeMode()
-                    } label: {
-                        Label(
-                            session.isSwipeModeEnabled ? "Swipe Culling: On" : "Swipe Culling: Off",
-                            systemImage: session.isSwipeModeEnabled ? "hand.draw.fill" : "hand.draw"
-                        )
+                } else {
+                    Section {
+                        if session.selectedItem?.kind == .photo {
+                            Button("Hide Controls", systemImage: "arrow.up.left.and.arrow.down.right") {
+                                session.isSearchFieldFocused = false
+                                session.isPhotoFocusModeEnabled = true
+                            }
+                        }
+                        FilterCriteriaBarView(session: session, libraryWidth: libraryWidth)
+                        searchButton
                     }
-
-                    Divider()
+                    Section {
+                        swipeCullingButton
+                        autoAdvanceMenuButton
+                        ratingToolsButton
+                        Menu("Filmstrip Options", systemImage: "rectangle.split.3x1") {
+                            Toggle(isOn: $session.isBorderTapNavigationEnabled) {
+                                Label("Edge Tap Navigation", systemImage: "hand.tap")
+                            }
+                            Section("Thumbnail Position") {
+                                FilmstripDockPicker(session: session)
+                            }
+                        }
+                    }
                 }
-
-                Button {
+            }
+            Section {
+                Button("Preview: \(session.previewSource.shortLabel)", systemImage: "photo.stack") {
                     session.togglePreviewSource()
-                } label: {
-                    Label(
-                        "Preview: \(session.previewSource.shortLabel)",
-                        systemImage: "photo.stack"
-                    )
                 }
+                if mode == .grid { autoAdvanceMenuButton }
+            }
 
-                autoAdvanceMenuButton
-
+            if effectiveHorizontalSizeClass == .compact {
                 if session.storageVolumeProfile == .networkShare {
                     Button {
                         session.toggleHighSpeedLANOverride()
@@ -160,80 +199,27 @@ struct PicktureToolbarContent: ToolbarContent {
                         )
                     }
                 }
-
-                Divider()
+            } else {
+                regularVolumeControl
             }
 
-            Toggle(isOn: $session.isRecursiveSubfolderMode) {
-                Label(
-                    "Include Subfolders",
-                    systemImage: session.isRecursiveSubfolderMode ? "folder.fill.badge.gearshape" : "folder"
-                )
+            Section {
+                if mode == .filmstrip {
+                    Menu("Folder", systemImage: "folder") { folderMenuItems }
+                } else {
+                    folderMenuItems
+                }
             }
-
-            Button {
-                refreshFolder()
-            } label: {
-                Label("Refresh Folder", systemImage: "arrow.clockwise")
-            }
-            .disabled(session.currentFolderURL == nil || session.isDiscovering)
-
-            Button {
-                isFolderImporterPresented = true
-            } label: {
-                Label("Open Folder…", systemImage: "folder.badge.plus")
-            }
-
-            #if !os(macOS)
-            Divider()
-
-            Button {
-                isSettingsPresented = true
-            } label: {
-                Label("Settings", systemImage: "gearshape")
-            }
-            #endif
+            Button("Settings", systemImage: "gearshape") { isSettingsPresented = true }
         }
-        .help("More session options")
+        .accessibilityIdentifier("WorkspaceOptions")
     }
-
+    #else
     @ToolbarContentBuilder
     private var modeSwitcher: some ToolbarContent {
-        #if os(iOS)
-        if #available(iOS 26, *) {
-            ToolbarItem(placement: .primaryAction) { viewModePicker }
-                .sharedBackgroundVisibility(.hidden)
-                .highVisibilityPriorityIfAvailable()
-        } else {
-            ToolbarItem(placement: .primaryAction) { viewModePicker }
-        }
-        #else
         ToolbarItem(placement: .primaryAction) { viewModePicker }
             .highVisibilityPriorityIfAvailable()
-        #endif
     }
-
-    @ViewBuilder
-    private var filmstripDisplayActions: some View {
-        #if os(iOS)
-        if session.viewMode == .filmstrip {
-            if !session.filterCriteria.isActive {
-                Button(showFilmstripFilters ? "Hide Filters" : "Show Filters", systemImage: "line.3.horizontal.decrease.circle") {
-                    session.isSearchFieldFocused = false
-                    showFilmstripFilters.toggle()
-                }
-            }
-            if session.selectedItem?.kind == .photo {
-                Button("Focus", systemImage: "arrow.up.left.and.arrow.down.right") {
-                    session.isSearchFieldFocused = false
-                    session.isPhotoFocusModeEnabled = true
-                }
-            }
-        }
-        #endif
-    }
-
-    // MARK: - Shared Controls
 
     @ViewBuilder
     private var viewModePicker: some View {
@@ -251,12 +237,13 @@ struct PicktureToolbarContent: ToolbarContent {
             }
         }
         .pickerStyle(.segmented)
-        #if os(iOS)
-        .frame(minWidth: 92)
-        #endif
         .fixedSize()
         .help("Switch between Grid View (G) and Filmstrip View (E or Space)")
     }
+
+    #endif
+
+    // MARK: - Shared Controls
 
     @ViewBuilder
     private var syncStateBadge: some View {
@@ -307,17 +294,12 @@ struct PicktureToolbarContent: ToolbarContent {
         .help("Toggle Auto-Advance after rating (A)")
     }
 
-    // MARK: - Regular Toolbar Items
-
-    @ViewBuilder
+    #if os(macOS)
     private var regularMoreMenu: some View {
         Menu("More", systemImage: "ellipsis") {
-            filmstripDisplayActions
             workspaceMenuItems
         }
-        #if os(macOS)
         .menuIndicator(.hidden)
-        #endif
         .help("Folder and workspace options")
     }
 
@@ -326,7 +308,17 @@ struct PicktureToolbarContent: ToolbarContent {
         if session.viewMode == .filmstrip {
             ratingToolsButton
         }
+        folderMenuItems
+        regularVolumeControl
+        if session.currentFolderURL != nil && session.viewMode == .grid {
+            Divider()
+            autoAdvanceMenuButton
+        }
+    }
+    #endif
 
+    @ViewBuilder
+    private var folderMenuItems: some View {
         Button {
             isFolderImporterPresented = true
         } label: {
@@ -366,7 +358,10 @@ struct PicktureToolbarContent: ToolbarContent {
         } label: {
             Label("Recent Folders", systemImage: "clock.arrow.circlepath")
         }
+    }
 
+    @ViewBuilder
+    private var regularVolumeControl: some View {
         if session.storageVolumeProfile == .networkShare {
             Button {
                 session.toggleHighSpeedLANOverride()
@@ -390,28 +385,6 @@ struct PicktureToolbarContent: ToolbarContent {
             )
             #endif
         }
-
-        if session.currentFolderURL != nil && session.viewMode == .grid {
-            Divider()
-
-            autoAdvanceMenuButton
-        }
-
-        #if !os(macOS)
-        if session.viewMode == .filmstrip {
-            Divider()
-
-            FilmstripDockPicker(session: session)
-        }
-
-        Divider()
-
-        Button {
-            isSettingsPresented = true
-        } label: {
-            Label("Settings", systemImage: "gearshape")
-        }
-        #endif
     }
 
     @ViewBuilder
