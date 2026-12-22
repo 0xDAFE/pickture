@@ -1,0 +1,85 @@
+#if os(iOS) && targetEnvironment(simulator)
+import UIKit
+import XCTest
+
+final class FilmstripGestureTests: XCTestCase {
+    @MainActor
+    private func openPhoto() throws -> XCUIApplication {
+        continueAfterFailure = false
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let photos = root.appending(path: "Photos")
+        try FileManager.default.createDirectory(at: photos, withIntermediateDirectories: true)
+        let video = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "Scrub", withExtension: "mov"))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 2400, height: 1600), format: format)
+        let jpeg = renderer.jpegData(withCompressionQuality: 0.8) { context in
+            UIColor.systemTeal.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 2400, height: 1600))
+        }
+        for index in 1...9 {
+            if index == 6 {
+                try FileManager.default.copyItem(at: video, to: photos.appending(path: "Frame6.mov"))
+            } else {
+                try jpeg.write(to: photos.appending(path: "Frame\(index).jpg"))
+            }
+        }
+        let app = XCUIApplication()
+        app.launchEnvironment["PICKTURE_UI_TEST_ROOT"] = root.path()
+        app.launchArguments = ["-library.gridStyle", "square", "-library.zoom", "2"]
+        app.launch()
+        addTeardownBlock { @MainActor in
+            app.terminate()
+            try FileManager.default.removeItem(at: root)
+        }
+        let photo = gridPhoto(in: app)
+        XCTAssertTrue(photo.waitForExistence(timeout: 8))
+        photo.tap()
+        XCTAssertTrue(app.buttons["PhotoCanvas"].waitForExistence(timeout: 5))
+        return app
+    }
+
+    @MainActor
+    private func gridPhoto(in app: XCUIApplication) -> XCUIElement {
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Frame3'")).firstMatch
+    }
+
+    @MainActor
+    func testZoomOutStaysInFilmstripThenGridReopens() throws {
+        let app = try openPhoto()
+        let canvas = app.buttons["PhotoCanvas"].firstMatch
+        let info = app.buttons["MediaInfo"].firstMatch
+        canvas.tap()
+        XCTAssertTrue(info.waitForNonExistence(timeout: 3))
+        let fit = canvas.value as? String
+        canvas.pinch(withScale: 2.4, velocity: 2)
+        XCTAssertNotEqual(canvas.value as? String, fit)
+        canvas.pinch(withScale: 0.14, velocity: -1.2)
+        XCTAssertTrue(canvas.exists)
+        XCTAssertFalse(info.exists)
+        XCTAssertEqual(canvas.value as? String, fit)
+
+        // Only a separate pinch starting at fit should leave the viewer.
+        canvas.pinch(withScale: 0.53, velocity: -1.4)
+        let photo = gridPhoto(in: app)
+        XCTAssertTrue(photo.waitForExistence(timeout: 4))
+        photo.tap()
+        XCTAssertTrue(canvas.waitForExistence(timeout: 4))
+    }
+
+    @MainActor
+    func testScrubbingPastVideoReachesNextPhoto() throws {
+        let app = try openPhoto()
+        let strip = app.scrollViews["Thumbnails"].firstMatch
+        XCTAssertTrue(strip.waitForExistence(timeout: 4))
+        let side = strip.frame.height > strip.frame.width
+        let start = strip.coordinate(withNormalizedOffset: CGVector(dx: side ? 0.5 : 0.8, dy: side ? 0.8 : 0.5))
+        // Four thumbnail intervals cross the video at frame 6.
+        let end = start.withOffset(CGVector(dx: side ? 0 : -184, dy: side ? -240 : 0))
+        start.press(forDuration: 0.06, thenDragTo: end, withVelocity: 125, thenHoldForDuration: 0.35)
+        let canvas = app.buttons["PhotoCanvas"].firstMatch
+        XCTAssertTrue(canvas.waitForExistence(timeout: 3))
+        XCTAssertTrue(canvas.label.contains("Frame7"), canvas.label)
+    }
+}
+#endif

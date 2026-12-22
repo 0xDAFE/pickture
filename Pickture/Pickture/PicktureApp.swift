@@ -52,10 +52,23 @@ struct PicktureApp: App {
     #if os(macOS)
     @NSApplicationDelegateAdaptor(PicktureAppDelegate.self) private var appDelegate
     #endif
-    @State private var session = CullingSession()
+    @State private var session: CullingSession = {
+        #if DEBUG && targetEnvironment(simulator)
+        if let root = Self.testRoot {
+            return CullingSession(storageRootURL: root.appending(path: "Storage"))
+        }
+        #endif
+        return CullingSession()
+    }()
     @State private var openFolderRequestID = 0
     @State private var closeFolderRequestID = 0
     @Environment(\.scenePhase) private var scenePhase
+
+    #if DEBUG && targetEnvironment(simulator)
+    static var testRoot: URL? {
+        ProcessInfo.processInfo.environment["PICKTURE_UI_TEST_ROOT"].map { URL(filePath: $0) }
+    }
+    #endif
 
     var body: some Scene {
         WindowGroup {
