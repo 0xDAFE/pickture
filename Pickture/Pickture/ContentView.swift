@@ -59,8 +59,15 @@ struct ContentView: View {
         } detail: {
             detailContent
                 .environment(\.decodedImageCache, session.imageCache)
+                #if os(macOS)
+                // Leave room for the preview and right-hand thumbnails when both side panels are open.
+                .navigationSplitViewColumnWidth(min: 380, ideal: 860)
+                #endif
         }
-        #if os(iOS)
+        #if os(macOS)
+        // An inspector inside the canvas installs a second title bar over the photo.
+        .modifier(MacMediaInspector(session: session))
+        #else
         .modifier(WorkspaceStatusBar(hidden: session.isPhotoFocusModeEnabled))
         .onChange(of: session.isPhotoFocusModeEnabled) { _, focused in
             if focused {

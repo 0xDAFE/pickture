@@ -1,5 +1,34 @@
 import SwiftUI
 
+#if os(macOS)
+struct MacMediaInspector: ViewModifier {
+    let session: CullingSession
+    @State private var showsInfo = false
+
+    func body(content: Content) -> some View {
+        let available = session.viewMode == .filmstrip && !session.visibleItems.isEmpty
+        content
+            .focusedSceneValue(\.isMediaInfoPresented, available ? $showsInfo : nil)
+            .inspector(isPresented: $showsInfo) {
+                MediaInfoView(session: session, isPresented: $showsInfo)
+            }
+            .toolbar {
+                if available {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button("Info", systemImage: showsInfo ? "info.circle.fill" : "info.circle") {
+                            showsInfo.toggle()
+                        }
+                        .help("Show or hide Info (⌘I)")
+                    }
+                }
+            }
+            .onChange(of: available) { _, canInspect in
+                if !canInspect { showsInfo = false }
+            }
+    }
+}
+#endif
+
 /// Read-only presentation of information already held by the workspace.
 struct MediaInfoView: View {
     let session: CullingSession
@@ -10,6 +39,9 @@ struct MediaInfoView: View {
             HStack {
                 Text("Info")
                     .font(.title2.bold())
+                    #if os(macOS)
+                    .foregroundStyle(Color(nsColor: .labelColor))
+                    #endif
                     .accessibilityAddTraits(.isHeader)
                 Spacer()
                 Button("Done") { isPresented = false }
@@ -37,6 +69,7 @@ struct MediaInfoView: View {
             .listStyle(.insetGrouped)
             #else
             .listStyle(.inset)
+            .foregroundStyle(Color(nsColor: .labelColor), Color(nsColor: .secondaryLabelColor))
             #endif
             .contentMargins(.top, 8, for: .scrollContent)
         }
@@ -148,7 +181,11 @@ private struct CurationInfoSection: View {
             LabeledContent("Rating") {
                 if curation.starRating.value > 0 {
                     Text(String(repeating: "★", count: curation.starRating.value))
+                        #if os(macOS)
+                        .foregroundStyle(Color(nsColor: .systemOrange))
+                        #else
                         .foregroundStyle(.orange)
+                        #endif
                         .accessibilityLabel("\(curation.starRating.value) stars")
                 } else {
                     Text("Unrated")

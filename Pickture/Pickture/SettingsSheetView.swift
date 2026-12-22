@@ -169,6 +169,9 @@ struct SettingsSheetView: View {
                             Text("20 GB")
                                 .font(.caption2)
                         }
+                        #if os(macOS)
+                        .labelsHidden()
+                        #endif
                         .accessibilityValue(session.formattedCacheLimit)
                         .accessibilityHint("Adjusts cache limit from 250 megabytes to 20 gigabytes")
 

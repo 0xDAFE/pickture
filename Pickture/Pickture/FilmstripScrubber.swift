@@ -5,9 +5,9 @@ struct FilmstripScrubber: View {
     let session: CullingSession
     let position: FilmstripDockPosition
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var centerID: MediaItem.ID?
     #if os(iOS)
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Binding var isScrubbing: Bool
     #else
     private let isScrubbing = false
@@ -52,9 +52,14 @@ struct FilmstripScrubber: View {
             }
             .onChange(of: session.selectedItem?.id) { _, id in
                 guard !isScrubbing, let id, id != centerID else { return }
+                #if os(macOS)
+                // Keep keyboard selection visible even when the window is inactive.
+                centerID = id
+                #else
                 withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
                     centerID = id
                 }
+                #endif
             }
         }
     }

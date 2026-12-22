@@ -133,7 +133,6 @@ struct SidebarContentView: View {
                                 Image(systemName: "arrow.right.circle")
                                 Text(session.viewMode == .filmstrip ? "Return to Filmstrip" : "Return to Grid")
                             }
-                            .foregroundStyle(.white)
                             .frame(maxWidth: .infinity, alignment: .center)
                         }
                         .buttonStyle(.borderedProminent)

@@ -12,7 +12,9 @@ import UIKit
 struct FilmstripView: View {
     let session: CullingSession
 
+    #if os(iOS)
     @State private var showsInfo = false
+    #endif
     @ScaledMetric(relativeTo: .caption) private var bottomDockHeight: CGFloat = 138
     @ScaledMetric(relativeTo: .caption) private var rightDockWidth: CGFloat = 144
 
@@ -34,18 +36,10 @@ struct FilmstripView: View {
             }
             #endif
         }
+        #if os(iOS)
         .focusedSceneValue(\.isMediaInfoPresented, $showsInfo)
         .inspector(isPresented: $showsInfo) {
             MediaInfoView(session: session, isPresented: $showsInfo)
-        }
-        #if os(macOS)
-        .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Button("Info", systemImage: showsInfo ? "info.circle.fill" : "info.circle") {
-                    showsInfo.toggle()
-                }
-                .help("Show or hide Info (⌘I)")
-            }
         }
         #endif
     }
@@ -199,6 +193,9 @@ struct FilmstripMainCanvasSection: View {
                                         .foregroundStyle(.white.opacity(0.7))
                                 }
                             }
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .help(currentItem.displayFileName)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 6)
                             .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 6))
