@@ -236,9 +236,9 @@ struct ContentView: View {
     @ViewBuilder
     private var detailContent: some View {
         #if os(iOS)
-        NavigationStack {
+        NavigationStack(path: viewerPath) {
             workspace(.grid)
-                .navigationDestination(isPresented: viewerPresented) {
+                .navigationDestination(for: ViewMode.self) { _ in
                     // A zoom navigation transition installs an interactive pinch-to-pop
                     // on the entire destination. Only the canvas should handle pinches.
                     workspace(.filmstrip)
@@ -250,11 +250,14 @@ struct ContentView: View {
     }
 
     // A native Back gesture and keyboard / culling commands share one mode.
-    private var viewerPresented: Binding<Bool> {
+    private var viewerPath: Binding<[ViewMode]> {
         Binding(
-            get: { session.viewMode == .filmstrip && session.currentFolderURL != nil && !session.items.isEmpty },
-            set: { presented in
-                if !presented && session.viewMode == .filmstrip {
+            get: {
+                session.viewMode == .filmstrip && session.currentFolderURL != nil && !session.items.isEmpty
+                    ? [.filmstrip] : []
+            },
+            set: { path in
+                if path.isEmpty && session.viewMode == .filmstrip {
                     session.setViewMode(.grid)
                 }
             }
@@ -387,7 +390,7 @@ struct ContentView: View {
         .navigationTitle(mode == .grid ? (session.currentFolderURL?.lastPathComponent ?? "") : "")
         .toolbarTitleDisplayMode(
             mode == .filmstrip || session.currentFolderURL == nil || session.isSearchFieldFocused
-                ? .inline : .automatic
+                || session.filterCriteria.isActive ? .inline : .inlineLarge
         )
         .modifier(ViewerChromeModifier(hidden: mode == .filmstrip && session.isPhotoFocusModeEnabled))
         .onChange(of: session.selectedItem?.kind) {
@@ -457,7 +460,7 @@ struct ContentView: View {
         Self.navigationSubtitle(for: session)
     }
 
-    static func navigationSubtitle(for session: CullingSession) -> String {
+    static func navigationSubtitle(for session: CullingSession, compact: Bool = false) -> String {
         guard session.currentFolderURL != nil else {
             return ""
         }
@@ -468,9 +471,14 @@ struct ContentView: View {
             return "Discovering files…"
         }
         let itemWord = session.items.count == 1 ? "Item" : "Items"
-        let itemPart = session.filterCriteria.isActive
-            ? "\(session.visibleItems.count) of \(session.items.count) \(itemWord)"
-            : "\(session.items.count) \(itemWord)"
+        let counts = session.filterCriteria.isActive
+            ? "\(session.visibleItems.count) of \(session.items.count)"
+            : "\(session.items.count)"
+        let itemPart = "\(counts) \(itemWord)"
+        // The sync button already announces success. Keep warnings and pending work visible.
+        if compact, session.syncSummaryState == .synced {
+            return session.filterCriteria.isActive ? counts : itemPart
+        }
         let syncPart = session.syncSummaryState == .loading
             ? "Syncing…"
             : session.syncSummaryBadgeText
@@ -538,13 +546,14 @@ private struct ViewerChromeModifier: ViewModifier {
 private struct AdaptiveNavigationSubtitleModifier: ViewModifier {
     let session: CullingSession
     let mode: ViewMode
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     func body(content: Content) -> some View {
-        let subtitle = ContentView.navigationSubtitle(for: session)
         #if os(macOS)
-        content.navigationSubtitle(subtitle)
+        content.navigationSubtitle(ContentView.navigationSubtitle(for: session))
         #else
         if #available(iOS 26, *) {
+            let subtitle = ContentView.navigationSubtitle(for: session, compact: dynamicTypeSize.isAccessibilitySize)
             content.navigationSubtitle(mode == .grid ? subtitle : "")
         } else {
             content

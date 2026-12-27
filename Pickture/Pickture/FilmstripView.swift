@@ -1553,10 +1553,12 @@ struct FilmstripImageCanvasView: View {
             let effectiveScale = pinch?.scale(from: zoomScale, maximum: zoom.maximum, elastic: true) ?? zoomScale
             let isSwipeCullingActive = session.isSwipeModeEnabled && effectiveScale <= 1.0
             let isSwipeNavActive = !session.isSwipeModeEnabled && effectiveScale <= 1.0
-            let basePan = CGSize(
+            let proposedPan = CGSize(
                 width: panOffset.width + dragOffset.width,
                 height: panOffset.height + dragOffset.height
             )
+            let basePan = dragOffset == .zero ? panOffset
+                : zoom.interactivePan(proposedPan, at: zoomScale, reduceMotion: reduceMotion)
             let currentPan = pinch?.panOffset(
                 from: basePan, scale: zoomScale, to: effectiveScale, containerSize: geo.size, imageSize: imageSize
             ) ?? basePan
@@ -1698,9 +1700,12 @@ struct FilmstripImageCanvasView: View {
             width: panOffset.width + translation.width,
             height: panOffset.height + translation.height
         )
-        panOffset = zoom.clampedPan(newOffset, at: zoomScale)
-        dragOffset = .zero
-        session.setZoomLock(scale: zoomScale, normalizedAnchor: zoom.anchor(for: panOffset, at: zoomScale))
+        let settled = zoom.clampedPan(newOffset, at: zoomScale)
+        withAnimation(reduceMotion || settled == newOffset ? nil : .snappy(duration: 0.24)) {
+            panOffset = settled
+            dragOffset = .zero
+        }
+        session.setZoomLock(scale: zoomScale, normalizedAnchor: zoom.anchor(for: settled, at: zoomScale))
     }
 
     private func handlePinchZoomEnded(_ value: FilmstripPinch, initialPan: CGSize, zoom: FilmstripZoom) {

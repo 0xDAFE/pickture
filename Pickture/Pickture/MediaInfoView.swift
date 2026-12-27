@@ -96,10 +96,12 @@ private struct MediaFileSection: View {
                     Text(item.displayFileName)
                 }
                 if let folder = session.currentFolderURL?.lastPathComponent {
-                    Label(
-                        item.relativeDirectoryPath.isEmpty ? folder : "\(folder) / \(item.relativeDirectoryPath)",
-                        systemImage: "folder"
-                    )
+                    HStack(alignment: .firstTextBaseline) {
+                        Image(systemName: "folder")
+                            .accessibilityHidden(true)
+                        Text(item.relativeDirectoryPath.isEmpty ? folder : "\(folder) / \(item.relativeDirectoryPath)")
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                 }

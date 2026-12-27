@@ -1831,7 +1831,7 @@ final class CullingSession: CullingInteractionTarget {
     }
 
     func previewRepresentation(for item: MediaItem) -> PreviewRepresentation {
-        if item.isMediaPair && previewSource == .preferRaster {
+        if item.preferredFile(for: previewSource).formatKind == .raster {
             return .raster
         }
         return isFullRAWLoaded(for: item) ? .fullRAW : .rawPreview

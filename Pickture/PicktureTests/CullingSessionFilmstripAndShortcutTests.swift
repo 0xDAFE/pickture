@@ -99,6 +99,19 @@ struct CullingSessionFilmstripAndShortcutTests {
     }
     #endif
 
+    @Test("Standalone photos stay raster even when RAW is preferred")
+    func standaloneRasterPreview() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try createTestJPEG(at: root.appending(path: "Coast.jpg"))
+        let session = CullingSession(storageRootURL: root.appending(path: ".store"))
+        try session.openFolder(at: root)
+        let item = try #require(session.items.first)
+        #expect(session.previewRepresentation(for: item) == .raster)
+        session.setPreviewSource(.preferRAW)
+        #expect(session.previewRepresentation(for: item) == .raster)
+    }
+
     // MARK: - Slice 1: PreviewSource Toggling on MediaPairs
 
     @Test("Viewing a MediaPair defaults to PreferRaster and toggling PreviewSource switches to PreferRAW")

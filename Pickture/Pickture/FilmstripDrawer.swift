@@ -17,16 +17,25 @@ struct FilmstripDrawer: View {
             let position = CullingLayoutCalculator.drawerPosition(
                 in: geometry.size, override: session.filmstripDockOverride
             )
+            let focused = session.isPhotoFocusModeEnabled
             VStack(spacing: 0) {
                 mediaAndThumbnails(position: position)
-                if !session.isPhotoFocusModeEnabled {
+                if !focused {
                     footer(position: position)
+                        .transition(.opacity)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(session.isPhotoFocusModeEnabled ? Color.black : Color(uiColor: .systemBackground))
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: focused)
         }
         .ignoresSafeArea(.container, edges: session.isPhotoFocusModeEnabled ? .all : [])
+        // Keep the backdrop under the status bar as the navigation bar returns.
+        .background {
+            Color(uiColor: .systemBackground)
+                .overlay(Color.black.opacity(session.isPhotoFocusModeEnabled ? 1 : 0))
+                .ignoresSafeArea(.container)
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: session.isPhotoFocusModeEnabled)
+        }
         .onChange(of: session.isPhotoFocusModeEnabled) { _, focused in
             if focused {
                 showsInfo = false
@@ -37,7 +46,7 @@ struct FilmstripDrawer: View {
 
     private func mediaAndThumbnails(position: FilmstripDockPosition) -> some View {
         let side = position == .right
-        let extent: CGFloat = side ? 86 : 68
+        let extent: CGFloat = side ? 86 : 50
         let amount = (expanded ? extent : 0) - position.drawerTravel(translation)
         let reveal = min(extent, max(0, amount))
         let layout = side ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
@@ -55,7 +64,7 @@ struct FilmstripDrawer: View {
                     .clipped()
                     .accessibilityHidden(!expanded)
                     .allowsHitTesting(expanded)
-                    .transition(reduceMotion ? .identity : .move(edge: side ? .trailing : .bottom))
+                    .transition(.opacity)
             }
         }
         .clipped()
@@ -91,7 +100,6 @@ struct FilmstripDrawer: View {
         }
         .font(.title3)
         .padding(.horizontal, horizontalSizeClass == .compact ? 6 : 16)
-        .padding(.vertical, verticalSizeClass == .compact ? 0 : 4)
     }
 
     private func handle(for position: FilmstripDockPosition) -> some View {

@@ -68,6 +68,40 @@ final class FilmstripGestureTests: XCTestCase {
     }
 
     @MainActor
+    func testPhotoAndVideoDecisionsSurviveFilteringAndRelaunch() throws {
+        let app = try openPhoto()
+        let canvas = app.buttons["PhotoCanvas"].firstMatch
+        XCTAssertFalse(canvas.label.contains("RAW"), canvas.label)
+        let controls = app.otherElements["Curation Controls"]
+        controls.buttons["Picked"].tap()
+        app.buttons["BackButton"].firstMatch.tap()
+        let video = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Frame6'")).firstMatch
+        XCTAssertTrue(video.waitForExistence(timeout: 4))
+        video.tap()
+        XCTAssertTrue(app.buttons["MediaInfo"].waitForExistence(timeout: 4))
+        let reject = controls.buttons["Rejected"]
+        reject.tap()
+        XCTAssertTrue(reject.isSelected)
+        XCTAssertTrue(app.buttons["All changes saved"].firstMatch.waitForExistence(timeout: 6))
+        app.buttons["BackButton"].firstMatch.tap()
+        XCTAssertTrue(video.label.contains("Rejected"), video.label)
+
+        app.terminate()
+        app.launch()
+        let flags = app.segmentedControls["FlagFilter"]
+        XCTAssertTrue(flags.waitForExistence(timeout: 8))
+        flags.buttons["Picked"].tap()
+        let photo = gridPhoto(in: app)
+        XCTAssertTrue(photo.waitForExistence(timeout: 3))
+        XCTAssertTrue(photo.label.contains("Picked"))
+        XCTAssertTrue(video.waitForNonExistence(timeout: 3))
+        flags.buttons["Rejected"].tap()
+        let rejected = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Frame6' AND label CONTAINS 'Rejected'")).firstMatch
+        XCTAssertTrue(rejected.waitForExistence(timeout: 4))
+        XCTAssertTrue(photo.waitForNonExistence(timeout: 3))
+    }
+
+    @MainActor
     func testScrubbingPastVideoReachesNextPhoto() throws {
         let app = try openPhoto()
         let strip = app.scrollViews["Thumbnails"].firstMatch
