@@ -8,6 +8,9 @@ struct FilmstripScrubber: View {
     @State private var centerID: MediaItem.ID?
     #if os(iOS)
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.layoutDirection) private var layoutDirection
+    private let spacing: CGFloat = 2
+    @GestureState private var dragTranslation: CGSize = .zero
     @Binding var isScrubbing: Bool
     #else
     private let isScrubbing = false
@@ -26,7 +29,7 @@ struct FilmstripScrubber: View {
             #endif
             ScrollView(horizontal ? .horizontal : .vertical) {
                 #if os(iOS)
-                FilmstripThumbnails(session: session, position: position, spacing: 2)
+                FilmstripThumbnails(session: session, position: position, spacing: spacing)
                     .padding(horizontal ? .horizontal : .vertical, inset)
                 #else
                 FilmstripThumbnails(session: session, position: position, spacing: 8)
@@ -36,7 +39,13 @@ struct FilmstripScrubber: View {
             }
             .scrollPosition(id: $centerID, anchor: .center)
             #if os(iOS)
-            .modifier(AlignThumbnails())
+            .scrollTargetBehavior(AlignThumbnails(
+                interval: (horizontal ? size.width : size.height) + spacing,
+                translation: horizontal ? dragTranslation.width * (layoutDirection == .rightToLeft ? -1 : 1)
+                    : dragTranslation.height
+            ))
+            .simultaneousGesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
+                .updating($dragTranslation) { value, state, _ in state = value.translation })
             .scrollIndicators(.hidden)
             .modifier(ScrubActivity(isScrubbing: $isScrubbing, centerID: centerID))
             .onDisappear { isScrubbing = false }
@@ -66,13 +75,22 @@ struct FilmstripScrubber: View {
 }
 
 #if os(iOS)
-private struct AlignThumbnails: ViewModifier {
-    func body(content: Content) -> some View {
-        if #available(iOS 26, *) {
-            content.scrollTargetBehavior(.viewAligned(anchor: .center))
-        } else {
-            content.scrollTargetBehavior(.viewAligned)
-        }
+private struct AlignThumbnails: ScrollTargetBehavior {
+    let interval: CGFloat
+    let translation: CGFloat
+
+    func updateTarget(_ target: inout ScrollTarget, context: TargetContext) {
+        // A programmatic selection targets the cell itself, already anchored at its center.
+        guard target.anchor == nil else { return }
+        // The first cell is already centered by the stack padding. Every other
+        // center is a whole number of thumbnail intervals from that origin.
+        let axis: WritableKeyPath<CGPoint, CGFloat> = context.axes.contains(.horizontal) ? \.x : \.y
+        let proposed = target.rect.origin[keyPath: axis]
+        let initial = context.originalTarget.rect.origin[keyPath: axis]
+        // A held drag can lose its first stretch before scrolling starts.
+        // Use the full finger travel at rest and preserve native momentum on a flick.
+        let position = context.velocity == .zero && translation != 0 ? initial - translation : proposed
+        target.rect.origin[keyPath: axis] = (position / interval).rounded() * interval
     }
 }
 

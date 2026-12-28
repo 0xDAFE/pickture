@@ -102,6 +102,56 @@ final class FilmstripGestureTests: XCTestCase {
     }
 
     @MainActor
+    func testInfoStaysOpenAcrossIPadRotation() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "Requires an iPad layout")
+        let device = XCUIDevice.shared
+        let original = device.orientation
+        defer { device.orientation = original }
+        device.orientation = .landscapeLeft
+        let app = try openPhoto()
+        app.buttons["MediaInfo"].firstMatch.tap()
+        let done = app.buttons["Done"].firstMatch
+        XCTAssertTrue(done.waitForExistence(timeout: 4))
+        device.orientation = .portrait
+        XCTAssertTrue(done.waitForExistence(timeout: 4))
+        done.tap()
+        XCTAssertTrue(done.waitForNonExistence(timeout: 3))
+        let canvas = app.buttons["PhotoCanvas"].firstMatch
+        XCTAssertTrue(canvas.isHittable)
+        XCTAssertTrue(canvas.label.hasPrefix("Frame3"))
+    }
+
+    @MainActor
+    func testScrubbingFromLoadedVideoContinuesPastFirstNeighbor() throws {
+        let device = XCUIDevice.shared
+        let isPad = UIDevice.current.userInterfaceIdiom == .pad
+        let original = device.orientation
+        if isPad { device.orientation = .landscapeLeft }
+        defer { if isPad { device.orientation = original } }
+
+        let app = try openPhoto()
+        let strip = app.scrollViews["Thumbnails"].firstMatch
+        let video = strip.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Frame6'")).firstMatch
+        XCTAssertTrue(video.waitForExistence(timeout: 4))
+        video.tap()
+        XCTAssertTrue(video.isSelected)
+        let side = strip.frame.height > strip.frame.width
+        let start = strip.coordinate(withNormalizedOffset: CGVector(dx: side ? 0.5 : 0.2, dy: side ? 0.32 : 0.5))
+        let end = start.withOffset(CGVector(dx: side ? 0 : 184, dy: side ? 240 : 0))
+        start.press(forDuration: 0.06, thenDragTo: end, withVelocity: 125, thenHoldForDuration: 0.35)
+        let canvas = app.buttons["PhotoCanvas"].firstMatch
+        XCTAssertTrue(canvas.waitForExistence(timeout: 3))
+        XCTAssertTrue(canvas.label.hasPrefix("Frame2"), canvas.label)
+        let selected = strip.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Frame2'")).firstMatch
+        XCTAssertTrue(selected.isSelected)
+        if side {
+            XCTAssertEqual(selected.frame.midY, canvas.frame.midY, accuracy: 1)
+        } else {
+            XCTAssertEqual(selected.frame.midX, strip.frame.midX, accuracy: 1)
+        }
+    }
+
+    @MainActor
     func testScrubbingPastVideoReachesNextPhoto() throws {
         let app = try openPhoto()
         let strip = app.scrollViews["Thumbnails"].firstMatch

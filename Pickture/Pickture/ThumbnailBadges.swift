@@ -18,6 +18,18 @@ struct ThumbnailBadges: View {
         curation.starRating > 0 || curation.pickFlag != .unflagged || curation.colorLabel != .none
     }
 
+    @ViewBuilder
+    private var colorMarker: some View {
+        if curation.colorLabel != .none {
+            ColorLabelIndicatorView(
+                label: curation.colorLabel,
+                diameter: compact ? 8 : 12,
+                strokeColor: .white,
+                strokeLineWidth: 1
+            )
+        }
+    }
+
     private var pairBadge: some View {
         Text(item.badgeText)
             .font(.caption2.bold())
@@ -46,6 +58,8 @@ struct ThumbnailBadges: View {
                     Text("RAW")
                 }
                 Spacer(minLength: 0)
+                // Leave the full bottom row for the flag and rating in small thumbnails.
+                if compact { colorMarker }
                 if syncState != .synced {
                     Image(systemName: SyncStateBadgeView.symbolName(for: syncState))
                         .foregroundStyle(syncState == .syncError ? .red : syncState == .loading ? .white : .orange)
@@ -67,22 +81,18 @@ struct ThumbnailBadges: View {
                                 HStack(spacing: 1) {
                                     Image(systemName: "star.fill")
                                     Text("\(curation.starRating.value)")
+                                        .monospacedDigit()
+                                        .fixedSize()
                                 }
                             }
                         }
+                        .imageScale(compact ? .small : .medium)
                         .padding(.horizontal, compact ? 2 : 5)
                         .padding(.vertical, compact ? 1 : 3)
-                        .background(.black.opacity(0.68), in: RoundedRectangle(cornerRadius: 5))
+                        .background(.black, in: RoundedRectangle(cornerRadius: compact ? 3 : 5))
                     }
                     Spacer(minLength: 0)
-                    if curation.colorLabel != .none {
-                        ColorLabelIndicatorView(
-                            label: curation.colorLabel,
-                            diameter: compact ? 8 : 12,
-                            strokeColor: .white,
-                            strokeLineWidth: 1
-                        )
-                    }
+                    if !compact { colorMarker }
                 }
             }
         }

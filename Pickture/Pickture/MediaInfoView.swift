@@ -44,10 +44,20 @@ struct MediaInfoView: View {
                     #endif
                     .accessibilityAddTraits(.isHeader)
                 Spacer()
-                Button("Done") { isPresented = false }
-                    .keyboardShortcut(.cancelAction)
-                    .font(.body.weight(.semibold))
-                    .frame(minWidth: 44, minHeight: 44)
+                Button {
+                    isPresented = false
+                } label: {
+                    Text("Done")
+                        #if os(iOS)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                        #endif
+                }
+                .keyboardShortcut(.cancelAction)
+                .font(.body.weight(.semibold))
+                #if os(macOS)
+                .frame(minWidth: 44, minHeight: 44)
+                #endif
             }
             .padding(.horizontal, 20)
             .padding(.top, 10)

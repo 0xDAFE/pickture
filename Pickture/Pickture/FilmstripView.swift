@@ -13,7 +13,9 @@ struct FilmstripView: View {
     let session: CullingSession
 
     #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var showsInfo = false
+    @ScaledMetric(relativeTo: .headline) private var preferredInfoWidth: CGFloat = 340
     #endif
     @ScaledMetric(relativeTo: .caption) private var bottomDockHeight: CGFloat = 138
     @ScaledMetric(relativeTo: .caption) private var rightDockWidth: CGFloat = 144
@@ -22,7 +24,9 @@ struct FilmstripView: View {
         VStack(spacing: 0) {
             FilmstripConflictBannerView(session: session)
             #if os(iOS)
-            FilmstripDrawer(session: session, showsInfo: $showsInfo)
+            GeometryReader { geometry in
+                touchWorkspace(size: geometry.size)
+            }
             #else
             let side = session.filmstripDockPosition == .right
             let layout = side ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
@@ -38,11 +42,36 @@ struct FilmstripView: View {
         }
         #if os(iOS)
         .focusedSceneValue(\.isMediaInfoPresented, $showsInfo)
-        .inspector(isPresented: $showsInfo) {
-            MediaInfoView(session: session, isPresented: $showsInfo)
-        }
         #endif
     }
+
+    #if os(iOS)
+    private func touchWorkspace(size: CGSize) -> some View {
+        // A native inspector can disappear on iPad rotation while its binding stays true.
+        // Leave room for the rating controls beside the Info column on wide layouts.
+        let panelWidth = min(440, max(340, preferredInfoWidth))
+        let regular = horizontalSizeClass == .regular
+        let inline = regular && size.width >= panelWidth + 440
+        let popover = Binding(
+            get: { showsInfo && !inline },
+            set: { if !inline { showsInfo = $0 } }
+        )
+
+        return HStack(spacing: 0) {
+            FilmstripDrawer(session: session, showsInfo: $showsInfo)
+            if inline && showsInfo {
+                MediaInfoView(session: session, isPresented: $showsInfo)
+                    .frame(width: panelWidth)
+                    .background(Color(uiColor: .systemGroupedBackground))
+            }
+        }
+        .popover(isPresented: popover, attachmentAnchor: .point(.bottomLeading)) {
+            MediaInfoView(session: session, isPresented: $showsInfo)
+                .frame(width: regular ? panelWidth : nil, height: regular ? min(600, size.height) : nil)
+                .presentationCompactAdaptation(.sheet)
+        }
+    }
+    #endif
 }
 
 private struct FilmstripConflictBannerView: View {
@@ -299,17 +328,27 @@ private struct FilmstripActiveMediaCanvas: View {
     let item: MediaItem
     let session: CullingSession
     let onShowInfo: () -> Void
+    @Environment(\.isFilmstripScrubbing) private var isScrubbing
+    @State private var scrubStartVideo: MediaItem?
 
     var body: some View {
-        if item.kind == .video {
-            FilmstripVideoCanvasView(
-                url: item.primaryFile.url, item: item, session: session,
-                onShowInfo: onShowInfo
-            )
-                .id(item.id)
-        } else {
-            FilmstripImageCanvasView(item: item, session: session, onShowInfo: onShowInfo)
-                .id(item.id)
+        // Removing a live VideoPlayer cancels the strip's drag just like inserting one.
+        // Keep its identity until scrolling settles, showing the current preview above it.
+        let displayed = isScrubbing ? scrubStartVideo ?? item : item
+        ZStack {
+            if displayed.kind == .video {
+                FilmstripVideoCanvasView(
+                    url: displayed.primaryFile.url, item: displayed, session: session,
+                    onShowInfo: onShowInfo
+                )
+                .id(displayed.id)
+            } else {
+                FilmstripImageCanvasView(item: item, session: session, onShowInfo: onShowInfo)
+                    .id(item.id)
+            }
+        }
+        .onChange(of: isScrubbing) { _, moving in
+            scrubStartVideo = moving && item.kind == .video ? item : nil
         }
     }
 }
@@ -1827,11 +1866,16 @@ struct FilmstripVideoCanvasView: View {
                 : .zero
 
             ZStack {
+                let preview = isScrubbing && session.selectedItemID != item.id ? session.selectedItem : nil
                 if let player {
                     VideoPlayer(player: player)
-                } else {
+                        .opacity(preview == nil ? 1 : 0)
+                        .allowsHitTesting(preview == nil)
+                        .accessibilityHidden(preview != nil)
+                }
+                if player == nil || preview != nil {
                     #if os(iOS)
-                    AdjacentPreview(item: item, session: session)
+                    AdjacentPreview(item: preview ?? item, session: session)
                     #else
                     ProgressView().tint(.white)
                     #endif
@@ -1856,10 +1900,11 @@ struct FilmstripVideoCanvasView: View {
                     onShowInfo: onShowInfo
                 )
             )
-            // A new VideoPlayer can interrupt a moving strip. Keep an existing
-            // player alive when a short drag leaves the same video selected.
             .onChange(of: isScrubbing, initial: true) { _, moving in
                 if !moving && player == nil { player = AVPlayer(url: url) }
+            }
+            .onChange(of: session.selectedItemID) { _, selected in
+                if isScrubbing && selected != item.id { player?.pause() }
             }
             .onChange(of: scenePhase) { _, newPhase in
                 if newPhase == .background {
