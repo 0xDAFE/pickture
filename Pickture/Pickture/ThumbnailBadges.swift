@@ -2,7 +2,6 @@ import SwiftUI
 
 /// Keep clean photos unobstructed. Only render the corners that have information.
 struct ThumbnailBadges: View {
-    @Environment(\.colorSchemeContrast) private var contrast
     let item: MediaItem
     let curation: CurationMetadata
     let syncState: SyncState
@@ -18,14 +17,11 @@ struct ThumbnailBadges: View {
 
     private var inset: CGFloat { compact ? 3 : 7 }
 
-    private var starHeight: CGFloat { compact ? 15 : 16 }
+    private var cornerHeight: CGFloat { compact ? 15 : 16 }
     private var symbolHeight: CGFloat { compact ? 7 : 9.5 }
     private var circleDiameter: CGFloat { compact ? 8 : 12 }
-    // The fabric occupies about five sevenths of flag.fill's height above the pole.
-    private var flagHeight: CGFloat { symbolHeight * 1.4 }
-
-    // Reserve the same space at each corner so differently shaped symbols share center lines.
-    private var cornerWidth: CGFloat { starHeight + 1 }
+    // Keep the top row aligned across different media types.
+    private var cornerWidth: CGFloat { cornerHeight + 1 }
 
     private var centerSyncBadge: Bool { compact && curation.colorLabel != .none }
 
@@ -38,7 +34,7 @@ struct ThumbnailBadges: View {
                 strokeColor: .white,
                 strokeLineWidth: 1
             )
-            .frame(width: cornerWidth, height: starHeight)
+            .frame(width: cornerWidth, height: cornerHeight)
         }
     }
 
@@ -51,29 +47,13 @@ struct ThumbnailBadges: View {
             .background(.black.opacity(0.42), in: RoundedRectangle(cornerRadius: 4))
     }
 
-    private func cornerSymbol(_ name: String, height: CGFloat) -> some View {
+    private func cornerSymbol(_ name: String) -> some View {
         Image(systemName: name)
             .resizable()
             .fontWeight(.regular)
             .scaledToFit()
-            .frame(width: cornerWidth, height: height)
-            .frame(height: starHeight)
-    }
-
-    private var ratingStar: some View {
-        Image(systemName: "star.fill")
-            .resizable()
-            .fontWeight(.black)
-            .scaledToFit()
-            .frame(width: cornerWidth, height: starHeight)
-            .overlay {
-                Text("\(curation.starRating.value)")
-                    .font(.system(size: compact ? 7.5 : 8, weight: .bold, design: .rounded))
-                    .offset(y: 0.5)
-                    .blendMode(.destinationOut)
-            }
-            // Punch through the star only, leaving the underlying photo and fade intact.
-            .compositingGroup()
+            .frame(width: cornerWidth, height: symbolHeight)
+            .frame(height: cornerHeight)
     }
 
     private var syncBadge: some View {
@@ -86,30 +66,15 @@ struct ThumbnailBadges: View {
             .background(.black.opacity(0.58), in: Circle())
     }
 
-    private func cornerFade(center: UnitPoint) -> some View {
-        EllipticalGradient(
-            stops: [
-                .init(color: .black, location: 0),
-                .init(color: .black.opacity(0.8), location: 0.25),
-                .init(color: .black.opacity(0.36), location: 0.52),
-                .init(color: .black.opacity(0.08), location: 0.8),
-                .init(color: .clear, location: 1)
-            ],
-            center: center, endRadiusFraction: 1
-        )
-        .opacity(contrast == .increased ? 0.75 : 0.38)
-        .frame(width: compact ? 30 : 60, height: compact ? 28 : 40)
-    }
-
     var body: some View {
-        VStack(spacing: 0) {
+        VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 0) {
                 if item.kind == .video {
-                    cornerSymbol("video.fill", height: symbolHeight)
+                    cornerSymbol("video.fill")
                 } else if item.isMediaPair {
                     #if os(iOS)
                     if compact {
-                        cornerSymbol("square.on.square", height: symbolHeight)
+                        cornerSymbol("square.on.square")
                     } else {
                         pairBadge
                     }
@@ -127,34 +92,14 @@ struct ThumbnailBadges: View {
                         }
                     }
                 if !centerSyncBadge && syncState != .synced {
-                    syncBadge.frame(width: cornerWidth, height: starHeight)
+                    syncBadge.frame(width: cornerWidth, height: cornerHeight)
                 }
                 colorMarker
             }
             Spacer(minLength: 0)
-            HStack(spacing: 0) {
-                if curation.pickFlag == .picked {
-                    cornerSymbol("flag.fill", height: flagHeight)
-                } else if curation.pickFlag == .rejected {
-                    cornerSymbol("xmark.circle.fill", height: circleDiameter)
-                }
-                Spacer(minLength: 0)
-                if curation.starRating > 0 {
-                    ratingStar
-                }
-            }
+            ThumbnailStatusPill(curation: curation, compact: compact)
         }
         .padding(inset)
-        .background(alignment: .bottomLeading) {
-            if curation.pickFlag != .unflagged {
-                cornerFade(center: .bottomLeading)
-            }
-        }
-        .background(alignment: .bottomTrailing) {
-            if curation.starRating > 0 {
-                cornerFade(center: .bottomTrailing)
-            }
-        }
         .font(compact ? .caption2.bold() : .caption.bold())
         .dynamicTypeSize(...DynamicTypeSize.large)
         .foregroundStyle(.white)
@@ -165,6 +110,56 @@ struct ThumbnailBadges: View {
         .clipped()
         .allowsHitTesting(false)
         .accessibilityHidden(true)
+    }
+}
+
+/// A read-only status label. The parent thumbnail exposes the same values to VoiceOver.
+private struct ThumbnailStatusPill: View {
+    let curation: CurationMetadata
+    let compact: Bool
+
+    private var height: CGFloat { compact ? 16 : 20 }
+    private var symbolSize: CGFloat { compact ? 8 : 11 }
+
+    private func symbol(_ name: String) -> some View {
+        Image(systemName: name)
+            .resizable()
+            .scaledToFit()
+            .frame(width: symbolSize, height: symbolSize)
+    }
+
+    var body: some View {
+        let hasDecision = curation.pickFlag != .unflagged
+        let hasRating = curation.starRating > 0
+        if hasDecision || hasRating {
+            HStack(spacing: compact ? 2 : 4) {
+                if hasDecision {
+                    symbol(curation.pickFlag == .picked ? "flag.fill" : "xmark.circle.fill")
+                }
+                if hasDecision && hasRating {
+                    Rectangle()
+                        .fill(.white.opacity(0.45))
+                        .frame(width: 1, height: compact ? 8 : 11)
+                }
+                if hasRating {
+                    HStack(spacing: 1) {
+                        Text("\(curation.starRating.value)")
+                            .font(.system(compact ? .caption2 : .footnote, design: .rounded, weight: .bold))
+                            .monospacedDigit()
+                            .fixedSize()
+                        symbol("star.fill")
+                    }
+                }
+            }
+            .fontWeight(.semibold)
+            .padding(.horizontal, hasRating ? (compact ? 3 : 6) : 0)
+            .frame(minWidth: height, minHeight: height)
+            .background(.black, in: Capsule())
+            .overlay {
+                Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 0.5)
+            }
+            .compositingGroup()
+        }
     }
 }
 
