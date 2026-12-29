@@ -18,9 +18,13 @@ struct ThumbnailBadges: View {
 
     private var inset: CGFloat { compact ? 3 : 7 }
 
-    private var hasRatingOrFlag: Bool {
-        curation.starRating > 0 || curation.pickFlag != .unflagged
-    }
+    private var starHeight: CGFloat { compact ? 15 : 16 }
+    private var symbolHeight: CGFloat { compact ? 7 : 9.5 }
+
+    // Reserve the same space at each corner so differently shaped symbols share center lines.
+    private var cornerWidth: CGFloat { starHeight + 1 }
+
+    private var centerSyncBadge: Bool { compact && curation.colorLabel != .none }
 
     @ViewBuilder
     private var colorMarker: some View {
@@ -31,6 +35,7 @@ struct ThumbnailBadges: View {
                 strokeColor: .white,
                 strokeLineWidth: 1
             )
+            .frame(width: cornerWidth, height: starHeight)
         }
     }
 
@@ -43,67 +48,65 @@ struct ThumbnailBadges: View {
             .background(.black.opacity(0.42), in: RoundedRectangle(cornerRadius: 4))
     }
 
-    private func ratingIcon(_ name: String, weight: Font.Weight = .regular) -> some View {
-        let height: CGFloat = compact ? 15 : 18
-        return Image(systemName: name)
+    private func cornerSymbol(_ name: String) -> some View {
+        Image(systemName: name)
             .resizable()
-            .fontWeight(weight)
+            .fontWeight(.regular)
             .scaledToFit()
-            .frame(height: height)
-            .fixedSize(horizontal: true, vertical: false)
+            .frame(width: cornerWidth, height: symbolHeight)
+            .frame(height: starHeight)
     }
 
     private var ratingStar: some View {
-        // The white star keeps the digit legible even against a white photo.
-        ratingIcon("star.fill", weight: .black)
+        Image(systemName: "star.fill")
+            .resizable()
+            .fontWeight(.black)
+            .scaledToFit()
+            .frame(width: cornerWidth, height: starHeight)
             .overlay {
                 Text("\(curation.starRating.value)")
-                    .font(.system(size: compact ? 7.5 : 8.5, weight: .bold, design: .rounded))
-                    .foregroundStyle(.black)
+                    .font(.system(size: compact ? 7.5 : 8, weight: .bold, design: .rounded))
                     .offset(y: 0.5)
+                    .blendMode(.destinationOut)
             }
+            // Punch through the star only, leaving the underlying photo and fade intact.
             .compositingGroup()
     }
 
-    private var ratingBadge: some View {
-        HStack(spacing: compact ? 2 : 4) {
-            if curation.pickFlag == .picked {
-                ratingIcon("flag.fill")
-            } else if curation.pickFlag == .rejected {
-                ratingIcon("xmark.circle.fill")
-            }
-            if curation.starRating > 0 {
-                ratingStar
-            }
-        }
-        .padding([.leading, .bottom], inset)
-        .background(alignment: .bottomLeading) {
-            // Let the falloff follow the width of the symbols, including a two-part rating.
-            EllipticalGradient(
-                stops: [
-                    .init(color: .black, location: 0),
-                    .init(color: .black.opacity(0.8), location: 0.25),
-                    .init(color: .black.opacity(0.36), location: 0.52),
-                    .init(color: .black.opacity(0.08), location: 0.8),
-                    .init(color: .clear, location: 1)
-                ],
-                center: .bottomLeading, endRadiusFraction: 1
-            )
-            .opacity(contrast == .increased ? 0.75 : 0.38)
-            .frame(height: compact ? 28 : 40)
-            .padding(.trailing, compact ? -22 : -40)
-        }
+    private var syncBadge: some View {
+        Image(systemName: SyncStateBadgeView.symbolName(for: syncState))
+            .resizable()
+            .scaledToFit()
+            .frame(width: compact ? 8 : 12, height: compact ? 8 : 12)
+            .foregroundStyle(syncState == .syncError ? .red : syncState == .loading ? .white : .orange)
+            .padding(compact ? 1 : 2)
+            .background(.black.opacity(0.58), in: Circle())
+    }
+
+    private func cornerFade(center: UnitPoint) -> some View {
+        EllipticalGradient(
+            stops: [
+                .init(color: .black, location: 0),
+                .init(color: .black.opacity(0.8), location: 0.25),
+                .init(color: .black.opacity(0.36), location: 0.52),
+                .init(color: .black.opacity(0.08), location: 0.8),
+                .init(color: .clear, location: 1)
+            ],
+            center: center, endRadiusFraction: 1
+        )
+        .opacity(contrast == .increased ? 0.75 : 0.38)
+        .frame(width: compact ? 30 : 60, height: compact ? 28 : 40)
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: compact ? 1 : 2) {
+            HStack(spacing: 0) {
                 if item.kind == .video {
-                    Image(systemName: "video.fill")
+                    cornerSymbol("video.fill")
                 } else if item.isMediaPair {
                     #if os(iOS)
                     if compact {
-                        Image(systemName: "square.on.square")
+                        cornerSymbol("square.on.square")
                     } else {
                         pairBadge
                     }
@@ -114,28 +117,39 @@ struct ThumbnailBadges: View {
                     Text("RAW")
                 }
                 Spacer(minLength: 0)
-                // Leave the full bottom row for the flag and rating in small thumbnails.
-                if compact { colorMarker }
-                if syncState != .synced {
-                    Image(systemName: SyncStateBadgeView.symbolName(for: syncState))
-                        .foregroundStyle(syncState == .syncError ? .red : syncState == .loading ? .white : .orange)
-                        .padding(compact ? 1 : 2)
-                        .background(.black.opacity(0.58), in: Circle())
+                    .overlay {
+                        // Keep both corners anchored even on a 43-point thumbnail.
+                        if centerSyncBadge && syncState != .synced {
+                            syncBadge
+                        }
+                    }
+                if !centerSyncBadge && syncState != .synced {
+                    syncBadge.frame(width: cornerWidth, height: starHeight)
+                }
+                colorMarker
+            }
+            Spacer(minLength: 0)
+            HStack(spacing: 0) {
+                if curation.pickFlag == .picked {
+                    cornerSymbol("flag.fill")
+                } else if curation.pickFlag == .rejected {
+                    cornerSymbol("xmark.circle.fill")
+                }
+                Spacer(minLength: 0)
+                if curation.starRating > 0 {
+                    ratingStar
                 }
             }
-            .imageScale(compact ? .small : .medium)
-            .padding([.horizontal, .top], inset)
-            Spacer(minLength: 0)
-            if hasRatingOrFlag || (!compact && curation.colorLabel != .none) {
-                HStack(spacing: 0) {
-                    if hasRatingOrFlag {
-                        ratingBadge
-                    }
-                    Spacer(minLength: 0)
-                    if !compact {
-                        colorMarker.padding([.trailing, .bottom], inset)
-                    }
-                }
+        }
+        .padding(inset)
+        .background(alignment: .bottomLeading) {
+            if curation.pickFlag != .unflagged {
+                cornerFade(center: .bottomLeading)
+            }
+        }
+        .background(alignment: .bottomTrailing) {
+            if curation.starRating > 0 {
+                cornerFade(center: .bottomTrailing)
             }
         }
         .font(compact ? .caption2.bold() : .caption.bold())
@@ -144,6 +158,7 @@ struct ThumbnailBadges: View {
         .lineLimit(1)
         .minimumScaleFactor(0.65)
         .shadow(color: .black.opacity(0.45), radius: 1, y: 0.5)
+        .environment(\.layoutDirection, .leftToRight)
         .clipped()
         .allowsHitTesting(false)
         .accessibilityHidden(true)
