@@ -20,6 +20,9 @@ struct ThumbnailBadges: View {
 
     private var starHeight: CGFloat { compact ? 15 : 16 }
     private var symbolHeight: CGFloat { compact ? 7 : 9.5 }
+    private var circleDiameter: CGFloat { compact ? 8 : 12 }
+    // The fabric occupies about five sevenths of flag.fill's height above the pole.
+    private var flagHeight: CGFloat { symbolHeight * 1.4 }
 
     // Reserve the same space at each corner so differently shaped symbols share center lines.
     private var cornerWidth: CGFloat { starHeight + 1 }
@@ -31,7 +34,7 @@ struct ThumbnailBadges: View {
         if curation.colorLabel != .none {
             ColorLabelIndicatorView(
                 label: curation.colorLabel,
-                diameter: compact ? 8 : 12,
+                diameter: circleDiameter,
                 strokeColor: .white,
                 strokeLineWidth: 1
             )
@@ -48,12 +51,12 @@ struct ThumbnailBadges: View {
             .background(.black.opacity(0.42), in: RoundedRectangle(cornerRadius: 4))
     }
 
-    private func cornerSymbol(_ name: String) -> some View {
+    private func cornerSymbol(_ name: String, height: CGFloat) -> some View {
         Image(systemName: name)
             .resizable()
             .fontWeight(.regular)
             .scaledToFit()
-            .frame(width: cornerWidth, height: symbolHeight)
+            .frame(width: cornerWidth, height: height)
             .frame(height: starHeight)
     }
 
@@ -102,11 +105,11 @@ struct ThumbnailBadges: View {
         VStack(spacing: 0) {
             HStack(spacing: 0) {
                 if item.kind == .video {
-                    cornerSymbol("video.fill")
+                    cornerSymbol("video.fill", height: symbolHeight)
                 } else if item.isMediaPair {
                     #if os(iOS)
                     if compact {
-                        cornerSymbol("square.on.square")
+                        cornerSymbol("square.on.square", height: symbolHeight)
                     } else {
                         pairBadge
                     }
@@ -131,9 +134,9 @@ struct ThumbnailBadges: View {
             Spacer(minLength: 0)
             HStack(spacing: 0) {
                 if curation.pickFlag == .picked {
-                    cornerSymbol("flag.fill")
+                    cornerSymbol("flag.fill", height: flagHeight)
                 } else if curation.pickFlag == .rejected {
-                    cornerSymbol("xmark.circle.fill")
+                    cornerSymbol("xmark.circle.fill", height: circleDiameter)
                 }
                 Spacer(minLength: 0)
                 if curation.starRating > 0 {
