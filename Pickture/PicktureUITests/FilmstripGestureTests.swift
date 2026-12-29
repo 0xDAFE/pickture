@@ -122,6 +122,32 @@ final class FilmstripGestureTests: XCTestCase {
     }
 
     @MainActor
+    func testFilmstripTapsFollowTheExpandedSelectionGap() throws {
+        let app = try openPhoto()
+        let strip = app.scrollViews["Thumbnails"].firstMatch
+        let third = strip.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Frame3'")).firstMatch
+        let fourth = strip.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Frame4'")).firstMatch
+        let fifth = strip.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Frame5'")).firstMatch
+        XCTAssertTrue(fourth.waitForExistence(timeout: 4))
+        let side = strip.frame.height > strip.frame.width
+        let axis: KeyPath<CGRect, CGFloat> = side ? \.midY : \.midX
+        let selected = third.frame[keyPath: axis]
+        let neighbor = fourth.frame[keyPath: axis]
+        let next = fifth.frame[keyPath: axis]
+        XCTAssertGreaterThan(abs(neighbor - selected), abs(next - neighbor))
+
+        // These edges lie beyond the original scroll slots when the strip opens up.
+        let edge: CGFloat = neighbor > selected ? 0.88 : 0.12
+        let trailing = CGVector(dx: side ? 0.5 : edge, dy: side ? edge : 0.5)
+        let leading = CGVector(dx: 1 - trailing.dx, dy: 1 - trailing.dy)
+        fourth.coordinate(withNormalizedOffset: trailing).tap()
+        XCTAssertTrue(fourth.isSelected)
+        third.coordinate(withNormalizedOffset: leading).tap()
+        XCTAssertTrue(third.isSelected)
+        XCTAssertTrue(app.buttons["PhotoCanvas"].firstMatch.label.hasPrefix("Frame3"))
+    }
+
+    @MainActor
     func testScrubbingFromLoadedVideoContinuesPastFirstNeighbor() throws {
         let device = XCUIDevice.shared
         let isPad = UIDevice.current.userInterfaceIdiom == .pad

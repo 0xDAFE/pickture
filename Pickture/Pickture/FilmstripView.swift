@@ -783,9 +783,25 @@ struct FilmstripThumbnailCellContainerView: View {
     let session: CullingSession
     let dockPosition: FilmstripDockPosition
 
+    #if os(iOS)
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private func displacement(from selectedID: MediaItem.ID?, by distance: CGFloat) -> CGSize {
+        let sequence = session.cullingSequence
+        guard let selectedID, let selected = sequence.index(for: selectedID),
+              let index = sequence.index(for: item.id) else { return .zero }
+        let offset = CGFloat((index - selected).signum()) * distance
+        return dockPosition == .bottom ? CGSize(width: offset, height: 0) : CGSize(width: 0, height: offset)
+    }
+    #endif
+
     var body: some View {
         // Opening Filmstrip directly can show the first item without an explicit selection.
         let selectedID = session.selectedItem?.id
+        #if os(iOS)
+        let layout = FilmstripThumbnailLayout(position: dockPosition)
+        let offset = displacement(from: selectedID, by: layout.neighborOffset)
+        #endif
         FilmstripThumbnailCell(
             item: item,
             curation: session.curationMetadata(for: item),
@@ -813,6 +829,13 @@ struct FilmstripThumbnailCellContainerView: View {
             }
         )
         .equatable()
+        #if os(iOS)
+        .offset(offset)
+        .frame(width: layout.slot.width, height: layout.slot.height)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: offset)
+        #else
+        .padding(dockPosition == .bottom ? .horizontal : .vertical, selectedID == item.id ? 5 : 0)
+        #endif
     }
 }
 
@@ -1989,11 +2012,15 @@ struct FilmstripThumbnailCell: View, Equatable {
             onSelect?()
         }) {
             #if os(iOS)
-            thumbnail(size: FilmstripThumbnail.scrubberSize(for: dockPosition))
+            let layout = FilmstripThumbnailLayout(position: dockPosition)
+            thumbnail(size: layout.imageSize(selected: isSelected))
+                .frame(minWidth: layout.slot.width, minHeight: layout.slot.height)
+                .contentShape(Rectangle())
             #else
             let size = thumbnailSize
             VStack(spacing: 4) {
                 thumbnail(size: size)
+                    .scaleEffect(isSelected ? 1 : 0.94)
                 Text(item.baseName)
                     .font(.caption.weight(isSelected ? .bold : .regular))
                     .lineLimit(1)
@@ -2059,8 +2086,7 @@ struct FilmstripThumbnailCell: View, Equatable {
     @ViewBuilder
     private func thumbnail(size: CGSize) -> some View {
         FilmstripThumbnail(
-            item: item, curation: curation, syncState: syncState, isSelected: isSelected,
-            position: dockPosition, image: displayedImage, size: size
+            item: item, curation: curation, syncState: syncState, image: displayedImage, size: size
         )
     }
 }

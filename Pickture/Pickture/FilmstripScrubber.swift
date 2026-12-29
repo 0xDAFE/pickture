@@ -9,7 +9,6 @@ struct FilmstripScrubber: View {
     #if os(iOS)
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.layoutDirection) private var layoutDirection
-    private let spacing: CGFloat = 2
     @GestureState private var dragTranslation: CGSize = .zero
     @Binding var isScrubbing: Bool
     #else
@@ -18,18 +17,31 @@ struct FilmstripScrubber: View {
 
     private var horizontal: Bool { position == .bottom }
 
+    #if os(iOS)
+    // The first and last targets can both sit at center. Start at the same
+    // fraction of the scroll range as the opened photo, including in RTL.
+    private var startingAnchor: UnitPoint {
+        let sequence = session.cullingSequence
+        guard let id = session.selectedItem?.id, let index = sequence.index(for: id),
+              sequence.items.count > 1 else { return .topLeading }
+        let fraction = CGFloat(index) / CGFloat(sequence.items.count - 1)
+        return horizontal ? UnitPoint(x: fraction, y: 0.5) : UnitPoint(x: 0.5, y: fraction)
+    }
+    #endif
+
     var body: some View {
         GeometryReader { geometry in
             let length = horizontal ? geometry.size.width : geometry.size.height
             #if os(iOS)
-            let size = FilmstripThumbnail.scrubberSize(for: position)
+            let slot = FilmstripThumbnailLayout(position: position).slot
+            let interval = horizontal ? slot.width : slot.height
             // Pad the stack itself. Changing the scroll view's safe area during
             // rotation makes it compensate again for the new navigation bar.
-            let inset = max(0, (length - (horizontal ? size.width : size.height)) / 2)
+            let inset = max(0, (length - interval) / 2)
             #endif
             ScrollView(horizontal ? .horizontal : .vertical) {
                 #if os(iOS)
-                FilmstripThumbnails(session: session, position: position, spacing: spacing)
+                FilmstripThumbnails(session: session, position: position, spacing: 0)
                     .padding(horizontal ? .horizontal : .vertical, inset)
                 #else
                 FilmstripThumbnails(session: session, position: position, spacing: 8)
@@ -39,8 +51,9 @@ struct FilmstripScrubber: View {
             }
             .scrollPosition(id: $centerID, anchor: .center)
             #if os(iOS)
+            .defaultScrollAnchor(startingAnchor)
             .scrollTargetBehavior(AlignThumbnails(
-                interval: (horizontal ? size.width : size.height) + spacing,
+                interval: interval,
                 translation: horizontal ? dragTranslation.width * (layoutDirection == .rightToLeft ? -1 : 1)
                     : dragTranslation.height
             ))
@@ -75,6 +88,29 @@ struct FilmstripScrubber: View {
 }
 
 #if os(iOS)
+/// The scroll targets keep a constant pitch, even as the selected image expands.
+/// Move the buttons on either side together so only the two adjacent gaps grow.
+struct FilmstripThumbnailLayout {
+    let position: FilmstripDockPosition
+
+    private let gap: CGFloat = 3
+    private let selectionGap: CGFloat = 13
+    private let expansion: CGFloat = 10
+
+    var slot: CGSize {
+        position == .bottom ? CGSize(width: 46, height: 44) : CGSize(width: 72, height: 60)
+    }
+
+    var neighborOffset: CGFloat { selectionGap - gap + expansion / 2 }
+
+    func imageSize(selected: Bool) -> CGSize {
+        let extra = selected ? expansion : 0
+        return position == .bottom
+            ? CGSize(width: slot.width - gap + extra, height: selected ? slot.height : 36)
+            : CGSize(width: selected ? slot.width : 60, height: slot.height - gap + extra)
+    }
+}
+
 private struct AlignThumbnails: ScrollTargetBehavior {
     let interval: CGFloat
     let translation: CGFloat
