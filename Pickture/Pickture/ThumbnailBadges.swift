@@ -43,15 +43,22 @@ struct ThumbnailBadges: View {
             .background(.black.opacity(0.42), in: RoundedRectangle(cornerRadius: 4))
     }
 
+    private func ratingIcon(_ name: String, weight: Font.Weight = .regular) -> some View {
+        let height: CGFloat = compact ? 15 : 18
+        return Image(systemName: name)
+            .resizable()
+            .fontWeight(weight)
+            .scaledToFit()
+            .frame(height: height)
+            .fixedSize(horizontal: true, vertical: false)
+    }
+
     private var ratingStar: some View {
         // The white star keeps the digit legible even against a white photo.
-        Image(systemName: "star.fill")
-            .resizable()
-            .scaledToFit()
-            .frame(width: compact ? 17 : 20, height: compact ? 16 : 19)
+        ratingIcon("star.fill", weight: .black)
             .overlay {
                 Text("\(curation.starRating.value)")
-                    .font(.system(size: compact ? 9 : 10, weight: .heavy, design: .rounded))
+                    .font(.system(size: compact ? 7.5 : 8.5, weight: .bold, design: .rounded))
                     .foregroundStyle(.black)
                     .offset(y: 0.5)
             }
@@ -61,15 +68,14 @@ struct ThumbnailBadges: View {
     private var ratingBadge: some View {
         HStack(spacing: compact ? 2 : 4) {
             if curation.pickFlag == .picked {
-                Image(systemName: "flag.fill")
+                ratingIcon("flag.fill")
             } else if curation.pickFlag == .rejected {
-                Image(systemName: "xmark.circle.fill")
+                ratingIcon("xmark.circle.fill")
             }
             if curation.starRating > 0 {
                 ratingStar
             }
         }
-        .imageScale(compact ? .medium : .large)
         .padding([.leading, .bottom], inset)
         .background(alignment: .bottomLeading) {
             // Let the falloff follow the width of the symbols, including a two-part rating.
