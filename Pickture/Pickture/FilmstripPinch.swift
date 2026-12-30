@@ -44,6 +44,21 @@ nonisolated struct FilmstripZoom: Equatable {
         CullingLayoutCalculator.clampPanOffset(pan, containerSize: containerSize, imageSize: imageSize, scale: scale)
     }
 
+    /// Resist dragging past an image edge without changing the saved Zoom Lock anchor.
+    func interactivePan(_ pan: CGSize, at scale: CGFloat, reduceMotion: Bool) -> CGSize {
+        let edge = clampedPan(pan, at: scale)
+        guard !reduceMotion, scale > 1 else { return edge }
+        func resisted(_ excess: CGFloat, length: CGFloat) -> CGFloat {
+            let limit = min(48, length * 0.12)
+            guard limit > 0 else { return 0 }
+            return excess * limit / (2 * limit + abs(excess))
+        }
+        return CGSize(
+            width: edge.width + resisted(pan.width - edge.width, length: containerSize.width),
+            height: edge.height + resisted(pan.height - edge.height, length: containerSize.height)
+        )
+    }
+
     func percent(at scale: CGFloat) -> Int {
         Int((100 * scale / nativeScale).rounded())
     }

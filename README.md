@@ -34,6 +34,26 @@ I don't need to make any image adjustments / editing with this app, the focus is
   - Filmstrip view with one main picture and other pictures in a filmstrip at the bottom or right side of the screen (configurable)
     - On touch devices, touching in the left or right border area of the screen allows the user to navigate to the previous / next image
 
+### Browsing on iPhone and iPad
+
+The folder sidebar follows [ADR 0004](docs/adr/0004-adaptive-split-view-navigation-and-compact-workspace-hierarchy.md). On iPhone and iPad, tapping a thumbnail and using Back replaces the Grid and Filmstrip switcher described there. Back returns to the current item in the Grid. On compact screens, Back from the Grid opens the folder list.
+
+| View | Gesture | Result |
+| --- | --- | --- |
+| Grid | Pinch in or out | Show more or fewer thumbnails. |
+| Grid | Tap a thumbnail | Open the photo or video in Filmstrip. |
+| Grid | Touch and hold a thumbnail | Select, rate, flag, or label the item. |
+| Photo | Tap the center | Hide or show the controls. |
+| Photo | Double-tap or pinch | Zoom around a detail. Drag to pan while zoomed in. |
+| Filmstrip | Swipe horizontally at fit | Navigate between items, or apply the configured action if Swipe Culling is on. |
+| Filmstrip | Swipe up at fit | Show file and camera information. |
+| Filmstrip | Swipe down or pinch inward at fit | Return to the grid with the current item selected. |
+| Filmstrip | Drag along the thumbnails | Scrub through the current results. |
+
+Choose **More → View Options → Grid with Ratings** to see filenames and rating controls under the thumbnails. The **All**, **Picked**, and **Rejected** shortcuts change only the flag filter. Use **Reset** to clear all criteria.
+
+With a keyboard, press **G** for the Grid, **E** for Filmstrip, **⌘F** for filename search, or **⌘I** to toggle Info in Filmstrip.
+
 ## Platforms
 - This app supports iOS, iPad OS and MacOS
 

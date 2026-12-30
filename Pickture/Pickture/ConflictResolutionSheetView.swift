@@ -734,8 +734,10 @@ private struct ConflictAllResolvedView: View {
         } description: {
             Text("All sidecars on disk have been synchronized with your curation decisions.")
         } actions: {
+            #if os(iOS)
             Button("Done", action: onDone)
                 .buttonStyle(.borderedProminent)
+            #endif
         }
         .padding()
     }

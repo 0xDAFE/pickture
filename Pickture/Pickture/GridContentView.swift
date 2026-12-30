@@ -17,6 +17,12 @@ struct GridContentView: View {
     var body: some View {
         VStack(spacing: 0) {
             GridConflictBannerView(session: session)
+            #if os(iOS)
+            LibraryGrid(
+                session: session,
+                customColumns: usesCustomGridColumns ? gridColumns : nil
+            )
+            #else
             GridStatusSummaryBarView(session: session)
             Divider()
             GridItemsScrollView(
@@ -24,6 +30,7 @@ struct GridContentView: View {
                 gridColumns: gridColumns,
                 usesCustomGridColumns: usesCustomGridColumns
             )
+            #endif
         }
     }
 }
@@ -186,11 +193,7 @@ private struct GridItemsScrollView: View {
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVGrid(columns: effectiveGridColumns, spacing: gridPaddingAndSpacing) {
-                    ForEach(session.visibleItems) { item in
-                        GridCellContainerView(item: item, session: session)
-                    }
-                }
+                MediaGrid(session: session, columns: effectiveGridColumns, spacing: gridPaddingAndSpacing)
                 .padding(horizontalSizeClass == .compact ? 12 : 16)
             }
             .modifier(GridScrollActivityModifier(onScrollActivity: {
@@ -203,9 +206,38 @@ private struct GridItemsScrollView: View {
     }
 }
 
-private struct GridCellContainerView: View {
+struct MediaGrid: View {
+    let session: CullingSession
+    let columns: [GridItem]
+    let spacing: CGFloat
+    var style: LibraryGridStyle = .details
+    var pinchLocation: CGPoint?
+    var onPinchTarget: ((MediaItem.ID) -> Void)?
+
+    var body: some View {
+        LazyVGrid(columns: columns, spacing: spacing) {
+            ForEach(session.visibleItems) { item in
+                GridCellContainerView(item: item, session: session, style: style)
+                    .background {
+                        if let pinchLocation {
+                            Color.clear.onGeometryChange(for: Bool.self) { tile in
+                                tile.frame(in: .scrollView)
+                                    .insetBy(dx: -spacing / 2, dy: -spacing / 2)
+                                    .contains(pinchLocation)
+                            } action: { containsPoint in
+                                if containsPoint { onPinchTarget?(item.id) }
+                            }
+                        }
+                    }
+            }
+        }
+    }
+}
+
+struct GridCellContainerView: View {
     let item: MediaItem
     let session: CullingSession
+    var style: LibraryGridStyle = .details
 
     @State private var curationFeedbackCounter = 0
 
@@ -215,6 +247,7 @@ private struct GridCellContainerView: View {
             curation: session.curationMetadata(for: item),
             syncState: session.syncState(for: item),
             isSelected: session.selectedItemID == item.id,
+            style: style,
             isRecursiveMode: session.subfolderMode == .recursive,
             previewSource: session.previewSource,
             cacheGeneration: session.cacheGeneration,
@@ -228,6 +261,7 @@ private struct GridCellContainerView: View {
                 session.selectedItemID = item.id
             },
             onDoubleClick: {
+                session.isSearchFieldFocused = false
                 session.selectedItemID = item.id
                 session.setViewMode(.filmstrip)
             },
@@ -257,15 +291,16 @@ private struct GridCellContainerView: View {
     }
 }
 
-private struct GridScrollSyncView: View {
+struct GridScrollSyncView: View {
     let session: CullingSession
     let proxy: ScrollViewProxy
     let reduceMotion: Bool
+    var hasScrollPosition = false
 
     var body: some View {
         Color.clear
             .onChange(of: session.selectedItemID) { _, newID in
-                if let newID, session.viewMode == .grid {
+                if let newID, session.cullingSequence.index(for: newID) != nil {
                     scrollToItem(newID, using: proxy)
                 }
             }
@@ -275,14 +310,14 @@ private struct GridScrollSyncView: View {
                 }
             }
             .onAppear {
-                if let currentID = session.selectedItemID {
+                if !hasScrollPosition, let currentID = session.selectedItemID {
                     proxy.scrollTo(currentID, anchor: .center)
                 }
             }
     }
 
     private func scrollToItem(_ id: String, anchor: UnitPoint? = nil, using proxy: ScrollViewProxy) {
-        if reduceMotion {
+        if reduceMotion || session.viewMode == .filmstrip {
             proxy.scrollTo(id, anchor: anchor)
         } else {
             withAnimation(.easeInOut(duration: 0.15)) {
@@ -292,7 +327,7 @@ private struct GridScrollSyncView: View {
     }
 }
 
-private struct GridScrollActivityModifier: ViewModifier {
+struct GridScrollActivityModifier: ViewModifier {
     let onScrollActivity: () -> Void
 
     func body(content: Content) -> some View {

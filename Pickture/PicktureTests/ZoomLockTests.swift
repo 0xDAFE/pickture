@@ -6,6 +6,22 @@ import Testing
 @MainActor
 struct ZoomLockTests {
 
+    @Test("Dragging past a zoomed edge is bounded and preserves the settled crop")
+    func zoomedEdgeResistance() {
+        let canvas = CGSize(width: 400, height: 600)
+        let zoom = FilmstripZoom(imageSize: canvas, containerSize: canvas, displayScale: 1)
+        let inside = CGSize(width: 180, height: -280)
+        #expect(zoom.interactivePan(inside, at: 2, reduceMotion: false) == inside)
+        let outside = CGSize(width: 800, height: -900)
+        let resisted = zoom.interactivePan(outside, at: 2, reduceMotion: false)
+        #expect(resisted.width > 200 && resisted.width < 248)
+        #expect(resisted.height < -300 && resisted.height > -348)
+        let edge = CGSize(width: 200, height: -300)
+        #expect(zoom.clampedPan(resisted, at: 2) == edge)
+        #expect(zoom.interactivePan(outside, at: 2, reduceMotion: true) == edge)
+        #expect(zoom.interactivePan(outside, at: 1, reduceMotion: false) == .zero)
+    }
+
     @Test("Retina zoom uses fitted physical pixels and preserves framing as resolution increases")
     func nativeZoom() {
         let canvas = CGSize(width: 800, height: 800)

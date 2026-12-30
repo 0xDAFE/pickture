@@ -12,7 +12,7 @@ import UniformTypeIdentifiers
 
 struct ContentView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @State private var showFilmstripFilters = false
+    @State private var libraryWidth: CGFloat = 0
     @Bindable var session: CullingSession
     let openFolderRequestID: Int
     let closeFolderRequestID: Int
@@ -20,13 +20,16 @@ struct ContentView: View {
     /// always launches anchored to the sidebar (.sidebar) per ADR 0004.
     @State private var preferredCompactColumn: NavigationSplitViewColumn = .sidebar
     @State private var columnVisibility: NavigationSplitViewVisibility = .detailOnly
+    #if os(iOS)
+    @State private var visibilityBeforeFocus: NavigationSplitViewVisibility?
+    #endif
     @State private var isFolderImporterPresented = false
     @State private var isRatingToolsPresented = false
     @State private var isSettingsPresented = false
     @State private var isCloseConfirmationPresented = false
     @State private var pendingWritesCountForClose = 0
     @State private var activeOpenTask: Task<Void, Never>?
-    @FocusState private var isWorkspaceFocused: Bool
+    @FocusState private var workspaceFocus: ViewMode?
 
     init(
         session: CullingSession,
@@ -43,8 +46,10 @@ struct ContentView: View {
             columnVisibility: $columnVisibility,
             preferredCompactColumn: $preferredCompactColumn
         ) {
+            // Split view sidebars can have compact traits on a full-width iPad.
             SidebarContentView(
                 session: session,
+                isCompactWorkspace: horizontalSizeClass == .compact,
                 isFolderImporterPresented: $isFolderImporterPresented,
                 isSettingsPresented: $isSettingsPresented,
                 onReturnToWorkspace: showWorkspace,
@@ -54,7 +59,40 @@ struct ContentView: View {
         } detail: {
             detailContent
                 .environment(\.decodedImageCache, session.imageCache)
+                #if os(macOS)
+                // Leave room for the preview and right-hand thumbnails when both side panels are open.
+                .navigationSplitViewColumnWidth(min: 380, ideal: 860)
+                #endif
         }
+        #if os(macOS)
+        // An inspector inside the canvas installs a second title bar over the photo.
+        .modifier(MacMediaInspector(session: session))
+        #else
+        .modifier(WorkspaceStatusBar(hidden: session.isPhotoFocusModeEnabled))
+        .onChange(of: session.isPhotoFocusModeEnabled) { _, focused in
+            if focused {
+                guard horizontalSizeClass == .regular, columnVisibility != .detailOnly else { return }
+                visibilityBeforeFocus = columnVisibility
+                columnVisibility = .detailOnly
+            } else if let previous = visibilityBeforeFocus {
+                visibilityBeforeFocus = nil
+                if horizontalSizeClass == .regular, session.viewMode == .filmstrip, session.currentFolderURL != nil {
+                    columnVisibility = previous
+                }
+            }
+        }
+        #endif
+        #if DEBUG && targetEnvironment(simulator)
+        .onAppear {
+            guard let root = PicktureApp.testRoot, session.currentFolderURL == nil else { return }
+            do {
+                try session.openFolder(at: root.appending(path: "Photos"))
+                showWorkspace()
+            } catch {
+                session.lastErrorMessage = error.localizedDescription
+            }
+        }
+        #endif
         .fileImporter(
             isPresented: $isFolderImporterPresented,
             allowedContentTypes: [.folder],
@@ -112,7 +150,7 @@ struct ContentView: View {
         }
         .onChange(of: isSettingsPresented) { _, newValue in
             if !newValue && !session.isSearchFieldFocused {
-                isWorkspaceFocused = true
+                workspaceFocus = session.viewMode
             }
         }
         #endif
@@ -132,23 +170,22 @@ struct ContentView: View {
         }
         .onChange(of: session.isConflictSheetPresented) { _, newValue in
             if !newValue && !session.isSearchFieldFocused {
-                isWorkspaceFocused = true
+                workspaceFocus = session.viewMode
             }
         }
         .onChange(of: isFolderImporterPresented) { _, newValue in
             if !newValue && !session.isSearchFieldFocused {
-                isWorkspaceFocused = true
+                workspaceFocus = session.viewMode
             }
         }
         .onChange(of: session.isSearchFieldFocused) { _, newValue in
             if !newValue {
-                isWorkspaceFocused = true
+                workspaceFocus = session.viewMode
             }
         }
         .onChange(of: session.currentFolderURL) { _, newURL in
-            showFilmstripFilters = false
             if newURL != nil && !session.isSearchFieldFocused {
-                isWorkspaceFocused = true
+                workspaceFocus = session.viewMode
             }
         }
         .onChange(of: session.viewMode) { _, mode in
@@ -156,7 +193,7 @@ struct ContentView: View {
                 showWorkspace()
             }
             if !session.isSearchFieldFocused {
-                isWorkspaceFocused = true
+                workspaceFocus = session.viewMode
             }
         }
     }
@@ -196,27 +233,58 @@ struct ContentView: View {
         }
     }
 
-    private var filterBarVisible: Bool {
+    @ViewBuilder
+    private var detailContent: some View {
         #if os(iOS)
-        session.viewMode == .grid || showFilmstripFilters || session.filterCriteria.isActive || session.isSearchFieldFocused
+        NavigationStack(path: viewerPath) {
+            workspace(.grid)
+                .navigationDestination(for: ViewMode.self) { _ in
+                    // A zoom navigation transition installs an interactive pinch-to-pop
+                    // on the entire destination. Only the canvas should handle pinches.
+                    workspace(.filmstrip)
+                }
+        }
         #else
-        true
+        workspace(session.viewMode)
         #endif
     }
 
-    @ViewBuilder
-    private var detailContent: some View {
+    // A native Back gesture and keyboard / culling commands share one mode.
+    private var viewerPath: Binding<[ViewMode]> {
+        Binding(
+            get: {
+                session.viewMode == .filmstrip && session.currentFolderURL != nil && !session.items.isEmpty
+                    ? [.filmstrip] : []
+            },
+            set: { path in
+                if path.isEmpty && session.viewMode == .filmstrip {
+                    session.setViewMode(.grid)
+                }
+            }
+        )
+    }
+
+    private func workspace(_ mode: ViewMode) -> some View {
         VStack(spacing: 0) {
             if columnVisibility == .detailOnly {
                 WorkspaceErrorBanner(session: session)
             }
 
             if session.currentFolderURL == nil {
+                #if os(iOS)
+                FolderLandingView(
+                    session: session,
+                    showsRecents: columnVisibility == .detailOnly,
+                    isFolderImporterPresented: $isFolderImporterPresented,
+                    onReopenRecentFolder: handleReopenRecentFolder
+                )
+                #else
                 EmptyWorkspaceView(
                     session: session,
                     isFolderImporterPresented: $isFolderImporterPresented,
                     onReopenRecentFolder: handleReopenRecentFolder
                 )
+                #endif
             } else if session.items.isEmpty {
                 if session.isDiscovering {
                     DiscoveringFolderProgressView(session: session)
@@ -224,13 +292,17 @@ struct ContentView: View {
                     emptyFolderView
                 }
             } else {
-                if filterBarVisible && !session.isPhotoFocusModeEnabled {
-                    FilterCriteriaBarView(session: session)
+                #if os(iOS)
+                if mode == session.viewMode && !session.isPhotoFocusModeEnabled {
+                    LibraryFilterStatus(session: session)
                 }
+                #else
+                FilterCriteriaBarView(session: session)
+                #endif
 
                 if session.visibleItems.isEmpty {
                     noMatchingItemsView
-                } else if session.viewMode == .grid {
+                } else if mode == .grid {
                     GridContentView(session: session)
                 } else {
                     FilmstripView(session: session)
@@ -242,11 +314,18 @@ struct ContentView: View {
             // Isolate focusable key-capture target in the background so .focusEffectDisabled()
             // does not strip focus rings from interactive controls for Full Keyboard Access users.
             Color.clear
-                .focusable()
-                .focused($isWorkspaceFocused)
+                .focusable(mode == session.viewMode)
+                .focused($workspaceFocus, equals: mode)
                 .focusEffectDisabled()
         }
-        .defaultFocus($isWorkspaceFocused, true)
+        .defaultFocus($workspaceFocus, mode)
+        #if os(iOS)
+        .onAppear {
+            if mode == session.viewMode && !session.isSearchFieldFocused {
+                workspaceFocus = mode
+            }
+        }
+        #endif
         .onKeyPress(phases: .down) { press in
             // When search field is focused, do not intercept single-key curation shortcuts
             if session.isPhotoFocusModeEnabled && press.key == .escape {
@@ -261,6 +340,13 @@ struct ContentView: View {
                 }
                 return .ignored
             }
+
+            #if os(iOS)
+            if press.key == .escape && mode == .filmstrip {
+                session.setViewMode(.grid)
+                return .handled
+            }
+            #endif
 
             if press.modifiers == .command && press.characters.lowercased() == "z" {
                 return session.undoLastSwipe() ? .handled : .ignored
@@ -298,14 +384,22 @@ struct ContentView: View {
             return .ignored
         }
         #if os(iOS)
-        .toolbarTitleDisplayMode(session.viewMode == .filmstrip ? .inline : .automatic)
-        .toolbar(session.isPhotoFocusModeEnabled ? .hidden : .automatic, for: .navigationBar)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+            if mode == .grid { libraryWidth = width }
+        }
+        .navigationTitle(mode == .grid ? (session.currentFolderURL?.lastPathComponent ?? "") : "")
+        .toolbarTitleDisplayMode(
+            mode == .filmstrip || session.currentFolderURL == nil || session.isSearchFieldFocused
+                || session.filterCriteria.isActive ? .inline : .inlineLarge
+        )
+        .modifier(ViewerChromeModifier(hidden: mode == .filmstrip && session.isPhotoFocusModeEnabled))
         .onChange(of: session.selectedItem?.kind) {
             if session.selectedItem?.kind != .photo { session.isPhotoFocusModeEnabled = false }
         }
-        #endif
+        #else
         .navigationTitle(session.currentFolderURL?.lastPathComponent ?? "Pickture")
-        .modifier(AdaptiveNavigationSubtitleModifier(session: session))
+        #endif
+        .modifier(AdaptiveNavigationSubtitleModifier(session: session, mode: mode))
         .toolbar {
             PicktureToolbarContent(
                 session: session,
@@ -313,7 +407,8 @@ struct ContentView: View {
                 isFolderImporterPresented: $isFolderImporterPresented,
                 isSettingsPresented: $isSettingsPresented,
                 isRatingToolsPresented: $isRatingToolsPresented,
-                showFilmstripFilters: $showFilmstripFilters,
+                mode: mode,
+                libraryWidth: libraryWidth,
                 onReopenRecentFolder: handleReopenRecentFolder
             )
         }
@@ -365,7 +460,7 @@ struct ContentView: View {
         Self.navigationSubtitle(for: session)
     }
 
-    static func navigationSubtitle(for session: CullingSession) -> String {
+    static func navigationSubtitle(for session: CullingSession, compact: Bool = false) -> String {
         guard session.currentFolderURL != nil else {
             return ""
         }
@@ -376,9 +471,14 @@ struct ContentView: View {
             return "Discovering files…"
         }
         let itemWord = session.items.count == 1 ? "Item" : "Items"
-        let itemPart = session.filterCriteria.isActive
-            ? "\(session.visibleItems.count) of \(session.items.count) \(itemWord)"
-            : "\(session.items.count) \(itemWord)"
+        let counts = session.filterCriteria.isActive
+            ? "\(session.visibleItems.count) of \(session.items.count)"
+            : "\(session.items.count)"
+        let itemPart = "\(counts) \(itemWord)"
+        // The sync button already announces success. Keep warnings and pending work visible.
+        if compact, session.syncSummaryState == .synced {
+            return session.filterCriteria.isActive ? counts : itemPart
+        }
         let syncPart = session.syncSummaryState == .loading
             ? "Syncing…"
             : session.syncSummaryBadgeText
@@ -412,16 +512,49 @@ private struct DiscoveringFolderProgressView: View {
     }
 }
 
-private struct AdaptiveNavigationSubtitleModifier: ViewModifier {
-    let session: CullingSession
+#if os(iOS)
+private struct WorkspaceStatusBar: ViewModifier {
+    let hidden: Bool
 
     func body(content: Content) -> some View {
-        let subtitle = ContentView.navigationSubtitle(for: session)
+        // The split view owns the status bar, even when collapsed on iPhone.
+        let visibility: Visibility = hidden ? .hidden : .automatic
+        if #available(iOS 27, *) {
+            content.toolbarVisibility(visibility, for: .statusBar)
+                .persistentSystemOverlays(visibility)
+        } else {
+            content.statusBarHidden(hidden)
+                .persistentSystemOverlays(visibility)
+        }
+    }
+}
+
+private struct ViewerChromeModifier: ViewModifier {
+    let hidden: Bool
+
+    func body(content: Content) -> some View {
+        let visibility: Visibility = hidden ? .hidden : .automatic
+        if #available(iOS 18, *) {
+            content.toolbarVisibility(visibility, for: .navigationBar)
+        } else {
+            content.toolbar(visibility, for: .navigationBar)
+        }
+    }
+}
+#endif
+
+private struct AdaptiveNavigationSubtitleModifier: ViewModifier {
+    let session: CullingSession
+    let mode: ViewMode
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    func body(content: Content) -> some View {
         #if os(macOS)
-        content.navigationSubtitle(subtitle)
+        content.navigationSubtitle(ContentView.navigationSubtitle(for: session))
         #else
         if #available(iOS 26, *) {
-            content.navigationSubtitle(subtitle)
+            let subtitle = ContentView.navigationSubtitle(for: session, compact: dynamicTypeSize.isAccessibilitySize)
+            content.navigationSubtitle(mode == .grid ? subtitle : "")
         } else {
             content
         }

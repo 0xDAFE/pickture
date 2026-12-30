@@ -179,6 +179,7 @@ struct ContentViewDecompositionTests {
 
         session.filterCriteria.searchQuery = "0001"
         #expect(ContentView.navigationSubtitle(for: session) == "1 of 2 Items • Synced")
+        #expect(ContentView.navigationSubtitle(for: session, compact: true) == "1 of 2")
 
         session.filterCriteria.searchQuery = ""
         if let first = session.items.first {
@@ -186,6 +187,7 @@ struct ContentViewDecompositionTests {
             await session.waitForPendingStoreWrites()
         }
         #expect(ContentView.navigationSubtitle(for: session) == "2 Items • 1 Pending")
+        #expect(ContentView.navigationSubtitle(for: session, compact: true) == "2 Items • 1 Pending")
     }
 
     #if canImport(UIKit)

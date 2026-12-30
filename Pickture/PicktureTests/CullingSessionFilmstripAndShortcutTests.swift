@@ -6,6 +6,8 @@ import SwiftUI
 import Testing
 #if canImport(UIKit)
 import UIKit
+#elseif os(macOS)
+import AppKit
 #endif
 import UniformTypeIdentifiers
 @testable import Pickture
@@ -64,6 +66,50 @@ struct CullingSessionFilmstripAndShortcutTests {
             throw CocoaError(.fileWriteUnknown)
         }
         try (mutableData as Data).write(to: url)
+    }
+
+    #if os(macOS)
+    @Test("Filmstrip leaves split-view and title-bar ownership to the Mac workspace")
+    func filmstripDoesNotInstallNestedSplitView() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try createTestJPEG(at: root.appending(path: "Photo.jpg"))
+        let session = CullingSession(storageRootURL: root.appending(path: ".store"))
+        try session.openFolder(at: root)
+        session.setViewMode(.filmstrip)
+
+        let host = NSHostingController(rootView: FilmstripView(session: session))
+        let window = NSWindow(contentViewController: host)
+        window.setContentSize(NSSize(width: 900, height: 640))
+        host.view.layoutSubtreeIfNeeded()
+
+        // An inspector attached below the filter row creates its own split view
+        // whose title-bar material covers the top of the photo, even when closed.
+        func hasSplitView(_ view: NSView) -> Bool {
+            view is NSSplitView || view.subviews.contains(where: hasSplitView)
+        }
+        #expect(!hasSplitView(host.view))
+    }
+
+    @Test("Mac video playback has the native superclass required by SwiftUI VideoPlayer")
+    func videoPlayerRuntimeIsLinked() {
+        // Referencing AVPlayerView directly here would link AVKit into the test
+        // bundle and hide a missing dependency in the application.
+        #expect(NSClassFromString("AVPlayerView") != nil)
+    }
+    #endif
+
+    @Test("Standalone photos stay raster even when RAW is preferred")
+    func standaloneRasterPreview() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try createTestJPEG(at: root.appending(path: "Coast.jpg"))
+        let session = CullingSession(storageRootURL: root.appending(path: ".store"))
+        try session.openFolder(at: root)
+        let item = try #require(session.items.first)
+        #expect(session.previewRepresentation(for: item) == .raster)
+        session.setPreviewSource(.preferRAW)
+        #expect(session.previewRepresentation(for: item) == .raster)
     }
 
     // MARK: - Slice 1: PreviewSource Toggling on MediaPairs
