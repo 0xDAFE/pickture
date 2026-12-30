@@ -338,6 +338,7 @@ nonisolated struct ExifMetadata: Hashable, Codable, Sendable {
     var exposureTime: Double?
     var isoSpeedRatings: [Int]
     var dateTimeOriginal: Date?
+    var dateTimeOriginalTimeZoneOffsetSeconds: Int?
 
     init(
         cameraModel: String? = nil,
@@ -346,7 +347,8 @@ nonisolated struct ExifMetadata: Hashable, Codable, Sendable {
         fNumber: Double? = nil,
         exposureTime: Double? = nil,
         isoSpeedRatings: [Int] = [],
-        dateTimeOriginal: Date? = nil
+        dateTimeOriginal: Date? = nil,
+        dateTimeOriginalTimeZoneOffsetSeconds: Int? = nil
     ) {
         self.cameraModel = cameraModel
         self.lensModel = lensModel
@@ -355,6 +357,11 @@ nonisolated struct ExifMetadata: Hashable, Codable, Sendable {
         self.exposureTime = exposureTime
         self.isoSpeedRatings = isoSpeedRatings
         self.dateTimeOriginal = dateTimeOriginal
+        self.dateTimeOriginalTimeZoneOffsetSeconds = dateTimeOriginalTimeZoneOffsetSeconds
+    }
+
+    var captureTimeZone: TimeZone? {
+        dateTimeOriginalTimeZoneOffsetSeconds.flatMap { TimeZone(secondsFromGMT: $0) }
     }
 
     var isEmpty: Bool {
@@ -368,15 +375,68 @@ nonisolated struct ExifMetadata: Hashable, Codable, Sendable {
     }
 
     func supplementing(with fallback: ExifMetadata) -> ExifMetadata {
-        ExifMetadata(
+        let resolvedDate: Date?
+        let resolvedOffset: Int?
+        if let ownDate = self.dateTimeOriginal {
+            resolvedDate = ownDate
+            resolvedOffset = self.dateTimeOriginalTimeZoneOffsetSeconds
+        } else {
+            resolvedDate = fallback.dateTimeOriginal
+            resolvedOffset = fallback.dateTimeOriginalTimeZoneOffsetSeconds
+        }
+
+        return ExifMetadata(
             cameraModel: self.cameraModel ?? fallback.cameraModel,
             lensModel: self.lensModel ?? fallback.lensModel,
             focalLength: self.focalLength ?? fallback.focalLength,
             fNumber: self.fNumber ?? fallback.fNumber,
             exposureTime: self.exposureTime ?? fallback.exposureTime,
             isoSpeedRatings: !self.isoSpeedRatings.isEmpty ? self.isoSpeedRatings : fallback.isoSpeedRatings,
-            dateTimeOriginal: self.dateTimeOriginal ?? fallback.dateTimeOriginal
+            dateTimeOriginal: resolvedDate,
+            dateTimeOriginalTimeZoneOffsetSeconds: resolvedOffset
         )
+    }
+}
+
+nonisolated enum CaptureDateDisplay {
+    static func viewerDateFormat(
+        locale: Locale = .autoupdatingCurrent,
+        calendar: Calendar = .autoupdatingCurrent,
+        timeZone: TimeZone
+    ) -> Date.FormatStyle {
+        var cal = calendar
+        cal.timeZone = timeZone
+        return Date.FormatStyle(locale: locale, calendar: cal, timeZone: timeZone)
+            .month(.wide)
+            .day()
+            .year()
+    }
+
+    static func viewerTimeFormat(
+        locale: Locale = .autoupdatingCurrent,
+        calendar: Calendar = .autoupdatingCurrent,
+        timeZone: TimeZone
+    ) -> Date.FormatStyle {
+        var cal = calendar
+        cal.timeZone = timeZone
+        return Date.FormatStyle(date: .omitted, time: .shortened, locale: locale, calendar: cal, timeZone: timeZone)
+    }
+
+    static func infoDateTimeFormat(
+        locale: Locale = .autoupdatingCurrent,
+        calendar: Calendar = .autoupdatingCurrent,
+        timeZone: TimeZone
+    ) -> Date.FormatStyle {
+        var cal = calendar
+        cal.timeZone = timeZone
+        return Date.FormatStyle(locale: locale, calendar: cal, timeZone: timeZone)
+            .weekday()
+            .month(.wide)
+            .day()
+            .year()
+            .hour()
+            .minute()
+            .second()
     }
 }
 

@@ -1338,6 +1338,10 @@ final class CullingSession: CullingInteractionTarget {
         exifMetadata(for: item).dateTimeOriginal
     }
 
+    func captureTimeZone(for item: MediaItem) -> TimeZone? {
+        exifMetadata(for: item).captureTimeZone
+    }
+
     nonisolated static func fileNameAscendingComparator(_ lhs: MediaItem, _ rhs: MediaItem) -> Bool {
         let comp = lhs.primaryFile.fileName.localizedStandardCompare(rhs.primaryFile.fileName)
         if comp != .orderedSame {

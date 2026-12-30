@@ -1154,9 +1154,16 @@ nonisolated final class XMPDocumentTree {
             }
         }
 
-        // Date Time Original
-        let dateStr = firstAttrOrChild(for: ["exif:DateTimeOriginal", "DateTimeOriginal", "photoshop:DateCreated", "xmp:CreateDate"])
-        let dateTimeOriginal = dateStr.flatMap(Self.parseDate)
+        // Date Time Original (preserving explicit timezone offset when present)
+        let parsedDate: ParsedExifDate?
+        if let originalStr = firstAttrOrChild(for: ["exif:DateTimeOriginal", "DateTimeOriginal"]) {
+            let offsetStr = firstAttrOrChild(for: ["exif:OffsetTimeOriginal", "OffsetTimeOriginal"])
+            parsedDate = ExifDateParser.parseWithTimeZone(originalStr, offsetTime: offsetStr)
+        } else if let fallbackStr = firstAttrOrChild(for: ["photoshop:DateCreated", "xmp:CreateDate"]) {
+            parsedDate = ExifDateParser.parseWithTimeZone(fallbackStr)
+        } else {
+            parsedDate = nil
+        }
 
         return ExifMetadata(
             cameraModel: cameraModel,
@@ -1165,7 +1172,8 @@ nonisolated final class XMPDocumentTree {
             fNumber: fNumber,
             exposureTime: exposureTime,
             isoSpeedRatings: isoRatings,
-            dateTimeOriginal: dateTimeOriginal
+            dateTimeOriginal: parsedDate?.date,
+            dateTimeOriginalTimeZoneOffsetSeconds: parsedDate?.timeZoneOffsetSeconds
         )
     }
 
@@ -1196,10 +1204,6 @@ nonisolated final class XMPDocumentTree {
             }
         }
         return Double(trimmed)
-    }
-
-    private static func parseDate(_ string: String) -> Date? {
-        ExifHeaderExtractor.parseDate(string)
     }
 }
 
