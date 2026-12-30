@@ -261,6 +261,7 @@ nonisolated struct ParsedExifDate: Hashable, Sendable {
 nonisolated enum ExifDateParser {
     private static let lock = NSLock()
     private static let gregorianCalendar = Calendar(identifier: .gregorian)
+    private static let trimCharacterSet = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\0"))
 
     static func parse(_ string: String) -> Date? {
         parseWithTimeZone(string)?.date
@@ -271,8 +272,7 @@ nonisolated enum ExifDateParser {
         offsetTime: String? = nil,
         defaultTimeZone: TimeZone = .current
     ) -> ParsedExifDate? {
-        let trimSet = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\0"))
-        let trimmed = string.trimmingCharacters(in: trimSet)
+        let trimmed = string.trimmingCharacters(in: trimCharacterSet)
         guard trimmed.count >= 10 else { return nil }
 
         let bytes = Array(trimmed.utf8)
@@ -328,8 +328,7 @@ nonisolated enum ExifDateParser {
     /// into seconds from GMT. Returns `nil` for blank camera placeholders (`"   :  "`, `"+  :  "`)
     /// or out-of-range offsets.
     static func parseTimeZoneOffsetSeconds(_ raw: String) -> Int? {
-        let trimSet = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\0"))
-        let trimmed = raw.trimmingCharacters(in: trimSet)
+        let trimmed = raw.trimmingCharacters(in: trimCharacterSet)
         guard !trimmed.isEmpty else { return nil }
 
         let bytes = Array(trimmed.utf8)

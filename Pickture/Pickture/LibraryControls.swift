@@ -93,11 +93,11 @@ struct ViewerTitle: View {
             // The EXIF cache publishes indexing progress in batches.
             let _ = session.indexedExifCount
             VStack(spacing: 1) {
-                if let capture = session.captureDate(for: item) {
-                    let timeZone = session.captureTimeZone(for: item) ?? environmentTimeZone
-                    Text(capture.formatted(CaptureDateDisplay.viewerDateFormat(locale: locale, calendar: calendar, timeZone: timeZone)))
+                if let capture = session.captureTimestamp(for: item) {
+                    let timeZone = capture.timeZone ?? environmentTimeZone
+                    Text(capture.date.formatted(CaptureDateDisplay.viewerDateFormat(locale: locale, calendar: calendar, timeZone: timeZone)))
                         .font(.headline)
-                    Text(capture.formatted(CaptureDateDisplay.viewerTimeFormat(locale: locale, calendar: calendar, timeZone: timeZone)))
+                    Text(capture.date.formatted(CaptureDateDisplay.viewerTimeFormat(locale: locale, calendar: calendar, timeZone: timeZone)))
                         .font(.caption)
                 } else {
                     Text(item.displayFileName)

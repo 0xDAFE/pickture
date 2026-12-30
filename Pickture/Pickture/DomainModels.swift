@@ -330,6 +330,11 @@ nonisolated enum SyncState: String, Codable, CaseIterable, Hashable, Sendable {
     }
 }
 
+nonisolated struct CaptureTimestamp: Hashable, Sendable {
+    let date: Date
+    let timeZone: TimeZone?
+}
+
 nonisolated struct ExifMetadata: Hashable, Codable, Sendable {
     var cameraModel: String?
     var lensModel: String?
@@ -364,6 +369,10 @@ nonisolated struct ExifMetadata: Hashable, Codable, Sendable {
         dateTimeOriginalTimeZoneOffsetSeconds.flatMap { TimeZone(secondsFromGMT: $0) }
     }
 
+    var captureTimestamp: CaptureTimestamp? {
+        dateTimeOriginal.map { CaptureTimestamp(date: $0, timeZone: captureTimeZone) }
+    }
+
     var isEmpty: Bool {
         cameraModel == nil &&
         lensModel == nil &&
@@ -378,8 +387,19 @@ nonisolated struct ExifMetadata: Hashable, Codable, Sendable {
         let resolvedDate: Date?
         let resolvedOffset: Int?
         if let ownDate = self.dateTimeOriginal {
-            resolvedDate = ownDate
-            resolvedOffset = self.dateTimeOriginalTimeZoneOffsetSeconds
+            // If primary came from an offset-less source (e.g. bare XMP date) while fallback
+            // carries an explicit capture timezone for the same capture window (<= 26h delta),
+            // prefer fallback's explicit (date, offset) pair so OffsetTimeOriginal is not lost.
+            if self.dateTimeOriginalTimeZoneOffsetSeconds == nil,
+               let fallbackDate = fallback.dateTimeOriginal,
+               let fallbackOffset = fallback.dateTimeOriginalTimeZoneOffsetSeconds,
+               abs(ownDate.timeIntervalSince(fallbackDate)) <= 26 * 3600 {
+                resolvedDate = fallbackDate
+                resolvedOffset = fallbackOffset
+            } else {
+                resolvedDate = ownDate
+                resolvedOffset = self.dateTimeOriginalTimeZoneOffsetSeconds
+            }
         } else {
             resolvedDate = fallback.dateTimeOriginal
             resolvedOffset = fallback.dateTimeOriginalTimeZoneOffsetSeconds
@@ -399,14 +419,24 @@ nonisolated struct ExifMetadata: Hashable, Codable, Sendable {
 }
 
 nonisolated enum CaptureDateDisplay {
+    private static func baseStyle(
+        date: Date.FormatStyle.DateStyle = .numeric,
+        time: Date.FormatStyle.TimeStyle = .omitted,
+        locale: Locale,
+        calendar: Calendar,
+        timeZone: TimeZone
+    ) -> Date.FormatStyle {
+        var cal = calendar
+        cal.timeZone = timeZone
+        return Date.FormatStyle(date: date, time: time, locale: locale, calendar: cal, timeZone: timeZone)
+    }
+
     static func viewerDateFormat(
         locale: Locale = .autoupdatingCurrent,
         calendar: Calendar = .autoupdatingCurrent,
         timeZone: TimeZone
     ) -> Date.FormatStyle {
-        var cal = calendar
-        cal.timeZone = timeZone
-        return Date.FormatStyle(locale: locale, calendar: cal, timeZone: timeZone)
+        baseStyle(locale: locale, calendar: calendar, timeZone: timeZone)
             .month(.wide)
             .day()
             .year()
@@ -417,9 +447,7 @@ nonisolated enum CaptureDateDisplay {
         calendar: Calendar = .autoupdatingCurrent,
         timeZone: TimeZone
     ) -> Date.FormatStyle {
-        var cal = calendar
-        cal.timeZone = timeZone
-        return Date.FormatStyle(date: .omitted, time: .shortened, locale: locale, calendar: cal, timeZone: timeZone)
+        baseStyle(date: .omitted, time: .shortened, locale: locale, calendar: calendar, timeZone: timeZone)
     }
 
     static func infoDateTimeFormat(
@@ -427,9 +455,7 @@ nonisolated enum CaptureDateDisplay {
         calendar: Calendar = .autoupdatingCurrent,
         timeZone: TimeZone
     ) -> Date.FormatStyle {
-        var cal = calendar
-        cal.timeZone = timeZone
-        return Date.FormatStyle(locale: locale, calendar: cal, timeZone: timeZone)
+        baseStyle(locale: locale, calendar: calendar, timeZone: timeZone)
             .weekday()
             .month(.wide)
             .day()

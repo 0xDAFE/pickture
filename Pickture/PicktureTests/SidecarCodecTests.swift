@@ -366,6 +366,24 @@ struct SidecarCodecTests {
         localCal.timeZone = TimeZone.current
         let localComps = localCal.dateComponents([.year, .month, .day, .hour, .minute], from: localDate)
         #expect(localComps.year == 2026 && localComps.month == 12 && localComps.day == 30 && localComps.hour == 16 && localComps.minute == 45)
+
+        // Empty or invalid exif:DateTimeOriginal must fall back to photoshop:DateCreated / xmp:CreateDate
+        let emptyOriginalXML = """
+        <x:xmpmeta xmlns:x="adobe:ns:meta/">
+         <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+          <rdf:Description rdf:about=""
+            xmlns:exif="http://ns.adobe.com/exif/1.0/"
+            xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/"
+            xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+            exif:DateTimeOriginal=""
+            photoshop:DateCreated="2026-08-01T11:20:00+02:00"
+            xmp:CreateDate="2026-08-02T12:00:00Z"/>
+         </rdf:RDF>
+        </x:xmpmeta>
+        """
+        let fallbackExif = try SidecarCodec.parse(data: Data(emptyOriginalXML.utf8)).exif
+        #expect(fallbackExif.dateTimeOriginal != nil)
+        #expect(fallbackExif.dateTimeOriginalTimeZoneOffsetSeconds == 2 * 3600)
     }
 
     // MARK: - Round-Trip Updating & Third-Party Node Preservation

@@ -1154,15 +1154,18 @@ nonisolated final class XMPDocumentTree {
             }
         }
 
-        // Date Time Original (preserving explicit timezone offset when present)
-        let parsedDate: ParsedExifDate?
+        // Date Time Original (preserving explicit timezone offset when present),
+        // falling back to photoshop:DateCreated / xmp:CreateDate if missing or unparseable.
+        var parsedDate: ParsedExifDate?
         if let originalStr = firstAttrOrChild(for: ["exif:DateTimeOriginal", "DateTimeOriginal"]) {
             let offsetStr = firstAttrOrChild(for: ["exif:OffsetTimeOriginal", "OffsetTimeOriginal"])
             parsedDate = ExifDateParser.parseWithTimeZone(originalStr, offsetTime: offsetStr)
-        } else if let fallbackStr = firstAttrOrChild(for: ["photoshop:DateCreated", "xmp:CreateDate"]) {
-            parsedDate = ExifDateParser.parseWithTimeZone(fallbackStr)
-        } else {
-            parsedDate = nil
+        }
+        if parsedDate == nil, let dateCreatedStr = firstAttrOrChild(for: ["photoshop:DateCreated"]) {
+            parsedDate = ExifDateParser.parseWithTimeZone(dateCreatedStr)
+        }
+        if parsedDate == nil, let createDateStr = firstAttrOrChild(for: ["xmp:CreateDate"]) {
+            parsedDate = ExifDateParser.parseWithTimeZone(createDateStr)
         }
 
         return ExifMetadata(

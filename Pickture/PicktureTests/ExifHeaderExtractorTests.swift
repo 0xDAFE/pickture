@@ -558,28 +558,75 @@ struct ExifHeaderExtractorTests {
         #expect(infoText.contains("July 15, 2026") && (infoText.contains("9:00:00") || infoText.contains("09:00:00")), "Expected capture-local date & time, got \(infoText)")
     }
 
-    @Test("ExifMetadata.supplementing keeps dateTimeOriginal paired with its own timezone offset")
+    @Test("ExifMetadata.supplementing preserves explicit capture timezone over offset-less same-capture timestamps")
     func exifMetadataSupplementingPairsDateAndOffset() throws {
-        let localOnly = ExifMetadata(
+        // 1. Primary and fallback are days apart (>26h): primary wins and must NOT borrow fallback's offset
+        let distantPrimary = ExifMetadata(
             dateTimeOriginal: Date(timeIntervalSince1970: 1_000_000),
             dateTimeOriginalTimeZoneOffsetSeconds: nil
         )
-        let withOffset = ExifMetadata(
+        let distantFallback = ExifMetadata(
             dateTimeOriginal: Date(timeIntervalSince1970: 2_000_000),
             dateTimeOriginalTimeZoneOffsetSeconds: -7 * 3600
         )
-
-        // Primary has its own date -> must NOT borrow fallback's offset
-        let keepPrimary = localOnly.supplementing(with: withOffset)
-        #expect(keepPrimary.dateTimeOriginal == localOnly.dateTimeOriginal)
+        let keepPrimary = distantPrimary.supplementing(with: distantFallback)
+        #expect(keepPrimary.dateTimeOriginal == distantPrimary.dateTimeOriginal)
         #expect(keepPrimary.dateTimeOriginalTimeZoneOffsetSeconds == nil)
 
-        // Primary lacks date -> adopts both fallback date and fallback offset
+        // 2. Same capture where XMP had a bare date (parsed in +09:00) and header had OffsetTimeOriginal (-07:00):
+        //    delta is 16h (<=26h), so header's explicit (date, offset) wins.
+        let tokyo = try #require(TimeZone(secondsFromGMT: 9 * 3600))
+        let bareXMP = try #require(ExifDateParser.parseWithTimeZone("2026:07:15 09:00:00", defaultTimeZone: tokyo))
+        let headerWithOffset = try #require(ExifDateParser.parseWithTimeZone("2026:07:15 09:00:00", offsetTime: "-07:00", defaultTimeZone: tokyo))
+        let xmpExif = ExifMetadata(dateTimeOriginal: bareXMP.date, dateTimeOriginalTimeZoneOffsetSeconds: nil)
+        let headerExif = ExifMetadata(dateTimeOriginal: headerWithOffset.date, dateTimeOriginalTimeZoneOffsetSeconds: headerWithOffset.timeZoneOffsetSeconds)
+
+        let merged = xmpExif.supplementing(with: headerExif)
+        #expect(merged.dateTimeOriginal == headerWithOffset.date)
+        #expect(merged.dateTimeOriginalTimeZoneOffsetSeconds == -7 * 3600)
+
+        // 3. Primary lacks date -> adopts both fallback date and fallback offset
         let empty = ExifMetadata(cameraModel: "Sony A1")
-        let adopted = empty.supplementing(with: withOffset)
+        let adopted = empty.supplementing(with: headerExif)
         #expect(adopted.cameraModel == "Sony A1")
-        #expect(adopted.dateTimeOriginal == withOffset.dateTimeOriginal)
+        #expect(adopted.dateTimeOriginal == headerWithOffset.date)
         #expect(adopted.dateTimeOriginalTimeZoneOffsetSeconds == -7 * 3600)
+    }
+
+    @Test("CullingSession sorts cross-timezone photos by absolute UTC instant while preserving capture timezone")
+    @MainActor
+    func cullingSessionSortsCrossTimezonePhotosByUTCInstant() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // Wall-clock 09:00 in -07:00 is 16:00 UTC (LATER chronologically)
+        let californiaURL = root.appendingPathComponent("A_california.jpg")
+        try makeJPEGWithExif(
+            at: californiaURL,
+            dateTimeOriginal: "2026:07:15 09:00:00",
+            offsetTimeOriginal: "-07:00"
+        )
+
+        // Wall-clock 17:00 in +02:00 is 15:00 UTC (EARLIER chronologically)
+        let berlinURL = root.appendingPathComponent("B_berlin.jpg")
+        try makeJPEGWithExif(
+            at: berlinURL,
+            dateTimeOriginal: "2026:07:15 17:00:00",
+            offsetTimeOriginal: "+02:00"
+        )
+
+        let session = CullingSession(storageRootURL: root.appendingPathComponent(".store", isDirectory: true))
+        try session.openFolder(at: root)
+        await session.waitForBackgroundExifPreloading()
+        session.setSortOption(SortOption(field: .captureDate, order: .ascending))
+
+        let orderedNames = session.visibleItems.map(\.baseName)
+        #expect(orderedNames == ["B_berlin", "A_california"])
+
+        let berlinItem = try #require(session.visibleItems.first)
+        let californiaItem = try #require(session.visibleItems.last)
+        #expect(session.captureTimestamp(for: berlinItem)?.timeZone?.secondsFromGMT() == 2 * 3600)
+        #expect(session.captureTimestamp(for: californiaItem)?.timeZone?.secondsFromGMT() == -7 * 3600)
     }
 
     // MARK: - CullingSession Integration

@@ -67,8 +67,7 @@ struct MediaInfoView: View {
                     MediaFileSection(
                         item: item,
                         session: session,
-                        date: session.captureDate(for: item),
-                        timeZone: session.captureTimeZone(for: item)
+                        capture: session.captureTimestamp(for: item)
                     )
                     CameraSection(
                         metadata: session.exifMetadata(for: item),
@@ -99,8 +98,7 @@ struct MediaInfoView: View {
 private struct MediaFileSection: View {
     let item: MediaItem
     let session: CullingSession
-    let date: Date?
-    let timeZone: TimeZone?
+    let capture: CaptureTimestamp?
     @Environment(\.locale) private var locale
     @Environment(\.calendar) private var calendar
     @Environment(\.timeZone) private var environmentTimeZone
@@ -128,11 +126,11 @@ private struct MediaFileSection: View {
             .font(.headline)
             .textSelection(.enabled)
 
-            if let date {
-                let effectiveTimeZone = timeZone ?? environmentTimeZone
+            if let capture {
+                let effectiveTimeZone = capture.timeZone ?? environmentTimeZone
                 Label {
                     Text(
-                        date.formatted(
+                        capture.date.formatted(
                             CaptureDateDisplay.infoDateTimeFormat(
                                 locale: locale,
                                 calendar: calendar,
