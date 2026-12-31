@@ -761,4 +761,145 @@ extension RAWPreviewExtractionTests {
         #expect(await session.loadFullRAW(for: item)?.width == 7952)
         #expect(session.previewRepresentation(for: item) == .fullRAW)
     }
+
+    @Test("CameraJPEG.removingBlackBars crops letterboxed 3:2 thumbnails in both orientations and preserves unletterboxed images")
+    func removingBlackBarsSynthetic() throws {
+        func makeLetterboxed(width: Int, height: Int, barX: Int, barY: Int) throws -> CGImage {
+            let cs = CGColorSpaceCreateDeviceRGB()
+            let ctx = try #require(CGContext(
+                data: nil,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: cs,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            ctx.setFillColor(red: 0, green: 0, blue: 0, alpha: 1)
+            ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            ctx.setFillColor(red: 0.9, green: 0.6, blue: 0.2, alpha: 1)
+            ctx.fill(CGRect(x: barX, y: barY, width: width - 2 * barX, height: height - 2 * barY))
+            return try #require(ctx.makeImage())
+        }
+
+        // Landscape 160x120 with 7px black bars top/bottom (Sony A7R III 7952x5304 ratio -> ceil(6.64) = 7)
+        let landscape = try makeLetterboxed(width: 160, height: 120, barX: 0, barY: 7)
+        let croppedLand = CameraJPEG.removingBlackBars(landscape, aspectRatio: 7952.0 / 5304.0)
+        #expect(croppedLand.width == 160)
+        #expect(croppedLand.height == 106)
+        #expect(maxEdgeLuminance(croppedLand, edge: .top) > 20)
+        #expect(maxEdgeLuminance(croppedLand, edge: .bottom) > 20)
+
+        // Portrait 120x160 with 7px black bars left/right, tested with both landscape and portrait ratios
+        let portrait = try makeLetterboxed(width: 120, height: 160, barX: 7, barY: 0)
+        for ratio in [CGFloat(7952.0 / 5304.0), CGFloat(5304.0 / 7952.0)] {
+            let croppedPort = CameraJPEG.removingBlackBars(portrait, aspectRatio: ratio)
+            #expect(croppedPort.width == 106)
+            #expect(croppedPort.height == 160)
+            #expect(maxEdgeLuminance(croppedPort, edge: .left) > 20)
+            #expect(maxEdgeLuminance(croppedPort, edge: .right) > 20)
+        }
+
+        // Unletterboxed 160x120 (bright edges) must not be cropped even when ratio differs
+        let fullBright = try makeLetterboxed(width: 160, height: 120, barX: 0, barY: 0)
+        let unchangedBright = CameraJPEG.removingBlackBars(fullBright, aspectRatio: 1.5)
+        #expect(unchangedBright.width == 160)
+        #expect(unchangedBright.height == 120)
+
+        // Native 4:3 image must remain untouched
+        let unchanged43 = CameraJPEG.removingBlackBars(landscape, aspectRatio: 4.0 / 3.0)
+        #expect(unchanged43.width == 160)
+        #expect(unchanged43.height == 120)
+    }
+
+    @Test("Letterboxed EXIF thumbnails are cropped and re-encoded via both CameraJPEG.grid and PreviewLoader")
+    func letterboxedEXIFThumbnailFixtures() async throws {
+        guard let dir = findFixturesRAWDir() else { return }
+
+        let sonyJPG = dir.appendingPathComponent("sony_a7r_iii_24.jpg")
+        if FileManager.default.fileExists(atPath: sonyJPG.path) {
+            let camera = try #require(CameraJPEG.scan(sonyJPG, isCancelled: { false }))
+            let smbResult = try #require(await camera.grid(limit: 360))
+            let smbImage = try #require(smbResult.image)
+            #expect(smbImage.width == 160)
+            #expect(smbImage.height == 106)
+            #expect(maxEdgeLuminance(smbImage, edge: .top) > 20)
+            #expect(maxEdgeLuminance(smbImage, edge: .bottom) > 20)
+            // Persisted JPEG bytes must match the cropped image rather than raw EXIF thumbnail bytes
+            let persisted = try #require(PreviewLoader.decodeCGImage(from: smbResult.jpegData))
+            #expect(persisted.width == 160)
+            #expect(persisted.height == 106)
+
+            let localResult = try #require(PreviewLoader.extractImageThumbnail(from: sonyJPG, maxPixelSize: 360))
+            let localImage = try #require(localResult.image)
+            #expect(localImage.width == 160)
+            #expect(localImage.height == 106)
+            #expect(maxEdgeLuminance(localImage, edge: .top) > 20)
+            #expect(maxEdgeLuminance(localImage, edge: .bottom) > 20)
+        }
+
+        let olympusJPG = dir.appendingPathComponent("olympus_om_d_e_m1_mark_ii_85.jpg")
+        if FileManager.default.fileExists(atPath: olympusJPG.path) {
+            let camera = try #require(CameraJPEG.scan(olympusJPG, isCancelled: { false }))
+            let smbImage = try #require(await camera.grid(limit: 360)?.image)
+            #expect(smbImage.width == 120)
+            #expect(smbImage.height == 160)
+
+            let localImage = try #require(PreviewLoader.extractImageThumbnail(from: olympusJPG, maxPixelSize: 360)?.image)
+            #expect(localImage.width == 120)
+            #expect(localImage.height == 160)
+        }
+    }
+
+    @MainActor
+    @Test("Thumbnail cache keys are bumped to v2 without invalidating preview cache keys")
+    func thumbnailCacheKeyBumpedSeparatelyFromPreviews() {
+        let root = URL(fileURLWithPath: "/tmp/cache-key-test")
+        let raw = MediaFile(url: root.appendingPathComponent("DSC0001.ARW"), formatKind: .raw)
+        let jpg = MediaFile(url: root.appendingPathComponent("DSC0001.JPG"), formatKind: .raster)
+        let pair = MediaPair(rawFile: raw, rasterFile: jpg)
+        let item = MediaItem(
+            id: jpg.id,
+            baseName: "DSC0001",
+            directoryURL: root,
+            relativeDirectoryPath: "",
+            kind: .photo,
+            primaryFile: jpg,
+            mediaPair: pair,
+            sidecarURL: nil
+        )
+        let pipeline = MediaPipeline(cacheDirectoryURL: root.appendingPathComponent("cache"), decodedCache: DecodedImageCache())
+        #expect(pipeline.thumbnailCacheKey(for: item, previewSource: .preferRaster).contains("#thumb-v2#"))
+        #expect(pipeline.thumbnailCacheKey(for: item, previewSource: .automatic).contains("#camera-v2#"))
+        #expect(!pipeline.previewCacheKey(for: item, previewSource: .preferRaster).contains("#thumb-v2#"))
+        #expect(pipeline.previewCacheKey(for: item, previewSource: .automatic).contains("#camera-v1#"))
+    }
+
+    private enum ImageEdge { case top, bottom, left, right }
+
+    private func maxEdgeLuminance(_ image: CGImage, edge: ImageEdge) -> Int {
+        let w = image.width, h = image.height
+        guard let ctx = CGContext(
+            data: nil,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ), let ptr = ctx.data?.assumingMemoryBound(to: UInt8.self) else { return 0 }
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        var maxLum = 0
+        switch edge {
+        case .top:
+            for x in 0..<w { let i = x * 4; maxLum = max(maxLum, Int(ptr[i]), Int(ptr[i + 1]), Int(ptr[i + 2])) }
+        case .bottom:
+            for x in 0..<w { let i = ((h - 1) * w + x) * 4; maxLum = max(maxLum, Int(ptr[i]), Int(ptr[i + 1]), Int(ptr[i + 2])) }
+        case .left:
+            for y in 0..<h { let i = y * w * 4; maxLum = max(maxLum, Int(ptr[i]), Int(ptr[i + 1]), Int(ptr[i + 2])) }
+        case .right:
+            for y in 0..<h { let i = (y * w + (w - 1)) * 4; maxLum = max(maxLum, Int(ptr[i]), Int(ptr[i + 1]), Int(ptr[i + 2])) }
+        }
+        return maxLum
+    }
 }

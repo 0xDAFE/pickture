@@ -339,17 +339,19 @@ final class MediaPipeline {
             // A camera preview may come from either member of a pair or from a
             // standalone JPEG's MPF HD entry. It must never satisfy an explicit
             // RAW or Raster request.
+            let cameraVersion = kind == .thumbnail ? "camera-v2" : "camera-v1"
             if actual == .automatic, let pair = item.mediaPair {
-                return "\(pair.rawFile.id)#\(pair.rasterFile.id)#\(kind)#camera-v1#\(maxPixelSize)"
+                return "\(pair.rawFile.id)#\(pair.rasterFile.id)#\(kind)#\(cameraVersion)#\(maxPixelSize)"
             }
             if actual == .automatic, item.isStandaloneJPEG {
-                return "\(file.id)#\(kind)#camera-v1#\(maxPixelSize)"
+                return "\(file.id)#\(kind)#\(cameraVersion)#\(maxPixelSize)"
             }
             let pair = item.isMediaPair ? "#pair-v2" : ""
             // Old paired, DNG, and standalone JPEG previews may contain only the EXIF thumbnail.
+            // Bump thumbnails so cached letterboxed EXIF thumbnails (e.g. Sony 160x120) are regenerated.
             let version = item.supportsAdaptivePreview ? "v4" : "v3"
-            let preview = kind == .preview ? "#preview#\(version)" : ""
-            return "\(file.id)\(pair)\(preview)#\(actual.rawValue)#\(maxPixelSize)"
+            let qualifier = kind == .preview ? "#preview#\(version)" : "#thumb-v2"
+            return "\(file.id)\(pair)\(qualifier)#\(actual.rawValue)#\(maxPixelSize)"
         }
     }
 
