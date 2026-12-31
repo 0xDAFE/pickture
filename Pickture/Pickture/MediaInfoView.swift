@@ -64,7 +64,11 @@ struct MediaInfoView: View {
             List {
                 if let item = session.selectedItem {
                     let _ = session.indexedExifCount
-                    MediaFileSection(item: item, session: session, date: session.captureDate(for: item))
+                    MediaFileSection(
+                        item: item,
+                        session: session,
+                        capture: session.captureTimestamp(for: item)
+                    )
                     CameraSection(
                         metadata: session.exifMetadata(for: item),
                         indexing: session.isExifPreloading
@@ -94,7 +98,10 @@ struct MediaInfoView: View {
 private struct MediaFileSection: View {
     let item: MediaItem
     let session: CullingSession
-    let date: Date?
+    let capture: CaptureTimestamp?
+    @Environment(\.locale) private var locale
+    @Environment(\.calendar) private var calendar
+    @Environment(\.timeZone) private var environmentTimeZone
 
     var body: some View {
         Section {
@@ -119,9 +126,18 @@ private struct MediaFileSection: View {
             .font(.headline)
             .textSelection(.enabled)
 
-            if let date {
+            if let capture {
+                let effectiveTimeZone = capture.timeZone ?? environmentTimeZone
                 Label {
-                    Text(date, format: .dateTime.weekday().month(.wide).day().year().hour().minute().second())
+                    Text(
+                        capture.date.formatted(
+                            CaptureDateDisplay.infoDateTimeFormat(
+                                locale: locale,
+                                calendar: calendar,
+                                timeZone: effectiveTimeZone
+                            )
+                        )
+                    )
                 } icon: {
                     Image(systemName: "calendar")
                 }

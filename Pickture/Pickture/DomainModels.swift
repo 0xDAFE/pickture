@@ -330,6 +330,11 @@ nonisolated enum SyncState: String, Codable, CaseIterable, Hashable, Sendable {
     }
 }
 
+nonisolated struct CaptureTimestamp: Hashable, Sendable {
+    let date: Date
+    let timeZone: TimeZone?
+}
+
 nonisolated struct ExifMetadata: Hashable, Codable, Sendable {
     var cameraModel: String?
     var lensModel: String?
@@ -338,6 +343,7 @@ nonisolated struct ExifMetadata: Hashable, Codable, Sendable {
     var exposureTime: Double?
     var isoSpeedRatings: [Int]
     var dateTimeOriginal: Date?
+    var dateTimeOriginalTimeZoneOffsetSeconds: Int?
 
     init(
         cameraModel: String? = nil,
@@ -346,7 +352,8 @@ nonisolated struct ExifMetadata: Hashable, Codable, Sendable {
         fNumber: Double? = nil,
         exposureTime: Double? = nil,
         isoSpeedRatings: [Int] = [],
-        dateTimeOriginal: Date? = nil
+        dateTimeOriginal: Date? = nil,
+        dateTimeOriginalTimeZoneOffsetSeconds: Int? = nil
     ) {
         self.cameraModel = cameraModel
         self.lensModel = lensModel
@@ -355,6 +362,15 @@ nonisolated struct ExifMetadata: Hashable, Codable, Sendable {
         self.exposureTime = exposureTime
         self.isoSpeedRatings = isoSpeedRatings
         self.dateTimeOriginal = dateTimeOriginal
+        self.dateTimeOriginalTimeZoneOffsetSeconds = dateTimeOriginalTimeZoneOffsetSeconds
+    }
+
+    var captureTimeZone: TimeZone? {
+        dateTimeOriginalTimeZoneOffsetSeconds.flatMap { TimeZone(secondsFromGMT: $0) }
+    }
+
+    var captureTimestamp: CaptureTimestamp? {
+        dateTimeOriginal.map { CaptureTimestamp(date: $0, timeZone: captureTimeZone) }
     }
 
     var isEmpty: Bool {
@@ -368,15 +384,85 @@ nonisolated struct ExifMetadata: Hashable, Codable, Sendable {
     }
 
     func supplementing(with fallback: ExifMetadata) -> ExifMetadata {
-        ExifMetadata(
+        let resolvedDate: Date?
+        let resolvedOffset: Int?
+        if let ownDate = self.dateTimeOriginal {
+            // If primary came from an offset-less source (e.g. bare XMP date) while fallback
+            // carries an explicit capture timezone for the same capture window (<= 26h delta),
+            // prefer fallback's explicit (date, offset) pair so OffsetTimeOriginal is not lost.
+            if self.dateTimeOriginalTimeZoneOffsetSeconds == nil,
+               let fallbackDate = fallback.dateTimeOriginal,
+               let fallbackOffset = fallback.dateTimeOriginalTimeZoneOffsetSeconds,
+               abs(ownDate.timeIntervalSince(fallbackDate)) <= 26 * 3600 {
+                resolvedDate = fallbackDate
+                resolvedOffset = fallbackOffset
+            } else {
+                resolvedDate = ownDate
+                resolvedOffset = self.dateTimeOriginalTimeZoneOffsetSeconds
+            }
+        } else {
+            resolvedDate = fallback.dateTimeOriginal
+            resolvedOffset = fallback.dateTimeOriginalTimeZoneOffsetSeconds
+        }
+
+        return ExifMetadata(
             cameraModel: self.cameraModel ?? fallback.cameraModel,
             lensModel: self.lensModel ?? fallback.lensModel,
             focalLength: self.focalLength ?? fallback.focalLength,
             fNumber: self.fNumber ?? fallback.fNumber,
             exposureTime: self.exposureTime ?? fallback.exposureTime,
             isoSpeedRatings: !self.isoSpeedRatings.isEmpty ? self.isoSpeedRatings : fallback.isoSpeedRatings,
-            dateTimeOriginal: self.dateTimeOriginal ?? fallback.dateTimeOriginal
+            dateTimeOriginal: resolvedDate,
+            dateTimeOriginalTimeZoneOffsetSeconds: resolvedOffset
         )
+    }
+}
+
+nonisolated enum CaptureDateDisplay {
+    private static func baseStyle(
+        date: Date.FormatStyle.DateStyle = .numeric,
+        time: Date.FormatStyle.TimeStyle = .omitted,
+        locale: Locale,
+        calendar: Calendar,
+        timeZone: TimeZone
+    ) -> Date.FormatStyle {
+        var cal = calendar
+        cal.timeZone = timeZone
+        return Date.FormatStyle(date: date, time: time, locale: locale, calendar: cal, timeZone: timeZone)
+    }
+
+    static func viewerDateFormat(
+        locale: Locale = .autoupdatingCurrent,
+        calendar: Calendar = .autoupdatingCurrent,
+        timeZone: TimeZone
+    ) -> Date.FormatStyle {
+        baseStyle(locale: locale, calendar: calendar, timeZone: timeZone)
+            .month(.wide)
+            .day()
+            .year()
+    }
+
+    static func viewerTimeFormat(
+        locale: Locale = .autoupdatingCurrent,
+        calendar: Calendar = .autoupdatingCurrent,
+        timeZone: TimeZone
+    ) -> Date.FormatStyle {
+        baseStyle(date: .omitted, time: .shortened, locale: locale, calendar: calendar, timeZone: timeZone)
+    }
+
+    static func infoDateTimeFormat(
+        locale: Locale = .autoupdatingCurrent,
+        calendar: Calendar = .autoupdatingCurrent,
+        timeZone: TimeZone
+    ) -> Date.FormatStyle {
+        baseStyle(locale: locale, calendar: calendar, timeZone: timeZone)
+            .weekday()
+            .month(.wide)
+            .day()
+            .year()
+            .hour()
+            .minute()
+            .second()
     }
 }
 

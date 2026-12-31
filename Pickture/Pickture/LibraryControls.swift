@@ -84,16 +84,20 @@ struct LibraryFilterStatus: View {
 
 struct ViewerTitle: View {
     let session: CullingSession
+    @Environment(\.locale) private var locale
+    @Environment(\.calendar) private var calendar
+    @Environment(\.timeZone) private var environmentTimeZone
 
     var body: some View {
         if let item = session.selectedItem {
             // The EXIF cache publishes indexing progress in batches.
             let _ = session.indexedExifCount
             VStack(spacing: 1) {
-                if let capture = session.captureDate(for: item) {
-                    Text(capture, format: .dateTime.month(.wide).day().year())
+                if let capture = session.captureTimestamp(for: item) {
+                    let timeZone = capture.timeZone ?? environmentTimeZone
+                    Text(capture.date.formatted(CaptureDateDisplay.viewerDateFormat(locale: locale, calendar: calendar, timeZone: timeZone)))
                         .font(.headline)
-                    Text(capture, style: .time)
+                    Text(capture.date.formatted(CaptureDateDisplay.viewerTimeFormat(locale: locale, calendar: calendar, timeZone: timeZone)))
                         .font(.caption)
                 } else {
                     Text(item.displayFileName)

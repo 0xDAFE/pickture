@@ -1,5 +1,7 @@
 #if os(iOS) && targetEnvironment(simulator)
+import ImageIO
 import UIKit
+import UniformTypeIdentifiers
 import XCTest
 
 final class FilmstripGestureTests: XCTestCase {
@@ -190,6 +192,117 @@ final class FilmstripGestureTests: XCTestCase {
         let canvas = app.buttons["PhotoCanvas"].firstMatch
         XCTAssertTrue(canvas.waitForExistence(timeout: 3))
         XCTAssertTrue(canvas.label.contains("Frame7"), canvas.label)
+    }
+    @MainActor
+    func testViewerAndInfoDisplayCaptureLocalExifTime() throws {
+        continueAfterFailure = false
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let photos = root.appending(path: "Photos")
+        try FileManager.default.createDirectory(at: photos, withIntermediateDirectories: true)
+
+        func writeJPEG(name: String, dateTimeOriginal: String, offsetTimeOriginal: String?, color: UIColor) throws {
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            let renderer = UIGraphicsImageRenderer(size: CGSize(width: 400, height: 300), format: format)
+            let image = renderer.image { ctx in
+                color.setFill()
+                ctx.fill(CGRect(x: 0, y: 0, width: 400, height: 300))
+            }
+            let cgImage = try XCTUnwrap(image.cgImage)
+            let url = photos.appending(path: name)
+            let dest = try XCTUnwrap(CGImageDestinationCreateWithURL(url as CFURL, UTType.jpeg.identifier as CFString, 1, nil))
+            var exif: [CFString: Any] = [
+                kCGImagePropertyExifDateTimeOriginal: dateTimeOriginal,
+                kCGImagePropertyExifDateTimeDigitized: dateTimeOriginal
+            ]
+            if let offsetTimeOriginal {
+                exif[kCGImagePropertyExifOffsetTimeOriginal] = offsetTimeOriginal
+                exif[kCGImagePropertyExifOffsetTimeDigitized] = offsetTimeOriginal
+                exif[kCGImagePropertyExifOffsetTime] = offsetTimeOriginal
+            }
+            let props: [CFString: Any] = [
+                kCGImagePropertyTIFFDictionary: [
+                    kCGImagePropertyTIFFModel: "Sony A7RV",
+                    kCGImagePropertyTIFFDateTime: dateTimeOriginal
+                ],
+                kCGImagePropertyExifDictionary: exif
+            ]
+            CGImageDestinationAddImage(dest, cgImage, props as CFDictionary)
+            XCTAssertTrue(CGImageDestinationFinalize(dest))
+        }
+
+        try writeJPEG(name: "01_tokyo.jpg", dateTimeOriginal: "2026:12:30 14:30:00", offsetTimeOriginal: "+09:00", color: .systemBlue)
+        try writeJPEG(name: "02_local.jpg", dateTimeOriginal: "2026:12:30 16:45:00", offsetTimeOriginal: nil, color: .systemOrange)
+        try writeJPEG(name: "03_california.jpg", dateTimeOriginal: "2026:07:15 09:00:00", offsetTimeOriginal: "-07:00", color: .systemGreen)
+
+        let app = XCUIApplication()
+        app.launchEnvironment["PICKTURE_UI_TEST_ROOT"] = root.path()
+        app.launchArguments = ["-library.gridStyle", "square", "-library.zoom", "2"]
+        app.launch()
+        addTeardownBlock { @MainActor in
+            app.terminate()
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        let cases: [(prefix: String, expectedHeaderTimes: [String], expectedInfoTimes: [String], expectedDay: String)] = [
+            ("01_tokyo", ["14:30", "2:30"], ["14:30:00", "2:30:00"], "30"),
+            ("02_local", ["16:45", "4:45"], ["16:45:00", "4:45:00"], "30"),
+            ("03_california", ["09:00", "9:00"], ["09:00:00", "9:00:00"], "15")
+        ]
+
+        // Open first photo from the grid, then step through via filmstrip thumbnails
+        let firstGridPhoto = app.buttons.matching(NSPredicate(format: "label BEGINSWITH '01_tokyo'")).firstMatch
+        XCTAssertTrue(firstGridPhoto.waitForExistence(timeout: 8))
+        firstGridPhoto.tap()
+        XCTAssertTrue(app.buttons["PhotoCanvas"].waitForExistence(timeout: 5))
+
+        for (index, item) in cases.enumerated() {
+            if index > 0 {
+                let strip = app.scrollViews["Thumbnails"].firstMatch
+                XCTAssertTrue(strip.waitForExistence(timeout: 4))
+                let thumb = strip.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", item.prefix)).firstMatch
+                XCTAssertTrue(thumb.waitForExistence(timeout: 4))
+                thumb.tap()
+            }
+
+            let headerPredicate = NSPredicate(
+                format: "label CONTAINS %@ OR label CONTAINS %@",
+                item.expectedHeaderTimes[0],
+                item.expectedHeaderTimes[1]
+            )
+            let headerElement = app.navigationBars.descendants(matching: .any).matching(headerPredicate).firstMatch
+            XCTAssertTrue(
+                headerElement.waitForExistence(timeout: 5),
+                "Expected ViewerTitle header to display \(item.expectedHeaderTimes) for \(item.prefix)"
+            )
+            XCTAssertTrue(
+                headerElement.label.contains(item.expectedDay),
+                "Expected day \(item.expectedDay) in header '\(headerElement.label)' for \(item.prefix)"
+            )
+
+            let infoButton = app.buttons["MediaInfo"].firstMatch
+            XCTAssertTrue(infoButton.waitForExistence(timeout: 4))
+            infoButton.tap()
+
+            let infoPredicate = NSPredicate(
+                format: "label CONTAINS %@ OR label CONTAINS %@",
+                item.expectedInfoTimes[0],
+                item.expectedInfoTimes[1]
+            )
+            let infoDateText = app.staticTexts.matching(infoPredicate).firstMatch
+            XCTAssertTrue(
+                infoDateText.waitForExistence(timeout: 5),
+                "Expected Info sheet to display \(item.expectedInfoTimes) for \(item.prefix)"
+            )
+            XCTAssertTrue(
+                infoDateText.label.contains(item.expectedDay),
+                "Expected day \(item.expectedDay) in '\(infoDateText.label)' for \(item.prefix)"
+            )
+
+            let doneButton = app.buttons["Done"].firstMatch
+            XCTAssertTrue(doneButton.waitForExistence(timeout: 3))
+            doneButton.tap()
+        }
     }
 }
 #endif

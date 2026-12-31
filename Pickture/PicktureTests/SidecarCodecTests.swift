@@ -328,6 +328,62 @@ struct SidecarCodecTests {
         #expect(exif.exposureTime == 0.002) // 1/500
         #expect(exif.isoSpeedRatings == [100])
         #expect(exif.dateTimeOriginal != nil)
+        #expect(exif.dateTimeOriginalTimeZoneOffsetSeconds == 0)
+    }
+
+    @Test("Parse EXIF capture date from XMP preserves explicit timezone offset and interprets offset-less dates in local time")
+    func parseExifDateTimezoneFromXMP() throws {
+        let withOffsetXML = """
+        <x:xmpmeta xmlns:x="adobe:ns:meta/">
+         <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+          <rdf:Description rdf:about=""
+            xmlns:exif="http://ns.adobe.com/exif/1.0/"
+            exif:DateTimeOriginal="2026-07-15T09:00:00-07:00"/>
+         </rdf:RDF>
+        </x:xmpmeta>
+        """
+        let withOffset = try SidecarCodec.parse(data: Data(withOffsetXML.utf8)).exif
+        let pdtDate = try #require(withOffset.dateTimeOriginal)
+        #expect(withOffset.dateTimeOriginalTimeZoneOffsetSeconds == -7 * 3600)
+        var utcCal = Calendar(identifier: .gregorian)
+        utcCal.timeZone = TimeZone(secondsFromGMT: 0)!
+        let utcComps = utcCal.dateComponents([.year, .month, .day, .hour, .minute], from: pdtDate)
+        #expect(utcComps.year == 2026 && utcComps.month == 7 && utcComps.day == 15 && utcComps.hour == 16 && utcComps.minute == 0)
+
+        let noOffsetXML = """
+        <x:xmpmeta xmlns:x="adobe:ns:meta/">
+         <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+          <rdf:Description rdf:about=""
+            xmlns:exif="http://ns.adobe.com/exif/1.0/"
+            exif:DateTimeOriginal="2026-12-30T16:45:00"/>
+         </rdf:RDF>
+        </x:xmpmeta>
+        """
+        let noOffset = try SidecarCodec.parse(data: Data(noOffsetXML.utf8)).exif
+        let localDate = try #require(noOffset.dateTimeOriginal)
+        #expect(noOffset.dateTimeOriginalTimeZoneOffsetSeconds == nil)
+        var localCal = Calendar(identifier: .gregorian)
+        localCal.timeZone = TimeZone.current
+        let localComps = localCal.dateComponents([.year, .month, .day, .hour, .minute], from: localDate)
+        #expect(localComps.year == 2026 && localComps.month == 12 && localComps.day == 30 && localComps.hour == 16 && localComps.minute == 45)
+
+        // Empty or invalid exif:DateTimeOriginal must fall back to photoshop:DateCreated / xmp:CreateDate
+        let emptyOriginalXML = """
+        <x:xmpmeta xmlns:x="adobe:ns:meta/">
+         <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+          <rdf:Description rdf:about=""
+            xmlns:exif="http://ns.adobe.com/exif/1.0/"
+            xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/"
+            xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+            exif:DateTimeOriginal=""
+            photoshop:DateCreated="2026-08-01T11:20:00+02:00"
+            xmp:CreateDate="2026-08-02T12:00:00Z"/>
+         </rdf:RDF>
+        </x:xmpmeta>
+        """
+        let fallbackExif = try SidecarCodec.parse(data: Data(emptyOriginalXML.utf8)).exif
+        #expect(fallbackExif.dateTimeOriginal != nil)
+        #expect(fallbackExif.dateTimeOriginalTimeZoneOffsetSeconds == 2 * 3600)
     }
 
     // MARK: - Round-Trip Updating & Third-Party Node Preservation
