@@ -417,7 +417,7 @@ struct CullingSessionDiscoveryAndCacheTests {
         #expect(embeddedResult.strategy == .embeddedPreview)
         #expect(!embeddedResult.jpegData.isEmpty)
 
-        // Local Filmstrip previews should not stop at a tiny EXIF thumbnail.
+        // Filmstrip previews should not stop at a tiny EXIF thumbnail, even on network shares.
         let raster = root.appendingPathComponent("camera.jpg")
         try (embeddedData as Data).write(to: raster)
         let local = try #require(await PreviewLoader.extractImageThumbnailAsync(from: raster, maxPixelSize: 2048))
@@ -425,7 +425,12 @@ struct CullingSessionDiscoveryAndCacheTests {
         let remote = try #require(await PreviewLoader.extractImageThumbnailAsync(
             from: raster, maxPixelSize: 2048, allowFullDecodeFallback: false
         ))
-        #expect(remote.strategy == .embeddedPreview)
+        #expect(remote.image?.width == cgImage.width)
+        #expect(remote.strategy == .fullDecodeFallback)
+        let remoteGrid = try #require(await PreviewLoader.extractImageThumbnailAsync(
+            from: raster, maxPixelSize: 360, allowFullDecodeFallback: false
+        ))
+        #expect(remoteGrid.strategy == .embeddedPreview)
 
         // 1b. Verify a spec-compliant 2-IFD DNG (IFD0 reduced-resolution preview + SubIFD0 16-bit Bayer CFA sensor data)
         let twoIFDDNGURL = root.appendingPathComponent("DSC0998_TWO_IFD.DNG")
@@ -1215,27 +1220,13 @@ struct CullingSessionDiscoveryAndCacheTests {
             return nil
         }
 
-        let fileManager = FileManager.default
-        let relativePath = "testfiles/raws/P9227357.ORF"
-
-        // 1. Check current working directory
-        let cwdCandidate = URL(fileURLWithPath: fileManager.currentDirectoryPath).appendingPathComponent(relativePath)
-        if fileManager.fileExists(atPath: cwdCandidate.path) {
-            return cwdCandidate
-        }
-
-        // 2. Walk upwards from current source file directory
-        var dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-        for _ in 0..<6 {
-            let candidate = dir.appendingPathComponent(relativePath)
-            if fileManager.fileExists(atPath: candidate.path) {
-                return candidate
-            }
-            let parent = dir.deletingLastPathComponent()
-            if parent.path == dir.path { break }
-            dir = parent
-        }
-        return nil
+        // Optional local-only fixture (gitignored — do not commit):
+        // https://img.photographyblog.com/reviews/olympus_om_d_e_m1_mark_ii/photos/olympus_om_d_e_m1_mark_ii_85.orf
+        let candidate = URL(fileURLWithPath: #filePath)
+            .resolvingSymlinksInPath()
+            .deletingLastPathComponent() // PicktureTests
+            .appendingPathComponent("Fixtures/RAW/olympus_om_d_e_m1_mark_ii_85.orf")
+        return FileManager.default.fileExists(atPath: candidate.path) ? candidate : nil
     }
 
     @Test("RAW preview extraction respects container orientation 6 and 8 for embedded previews and preserves raster/landscape")
@@ -1281,7 +1272,7 @@ struct CullingSessionDiscoveryAndCacheTests {
         #expect(asyncDecoded8.height > asyncDecoded8.width)
         #expect(asyncDecoded8.aspectRatio < 1.0)
 
-        // 2. Real RAW sample: if testfiles/raws/P9227357.ORF exists on disk and is readable, assert it decodes in portrait
+        // 2. Real RAW sample: if Fixtures/RAW/olympus_om_d_e_m1_mark_ii_85.orf exists on disk and is readable, assert it decodes in portrait
         if let orfURL = findORFTestFileURL(),
            let handle = try? FileHandle(forReadingFrom: orfURL) {
             try? handle.close()

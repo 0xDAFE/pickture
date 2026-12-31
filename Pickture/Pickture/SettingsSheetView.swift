@@ -234,7 +234,7 @@ struct SettingsSheetView: View {
                 }
 
                 Section("Preview & Discovery Defaults") {
-                    Picker("Default Preview Source", selection: $session.previewSource) {
+                    Picker("Default Preview Source", selection: $session.previewPreference) {
                         ForEach(PreviewSource.allCases, id: \.self) { source in
                             Text(source.displayName).tag(source)
                         }

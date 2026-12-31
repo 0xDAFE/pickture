@@ -480,6 +480,280 @@ struct SMBIOPerformanceRegressionTests {
         return rafData
     }
 
+    @Test("SMB pairs keep the cheap grid thumbnail, use the camera preview and fetch the actual raster on demand")
+    @MainActor
+    func networkPairPreviewQuality() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let raw = root.appendingPathComponent("camera.raf")
+        let jpeg = root.appendingPathComponent("camera.jpg")
+        try makeRAF(embedding: makeJPEGData(width: 1616, height: 1080, orientation: 1)).write(to: raw)
+        let bytes = NSMutableData()
+        let destination = try #require(CGImageDestinationCreateWithData(
+            bytes as CFMutableData, UTType.jpeg.identifier as CFString, 1, nil
+        ))
+        CGImageDestinationAddImage(destination, makeTestCGImage(width: 3000, height: 2000),
+                                   [kCGImageDestinationEmbedThumbnail: true] as CFDictionary)
+        try #require(CGImageDestinationFinalize(destination))
+        try (bytes as Data).write(to: jpeg)
+
+        let session = CullingSession(storageRootURL: root.appendingPathComponent(".store"), decodedCache: DecodedImageCache())
+        try session.openFolder(at: root)
+        let item = try #require(session.items.first)
+        try #require(item.isMediaPair)
+        #expect(session.previewSource == .preferRaster)
+        session.setStorageVolumeProfile(.networkShare)
+        let pipeline = session.mediaPipeline
+        await pipeline.applyStorageVolumeProfile(.networkShare)
+        #expect(session.previewRepresentation(for: item) == .cameraPreview)
+        #expect(session.thumbnailSource == .preferRaster)
+        let grid = try #require(await session.loadThumbnailImage(for: item))
+        #expect(grid.width < 360)
+
+        // On a slow link a speculative read must not occupy the only
+        // decode permit while the user navigates to another item.
+        await pipeline.prefetchPreview(for: item, previewSource: session.previewSource)
+        #expect(await session.cachedPreviewImage(for: item) == nil)
+        session.setPreviewSource(.preferRAW)
+        #expect(session.previewRepresentation(for: item) == .rawPreview)
+        session.setPreviewSource(.automatic)
+
+        // Simulate a persisted raster EXIF thumbnail from an earlier release.
+        let oldKey = "\(jpeg.path)#pair-v2#preview#v3#preferRaster#2048"
+        await pipeline.cache.storeData(makeJPEGData(width: 160, height: 120), forKey: oldKey)
+        let offline = root.appendingPathComponent("offline")
+        try FileManager.default.moveItem(at: raw, to: offline)
+        #expect(await session.loadPreviewImage(for: item) == nil)
+        #expect(await session.cachedPreviewImage(for: item) == nil)
+        #expect(await pipeline.cachedPreviewImage(for: item, previewSource: .preferRaster) == nil)
+        try FileManager.default.moveItem(at: offline, to: raw)
+        let preview = try #require(await session.loadPreviewImage(for: item))
+        #expect(preview.width == 1616)
+        #expect(preview.height == 1080)
+        #expect(session.inMemoryFullRAWImage(for: item) == nil)
+
+        session.togglePreviewSource()
+        #expect(session.previewRepresentation(for: item) == .raster)
+        await pipeline.prefetchPreview(for: item, previewSource: session.previewSource)
+        #expect(await session.cachedPreviewImage(for: item) == nil)
+        let raster = try #require(await session.loadPreviewImageData(for: item))
+        #expect(PreviewLoader.decodeCGImage(from: raster)?.width == 2048)
+        session.togglePreviewSource()
+        // The OS can evict either decoded image while the raster is open.
+        await pipeline.flushIndexImmediately()
+        #expect(await session.cachedPreviewImage(for: item)?.width == 1616)
+        #expect(await session.cachedThumbnailImage(for: item)?.width == grid.width)
+        session.setStorageVolumeProfile(.removableMedia)
+        #expect(session.previewSource == .preferRaster)
+        session.setPreviewSource(.preferRaster)
+        session.setStorageVolumeProfile(.networkShare)
+        #expect(session.previewSource == .preferRaster)
+    }
+
+    @Test("Cold Filmstrip defers network thumbnails through selection and source changes")
+    @MainActor
+    func filmstripDefersColdThumbnails() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let jpeg = makeJPEGData(width: 1620, height: 1080)
+        let raw = makeRAF(embedding: jpeg)
+        try raw.write(to: root.appendingPathComponent("first.raf"))
+        try raw.write(to: root.appendingPathComponent("second.raf"))
+        try jpeg.write(to: root.appendingPathComponent("second.jpg"))
+        let session = CullingSession(storageRootURL: root.appendingPathComponent(".store"), decodedCache: DecodedImageCache())
+        try session.openFolder(at: root)
+        session.setStorageVolumeProfile(.networkShare)
+        await session.mediaPipeline.applyStorageVolumeProfile(.networkShare)
+        let first = try #require(session.items.first { !$0.isMediaPair })
+        let second = try #require(session.items.first { $0.isMediaPair })
+        session.selectedItemID = first.id
+        session.setViewMode(.filmstrip)
+        #expect(await session.loadThumbnailImage(for: first) == nil)
+        #expect(await session.loadThumbnailImage(for: second) == nil)
+        #expect(await session.loadFilmstripPreview(for: first)?.width == 1620)
+        #expect(await session.loadThumbnailImage(for: first)?.width == 360)
+        session.selectedItemID = second.id
+        #expect(await session.loadThumbnailImage(for: first)?.width == 360)
+        #expect(await session.loadThumbnailImage(for: second) == nil)
+        #expect(await session.loadFilmstripPreview(for: second)?.width == 1620)
+        session.togglePreviewSource()
+        #expect(await session.loadThumbnailImage(for: second) == nil)
+        #expect(await session.loadFilmstripPreview(for: second)?.width == 1620)
+        #expect(await session.loadThumbnailImage(for: second)?.width == 360)
+    }
+
+    @Test("Automatic selects the HD entry after VGA and falls back to RAW on an invalid MPF range")
+    @MainActor
+    func multiplePairedJPEGPreviews() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let raw = root.appendingPathComponent("capture.raf")
+        let jpeg = root.appendingPathComponent("capture.jpg")
+        try makeRAF(embedding: makeJPEGData(width: 1800, height: 1200, orientation: 1)).write(to: raw)
+        let primary = makeJPEGData(width: 2400, height: 1600)
+        let vga = makeJPEGData(width: 640, height: 424)
+        let hd = makeJPEGData(width: 1620, height: 1080)
+        // MP index TIFF with three 16-byte records beginning at offset 26.
+        var index = Data(count: 74)
+        index[0] = 0x49
+        index[1] = 0x49
+        writeUInt16LE(42, to: &index, at: 2)
+        writeUInt32LE(8, to: &index, at: 4)
+        writeUInt16LE(1, to: &index, at: 8)
+        writeUInt16LE(0xb002, to: &index, at: 10)
+        writeUInt16LE(7, to: &index, at: 12)
+        writeUInt32LE(48, to: &index, at: 14)
+        writeUInt32LE(26, to: &index, at: 18)
+        let offset = UInt32(index.count + primary.count - 2)
+        writeUInt32LE(0x010001, to: &index, at: 42)
+        writeUInt32LE(UInt32(vga.count), to: &index, at: 46)
+        writeUInt32LE(offset, to: &index, at: 50)
+        writeUInt32LE(0x010002, to: &index, at: 58)
+        writeUInt32LE(UInt32(hd.count), to: &index, at: 62)
+        writeUInt32LE(offset + UInt32(vga.count), to: &index, at: 66)
+        var bytes = Data([0xff, 0xd8, 0xff, 0xe2, 0, 80, 0x4d, 0x50, 0x46, 0])
+        bytes.append(index)
+        bytes.append(primary.dropFirst(2))
+        bytes.append(vga)
+        bytes.append(hd)
+        try bytes.write(to: jpeg)
+        let items = try MediaDiscovery.discoverItems(inSingleDirectory: root, rootURL: root)
+        let item = try #require(items.first)
+        let pipeline = MediaPipeline(cacheDirectoryURL: root.appendingPathComponent("cache"), decodedCache: DecodedImageCache())
+        await pipeline.applyStorageVolumeProfile(.networkShare)
+        #expect(await pipeline.loadPreviewImage(for: item, previewSource: .automatic)?.width == 1620)
+        #expect(await pipeline.loadPreviewImage(for: item, previewSource: .preferRAW)?.width == 1800)
+        #expect(await pipeline.loadPreviewImage(for: item, previewSource: .preferRaster)?.width == 2048)
+        await pipeline.clearCache()
+        try bytes.dropLast(hd.count).write(to: jpeg)
+        // A malformed HD pointer must not hide a still-readable VGA preview.
+        #expect(await pipeline.intermediatePreview(for: item, previewSource: .automatic)?.width == 640)
+        #expect(await pipeline.loadPreviewImage(for: item, previewSource: .automatic)?.width == 1800)
+    }
+
+    @Test("Standalone JPEGs on SMB use MPF HD, keep VGA fallback, invalidate v3 thumbnails, and defer cold strip loads")
+    @MainActor
+    func standaloneJPEGAdaptivePreviewAndFallback() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        func makePrimaryWithEXIFThumbnail(width: Int, height: Int) throws -> Data {
+            let bytes = NSMutableData()
+            let dest = try #require(CGImageDestinationCreateWithData(
+                bytes as CFMutableData, UTType.jpeg.identifier as CFString, 1, nil
+            ))
+            CGImageDestinationAddImage(dest, makeTestCGImage(width: width, height: height),
+                                       [kCGImageDestinationEmbedThumbnail: true] as CFDictionary)
+            try #require(CGImageDestinationFinalize(dest))
+            return bytes as Data
+        }
+
+        let mpfURL = root.appendingPathComponent("mpf.jpg")
+        let plainURL = root.appendingPathComponent("plain.jpg")
+        let primary = try makePrimaryWithEXIFThumbnail(width: 2400, height: 1600)
+        try primary.write(to: plainURL)
+
+        let vga = makeJPEGData(width: 640, height: 424)
+        let hd = makeJPEGData(width: 1620, height: 1080)
+        var index = Data(count: 74)
+        index[0] = 0x49
+        index[1] = 0x49
+        writeUInt16LE(42, to: &index, at: 2)
+        writeUInt32LE(8, to: &index, at: 4)
+        writeUInt16LE(1, to: &index, at: 8)
+        writeUInt16LE(0xb002, to: &index, at: 10)
+        writeUInt16LE(7, to: &index, at: 12)
+        writeUInt32LE(48, to: &index, at: 14)
+        writeUInt32LE(26, to: &index, at: 18)
+        let offset = UInt32(index.count + primary.count - 2)
+        writeUInt32LE(0x010001, to: &index, at: 42)
+        writeUInt32LE(UInt32(vga.count), to: &index, at: 46)
+        writeUInt32LE(offset, to: &index, at: 50)
+        writeUInt32LE(0x010002, to: &index, at: 58)
+        writeUInt32LE(UInt32(hd.count), to: &index, at: 62)
+        writeUInt32LE(offset + UInt32(vga.count), to: &index, at: 66)
+        var mpfBytes = Data([0xff, 0xd8, 0xff, 0xe2, 0, 80, 0x4d, 0x50, 0x46, 0])
+        mpfBytes.append(index)
+        mpfBytes.append(primary.dropFirst(2))
+        mpfBytes.append(vga)
+        mpfBytes.append(hd)
+        try mpfBytes.write(to: mpfURL)
+
+        let session = CullingSession(storageRootURL: root.appendingPathComponent(".store"), decodedCache: DecodedImageCache())
+        try session.openFolder(at: root)
+        let mpfItem = try #require(session.items.first { $0.baseName == "mpf" })
+        let plainItem = try #require(session.items.first { $0.baseName == "plain" })
+        #expect(session.previewRepresentation(for: mpfItem) == .raster)
+
+        session.setStorageVolumeProfile(.networkShare)
+        let pipeline = session.mediaPipeline
+        await pipeline.applyStorageVolumeProfile(.networkShare)
+        #expect(mpfItem.isStandaloneJPEG)
+        #expect(session.previewRepresentation(for: mpfItem) == .cameraPreview)
+        #expect(session.previewRepresentation(for: plainItem) == .cameraPreview)
+        #expect(session.canDisplayFullRAW(for: mpfItem) == false)
+
+        // Old v3 standalone JPEG preview cache must not satisfy v4.
+        let oldPlainKey = "\(plainURL.path)#preview#v3#preferRaster#2048"
+        await pipeline.cache.storeData(makeJPEGData(width: 160, height: 120), forKey: oldPlainKey)
+
+        // Cold Filmstrip defers neighboring thumbnail loads until the selected standalone JPEG completes.
+        session.selectedItemID = mpfItem.id
+        session.setViewMode(.filmstrip)
+        #expect(session.deferFilmstripDownloads)
+        #expect(await session.loadThumbnailImage(for: mpfItem) == nil)
+        #expect(await session.loadThumbnailImage(for: plainItem) == nil)
+        #expect(await pipeline.intermediatePreview(for: mpfItem, previewSource: .automatic) == nil)
+        let mpfPreview = try #require(await session.loadFilmstripPreview(for: mpfItem))
+        #expect(mpfPreview.width == 1620)
+        #expect(mpfPreview.height == 1080)
+        #expect(!session.deferFilmstripDownloads)
+
+        // Explicit Raster toggle switches to the full 2048 px JPEG under its own cache key.
+        let autoKey = pipeline.previewCacheKey(for: mpfItem, previewSource: .automatic)
+        let rasterKey = pipeline.previewCacheKey(for: mpfItem, previewSource: .preferRaster)
+        #expect(autoKey != rasterKey)
+        session.togglePreviewSource()
+        #expect(session.previewRepresentation(for: mpfItem) == .raster)
+        #expect(session.deferFilmstripDownloads)
+        let mpfRaster = try #require(await session.loadFilmstripPreview(for: mpfItem))
+        #expect(mpfRaster.width == 2048)
+        #expect(!session.deferFilmstripDownloads)
+        await pipeline.prefetchPreview(for: plainItem, previewSource: .preferRaster)
+        #expect(await pipeline.cachedPreviewImage(for: plainItem, previewSource: .preferRaster) == nil)
+        session.togglePreviewSource()
+        #expect(await session.cachedPreviewImage(for: mpfItem)?.width == 1620)
+
+        // Grid thumbnail for standalone plain JPEG stays compact, while Filmstrip decodes 2048 px (not 160x120).
+        let plainGrid = try #require(await pipeline.loadThumbnailImage(for: plainItem, previewSource: .preferRaster))
+        #expect(max(plainGrid.width, plainGrid.height) <= 360)
+        let plainPreview = try #require(await pipeline.loadPreviewImage(for: plainItem, previewSource: .automatic))
+        #expect(plainPreview.width == 2048)
+
+        // Broken MPF HD pointer keeps VGA intermediate and falls back to the 2048 px main JPEG.
+        await pipeline.clearCache()
+        try mpfBytes.dropLast(hd.count).write(to: mpfURL)
+        #expect(await pipeline.intermediatePreview(for: mpfItem, previewSource: .automatic)?.width == 640)
+        #expect(await pipeline.loadPreviewImage(for: mpfItem, previewSource: .automatic)?.width == 2048)
+    }
+
+    @Test("Automatic rejects a thumbnail-only RAW and retries when the camera preview becomes available")
+    @MainActor
+    func rejectTinyFinalPreview() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("capture.raf")
+        try makeRAF(embedding: makeJPEGData(width: 160, height: 120, orientation: 1)).write(to: url)
+        let items = try MediaDiscovery.discoverItems(inSingleDirectory: root, rootURL: root)
+        let item = try #require(items.first)
+        let pipeline = MediaPipeline(cacheDirectoryURL: root.appendingPathComponent("cache"))
+        await pipeline.applyStorageVolumeProfile(.networkShare)
+        #expect(await pipeline.loadPreviewImage(for: item, previewSource: .automatic) == nil)
+        #expect(await pipeline.loadPreviewImageData(for: item, previewSource: .automatic) == nil)
+        try makeRAF(embedding: makeJPEGData(width: 1620, height: 1080, orientation: 1)).write(to: url)
+        #expect(await pipeline.loadPreviewImage(for: item, previewSource: .automatic)?.width == 1620)
+    }
+
     @Test("A temporary RAW failure cannot promote the paired JPEG into the RAW grid cache")
     @MainActor
     func pairedPreviewRecovery() async throws {

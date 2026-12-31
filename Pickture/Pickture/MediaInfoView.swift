@@ -142,7 +142,7 @@ private struct MediaFileSection: View {
                     Image(systemName: "calendar")
                 }
             }
-            if item.hasRAWFile {
+            if item.hasRAWFile || (item.isStandaloneJPEG && session.storageVolumeProfile == .networkShare) {
                 LabeledContent("Preview", value: session.previewRepresentation(for: item).titleText)
             }
         }

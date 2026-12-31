@@ -123,13 +123,29 @@ nonisolated struct MediaItem: Identifiable, Hashable, Codable, Sendable {
         switch source {
         case .preferRaster:
             return pair.rasterFile
-        case .preferRAW:
+        case .preferRAW, .automatic:
             return pair.rawFile
         }
     }
 
     var hasRAWFile: Bool {
         mediaPair?.rawFile != nil || primaryFile.formatKind == .raw
+    }
+
+    var cameraJPEGFile: MediaFile? {
+        let candidate = mediaPair?.rasterFile ?? (mediaPair == nil && kind == .photo ? primaryFile : nil)
+        guard let candidate, ["jpg", "jpeg"].contains(candidate.fileExtension.lowercased()) else {
+            return nil
+        }
+        return candidate
+    }
+
+    var isStandaloneJPEG: Bool {
+        mediaPair == nil && cameraJPEGFile != nil
+    }
+
+    var supportsAdaptivePreview: Bool {
+        hasRAWFile || isStandaloneJPEG
     }
 
     func accessibilitySummary(curation: CurationMetadata, syncState: SyncState) -> String {
@@ -163,11 +179,13 @@ nonisolated enum SubfolderMode: String, Codable, CaseIterable, Hashable, Sendabl
 }
 
 nonisolated enum PreviewSource: String, Codable, CaseIterable, Hashable, Sendable {
+    case automatic
     case preferRaster
     case preferRAW
 
     var displayName: String {
         switch self {
+        case .automatic: return "Automatic"
         case .preferRaster: return "Raster (JPEG/HEIC)"
         case .preferRAW: return "RAW Embedded Preview"
         }
@@ -175,6 +193,7 @@ nonisolated enum PreviewSource: String, Codable, CaseIterable, Hashable, Sendabl
 
     var shortLabel: String {
         switch self {
+        case .automatic: return "Auto"
         case .preferRaster: return "Raster"
         case .preferRAW: return "RAW"
         }
@@ -183,6 +202,7 @@ nonisolated enum PreviewSource: String, Codable, CaseIterable, Hashable, Sendabl
 
 nonisolated enum PreviewRepresentation: String, Codable, CaseIterable, Hashable, Sendable {
     case raster
+    case cameraPreview
     case rawPreview
     case fullRAW
 }

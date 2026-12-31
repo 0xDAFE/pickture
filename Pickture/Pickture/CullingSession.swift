@@ -229,6 +229,7 @@ final class CullingSession: CullingInteractionTarget {
         didSet {
             guard selectedItemID != oldValue else { return }
             displayedFullRAW = nil
+            completedFilmstripPreviewKey = nil
             triggerPrefetch()
         }
     }
@@ -349,18 +350,29 @@ final class CullingSession: CullingInteractionTarget {
     var isResetSyncStoreAlertPresented: Bool = false
     var activeConflictItemID: String?
     var subfolderMode: SubfolderMode = .immediate
-    var previewSource: PreviewSource = .preferRaster {
+    // An explicit source choice survives folder changes. Automatic keeps the
+    // Grid cheap while Filmstrip picks a larger camera preview.
+    var previewPreference: PreviewSource = .automatic {
         didSet {
             if previewSource == .preferRaster, selectedItem?.isMediaPair == true {
                 displayedFullRAW = nil
             }
+            triggerPrefetch()
         }
+    }
+    var previewSource: PreviewSource {
+        get { previewPreference == .automatic ? storageVolumeProfile.defaultPreviewSource : previewPreference }
+        set { previewPreference = newValue }
+    }
+    var thumbnailSource: PreviewSource {
+        previewPreference == .automatic ? .preferRaster : previewPreference
     }
     var isBorderTapNavigationEnabled: Bool = true
     var viewMode: ViewMode = .grid {
         didSet {
             guard viewMode != oldValue else { return }
             if viewMode == .grid {
+                completedFilmstripPreviewKey = nil
                 displayedFullRAW = nil
                 isPhotoFocusModeEnabled = false
                 clearZoomLock()
@@ -476,13 +488,15 @@ final class CullingSession: CullingInteractionTarget {
     }
 
     func togglePreviewSource() {
-        previewSource = (previewSource == .preferRaster) ? .preferRAW : .preferRaster
-        triggerPrefetch()
+        if previewSource == .preferRaster {
+            previewPreference = storageVolumeProfile == .networkShare ? .automatic : .preferRAW
+        } else {
+            previewPreference = storageVolumeProfile == .networkShare ? .preferRaster : .automatic
+        }
     }
 
     func setPreviewSource(_ source: PreviewSource) {
         previewSource = source
-        triggerPrefetch()
     }
 
     func toggleBorderTapNavigation() {
@@ -538,7 +552,7 @@ final class CullingSession: CullingInteractionTarget {
     }
 
     func thumbnailAspectRatio(for item: MediaItem, previewSource: PreviewSource? = nil) -> CGFloat {
-        let source = previewSource ?? self.previewSource
+        let source = previewSource ?? self.thumbnailSource
         let key = aspectRatioKey(for: item, previewSource: source)
         if let cachedRatio = thumbnailAspectRatios[key] {
             return cachedRatio
@@ -567,10 +581,10 @@ final class CullingSession: CullingInteractionTarget {
         pixelHeight: Int? = nil
     ) {
         guard !ratio.isNaN && !ratio.isInfinite && ratio > 0 else { return }
-        let source = previewSource ?? self.previewSource
+        let source = previewSource ?? self.thumbnailSource
         let key = aspectRatioKey(for: item, previewSource: source)
         storeAspectRatioIfChanged(ratio, forKey: key)
-        if source == self.previewSource {
+        if source == self.thumbnailSource {
             storeAspectRatioIfChanged(ratio, forKey: item.id)
         }
 
@@ -585,7 +599,7 @@ final class CullingSession: CullingInteractionTarget {
     func recordThumbnailAspectRatio(_ ratio: CGFloat, for itemID: String) {
         guard !ratio.isNaN && !ratio.isInfinite && ratio > 0 else { return }
         storeAspectRatioIfChanged(ratio, forKey: itemID)
-        let key = aspectRatioKey(for: itemID, previewSource: self.previewSource)
+        let key = aspectRatioKey(for: itemID, previewSource: self.thumbnailSource)
         storeAspectRatioIfChanged(ratio, forKey: key)
     }
 
@@ -625,7 +639,7 @@ final class CullingSession: CullingInteractionTarget {
                     if let ratio = cachedRatios[mapping.cacheKey] {
                         let memoryKey = self.aspectRatioKey(for: mapping.itemID, previewSource: mapping.source)
                         self.storeAspectRatioIfChanged(ratio, forKey: memoryKey)
-                        if mapping.source == self.previewSource {
+                        if mapping.source == self.thumbnailSource {
                             self.storeAspectRatioIfChanged(ratio, forKey: mapping.itemID)
                         }
                     }
@@ -859,7 +873,7 @@ final class CullingSession: CullingInteractionTarget {
             },
             previewFetcher: { [weak pipeline] item, source in
                 guard let pipeline else { return }
-                _ = await pipeline.loadPreviewImage(for: item, previewSource: source)
+                await pipeline.prefetchPreview(for: item, previewSource: source)
             }
         )
         let syncStoreURL = resolvedStorageRoot.appendingPathComponent("MetadataSyncStore", isDirectory: true)
@@ -1037,19 +1051,19 @@ final class CullingSession: CullingInteractionTarget {
     }
 
     func thumbnailCacheKey(for item: MediaItem, maxPixelSize: Int = 360) -> String {
-        mediaPipeline.thumbnailCacheKey(for: item, previewSource: previewSource, maxPixelSize: maxPixelSize)
+        mediaPipeline.thumbnailCacheKey(for: item, previewSource: thumbnailSource, maxPixelSize: maxPixelSize)
     }
 
     func isThumbnailCached(for item: MediaItem, maxPixelSize: Int = 360) async -> Bool {
-        await mediaPipeline.isThumbnailCached(for: item, previewSource: previewSource, maxPixelSize: maxPixelSize)
+        await mediaPipeline.isThumbnailCached(for: item, previewSource: thumbnailSource, maxPixelSize: maxPixelSize)
     }
 
     func inMemoryThumbnailImage(for item: MediaItem, maxPixelSize: Int = 360) -> CGImage? {
-        mediaPipeline.inMemoryThumbnailImage(for: item, previewSource: previewSource, maxPixelSize: maxPixelSize)
+        mediaPipeline.inMemoryThumbnailImage(for: item, previewSource: thumbnailSource, maxPixelSize: maxPixelSize)
     }
 
     func cachedThumbnailImage(for item: MediaItem, maxPixelSize: Int = 360) async -> CGImage? {
-        await mediaPipeline.cachedThumbnailImage(for: item, previewSource: previewSource, maxPixelSize: maxPixelSize)
+        await mediaPipeline.cachedThumbnailImage(for: item, previewSource: thumbnailSource, maxPixelSize: maxPixelSize)
     }
 
     func setCacheSizeLimitBytes(_ limitBytes: Int64) async {
@@ -1067,6 +1081,7 @@ final class CullingSession: CullingInteractionTarget {
         loadedFullRAWItemIDs.removeAll()
         loadedFullRAWCacheKeys.removeAll()
         loadingFullRAWItemIDs.removeAll()
+        completedFilmstripPreviewKey = nil
         self.cacheGeneration &+= 1
         await mediaPipeline.clearCache()
     }
@@ -1777,18 +1792,54 @@ final class CullingSession: CullingInteractionTarget {
         }
     }
 
+    // A cold strip and its canvas otherwise race to download the same RAW.
+    // Cached cells remain visible while the selected preview has the link.
+    private var completedFilmstripPreviewKey: String?
+
+    var deferFilmstripDownloads: Bool {
+        guard viewMode == .filmstrip, storageVolumeProfile == .networkShare,
+              !isHighSpeedLANOverrideEnabled, let item = selectedItem, item.supportsAdaptivePreview,
+              previewRepresentation(for: item) != .fullRAW else { return false }
+        return completedFilmstripPreviewKey != previewCacheKey(for: item)
+    }
+
+    func loadFilmstripPreview(for item: MediaItem, onIntermediate: (CGImage) -> Void = { _ in }) async -> CGImage? {
+        let source = previewSource
+        let key = previewCacheKey(for: item)
+        defer {
+            if !Task.isCancelled, selectedItem?.id == item.id, completedFilmstripPreviewKey != key {
+                completedFilmstripPreviewKey = key
+            }
+        }
+        if let image = inMemoryPreviewImage(for: item) { return image }
+        if storageVolumeProfile == .networkShare, item.supportsAdaptivePreview {
+            if let cached = await mediaPipeline.cachedPreviewImage(for: item, previewSource: source) { return cached }
+            guard !Task.isCancelled else { return nil }
+            if let small = await mediaPipeline.intermediatePreview(for: item, previewSource: source), !Task.isCancelled {
+                onIntermediate(small)
+            }
+        }
+        guard !Task.isCancelled else { return nil }
+        return await mediaPipeline.loadPreviewImage(for: item, previewSource: source)
+    }
+
     func loadThumbnailImage(for item: MediaItem, maxPixelSize: Int = 360) async -> CGImage? {
-        let image = await mediaPipeline.loadThumbnailImage(for: item, previewSource: previewSource, maxPixelSize: maxPixelSize)
+        if deferFilmstripDownloads {
+            return await cachedThumbnailImage(for: item, maxPixelSize: maxPixelSize)
+        }
+        let source = thumbnailSource
+        let image = await mediaPipeline.loadThumbnailImage(for: item, previewSource: source, maxPixelSize: maxPixelSize)
         if let image {
-            recordThumbnailAspectRatio(image.aspectRatio, for: item, previewSource: previewSource)
+            recordThumbnailAspectRatio(image.aspectRatio, for: item, previewSource: source)
         }
         return image
     }
 
     func loadThumbnailData(for item: MediaItem, maxPixelSize: Int = 360) async -> Data? {
-        let data = await mediaPipeline.loadThumbnailData(for: item, previewSource: previewSource, maxPixelSize: maxPixelSize)
+        let source = thumbnailSource
+        let data = await mediaPipeline.loadThumbnailData(for: item, previewSource: source, maxPixelSize: maxPixelSize)
         if let data, let image = await ImageDecoderActor.shared.decode(from: data, maxPixelSize: maxPixelSize) {
-            recordThumbnailAspectRatio(image.aspectRatio, for: item, previewSource: previewSource)
+            recordThumbnailAspectRatio(image.aspectRatio, for: item, previewSource: source)
         }
         return data
     }
@@ -1834,11 +1885,19 @@ final class CullingSession: CullingInteractionTarget {
         return inMemoryFullRAWImage(for: item) != nil
     }
 
+    func canDisplayFullRAW(for item: MediaItem) -> Bool {
+        item.hasRAWFile && (!item.isMediaPair || previewSource != .preferRaster)
+    }
+
     func previewRepresentation(for item: MediaItem) -> PreviewRepresentation {
+        if item.isStandaloneJPEG && storageVolumeProfile == .networkShare && previewSource == .automatic {
+            return .cameraPreview
+        }
         if item.preferredFile(for: previewSource).formatKind == .raster {
             return .raster
         }
-        return isFullRAWLoaded(for: item) ? .fullRAW : .rawPreview
+        if isFullRAWLoaded(for: item) { return .fullRAW }
+        return item.isMediaPair && previewSource == .automatic ? .cameraPreview : .rawPreview
     }
 
     private func handleFullRAWCacheEviction(forKey key: String) {
@@ -1877,7 +1936,7 @@ final class CullingSession: CullingInteractionTarget {
 
     private func holdFullRAWForDisplay(_ bitmap: DecodedImageCache.DisplayImage, for item: MediaItem) {
         guard viewMode == .filmstrip, selectedItem?.id == item.id,
-              !item.isMediaPair || previewSource == .preferRAW else { return }
+              canDisplayFullRAW(for: item) else { return }
         displayedFullRAW = (item.id, bitmap)
     }
 
@@ -1913,7 +1972,7 @@ final class CullingSession: CullingInteractionTarget {
 
 
     func cancelThumbnail(for item: MediaItem, maxPixelSize: Int = 360) {
-        mediaPipeline.cancelThumbnail(for: item, previewSource: previewSource, maxPixelSize: maxPixelSize)
+        mediaPipeline.cancelThumbnail(for: item, previewSource: thumbnailSource, maxPixelSize: maxPixelSize)
     }
 
     func openFolder(at url: URL, lazySidecars: Bool? = nil) throws {

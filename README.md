@@ -21,7 +21,9 @@ I don't need to make any image adjustments / editing with this app, the focus is
 
 ## UX
 - The app supports common standard rating metadata, such as colors, star rating, "picked" and "rejected"
-- Media pairs (e.g. the same photo as RAW + JPG) are treated as a "pair". The user can chose whether to view the preview embedded in the RAW file or the JPG.
+- For RAW + JPG pairs, **Automatic** uses the JPG for Grid thumbnails. On a network share, Filmstrip first looks for an HD camera preview in the JPG, then checks the RAW. A smaller preview can appear while the larger one loads. Local storage still defaults to the paired JPG.
+- Tap the source badge or press **J** to switch. **Raster** can download the entire paired JPG. Choose **RAW Embedded Preview** in Settings to prefer the RAW file. **Load Full RAW** remains a separate action.
+- On slow shares, Pickture reads nearby Filmstrip previews from its local cache and reserves new preview transfers for the selected frame. High-Speed LAN mode also loads nearby camera previews from the share.
 - For easy on-the-go culling from a mobile app, a "swipe mode" allows users to easily rate images by swiping left or right
   - The performed metadata action is configurable by the user to suit different workflows and tools
   - Swipe mode can be toggled in the filmstrip view

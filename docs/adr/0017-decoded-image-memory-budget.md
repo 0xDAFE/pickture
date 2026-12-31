@@ -10,4 +10,4 @@ Only native-size demosaiced output qualifies for the Full RAW label. Do not stre
 
 ## Verification
 
-For the optional Sony tests, place a portrait A7R III capture with a 5304 × 7952 output at `Pickture/PicktureTests/Fixtures/RAW/Sony42MP.ARW` before building the test target. Run `RAWPreviewExtractionTests` on macOS and an iPhone simulator. Without the private fixture, Swift Testing skips the two Sony tests. The synthetic tests exercise budget enforcement, refusal, navigation and cache eviction without a camera file.
+For the optional Sony tests, place a landscape A7R III capture with a 7952 × 5304 output at `Pickture/PicktureTests/Fixtures/RAW/sony_a7r_iii_24.arw` (original sample: https://img.photographyblog.com/reviews/sony_a7r_iii/photos/sony_a7r_iii_24.arw) before building the test target. Run `RAWPreviewExtractionTests` on macOS and an iPhone simulator. Without the private fixture, Swift Testing skips the two Sony tests. The synthetic tests exercise budget enforcement, refusal, navigation and cache eviction without a camera file.

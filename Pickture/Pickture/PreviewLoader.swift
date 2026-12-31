@@ -17,6 +17,12 @@ nonisolated struct PreviewExtractionResult: Sendable {
     let jpegData: Data
     let strategy: PreviewExtractionStrategy
     var fallbackSource: PreviewSource?
+    var embedded: EmbeddedJPEG?
+
+    var isThumbnailOnly: Bool {
+        guard strategy == .embeddedPreview, let image else { return false }
+        return max(image.width, image.height) <= EmbeddedJPEG.gridEdge
+    }
 
     init(image: CGImage? = nil, jpegData: Data, strategy: PreviewExtractionStrategy) {
         self.image = image
@@ -140,6 +146,7 @@ nonisolated enum PreviewLoader {
     static func extractThumbnail(
         for item: MediaItem,
         previewSource: PreviewSource,
+        cameraIndex: CameraJPEGIndex? = nil,
         maxPixelSize: Int = 360,
         cache: DecodedImageCache = .shared,
         allowFullDecodeFallback: Bool = true,
@@ -148,31 +155,43 @@ nonisolated enum PreviewLoader {
         guard !Task.isCancelled else { return nil }
         switch item.kind {
         case .photo:
-            let file = item.preferredFile(for: previewSource)
-            if let result = await extractImageThumbnailAsync(
-                from: file.url,
-                maxPixelSize: maxPixelSize,
-                cache: cache,
-                allowFullDecodeFallback: allowFullDecodeFallback,
-                useHeavyDecodeLimiter: useHeavyDecodeLimiter
-            ) {
-                return result
+            if let cameraIndex, let url = item.cameraJPEGFile?.url,
+               (previewSource == .automatic || (previewSource == .preferRaster && maxPixelSize <= EmbeddedJPEG.gridEdge)),
+               let header = await cameraIndex.header(for: item) {
+                let result = maxPixelSize <= EmbeddedJPEG.gridEdge
+                    ? await header.grid(limit: maxPixelSize)
+                    : await header.filmstrip(url, limit: maxPixelSize)
+                if let result { return result }
             }
             guard !Task.isCancelled else { return nil }
-            // If preferred file fails in a MediaPair, try the alternate paired MediaFile
-            if item.isMediaPair {
-                let alternate: PreviewSource = previewSource == .preferRAW ? .preferRaster : .preferRAW
-                var result = await extractImageThumbnailAsync(
-                    from: item.preferredFile(for: alternate).url,
+            // A small embedded image can serve a thumbnail request. It cannot
+            // stand in for a finished Filmstrip preview, even after a source switch.
+            let needsPreview = item.hasRAWFile && (maxPixelSize >= MediaPipeline.filmstripPreviewSize
+                || (!allowFullDecodeFallback && maxPixelSize >= 1024))
+            func extract(_ source: PreviewSource) async -> PreviewExtractionResult? {
+                let preferPrimaryRaster = source == .preferRaster && (item.isMediaPair || item.isStandaloneJPEG)
+                // Once a standalone JPEG misses CameraJPEG HD on a network share,
+                // skip the EXIF thumbnail probe and decode the main JPEG directly.
+                let skipStandaloneEXIF = item.isStandaloneJPEG && !allowFullDecodeFallback && maxPixelSize >= 1024
+                return await extractImageThumbnailAsync(
+                    from: item.preferredFile(for: source).url,
                     maxPixelSize: maxPixelSize,
                     cache: cache,
+                    preferPrimaryRaster: preferPrimaryRaster || skipStandaloneEXIF,
                     allowFullDecodeFallback: allowFullDecodeFallback,
                     useHeavyDecodeLimiter: useHeavyDecodeLimiter
                 )
-                result?.fallbackSource = alternate
-                return result
             }
-            return nil
+            if let result = await extract(previewSource) {
+                return needsPreview && result.isThumbnailOnly ? nil : result
+            }
+            // Automatic has already checked the paired JPEG. Only explicit
+            // choices use the alternate file, under its own cache identity.
+            guard !Task.isCancelled, item.isMediaPair, previewSource != .automatic else { return nil }
+            let alternate: PreviewSource = previewSource == .preferRaster ? .preferRAW : .preferRaster
+            guard var result = await extract(alternate), !(needsPreview && result.isThumbnailOnly) else { return nil }
+            result.fallbackSource = alternate
+            return result
 
         case .video:
             return await extractVideoThumbnail(
@@ -264,18 +283,23 @@ nonisolated enum PreviewLoader {
         from url: URL,
         maxPixelSize: Int = 360,
         cache: DecodedImageCache = .shared,
+        preferPrimaryRaster: Bool = false,
         allowFullDecodeFallback: Bool = true,
         useHeavyDecodeLimiter: Bool = true
     ) async -> PreviewExtractionResult? {
         guard !Task.isCancelled else { return nil }
         let isRaw = MediaFormatKind.classify(fileExtension: url.pathExtension) == .raw
         if isRaw {
-            if let rawExtraction = await RAWPreviewExtractor.extractEmbeddedPreview(from: url, maxPixelSize: maxPixelSize) {
-                return PreviewExtractionResult(
+            if let rawExtraction = await RAWPreviewExtractor.extractEmbeddedPreview(
+                from: url, maxPixelSize: maxPixelSize, preferNetworkPreview: !allowFullDecodeFallback
+            ) {
+                var result = PreviewExtractionResult(
                     image: rawExtraction.cgImage,
                     jpegData: rawExtraction.jpegData,
                     strategy: .embeddedPreview
                 )
+                result.embedded = rawExtraction.embedded
+                return result
             }
             guard !Task.isCancelled else { return nil }
         }
@@ -299,19 +323,22 @@ nonisolated enum PreviewLoader {
             }
         }
 
-        // Throttle heavy RAW header-prefix scanning through HeavyDecodeLimiter when not already holding a permit.
+        // The Raster toggle requests the paired photo itself. Skip the EXIF
+        // thumbnail probe and let ImageIO decode the main image at display size.
         let embedded: PreviewExtractionResult?
-        if isRaw && useHeavyDecodeLimiter {
+        if !isRaw && preferPrimaryRaster && maxPixelSize >= 1024 {
+            embedded = nil
+        } else if isRaw && useHeavyDecodeLimiter {
             embedded = await HeavyDecodeLimiter.shared.withPermitIfNotCancelled {
                 await runEmbedded()
             }
         } else {
             embedded = await runEmbedded()
         }
-        // Local camera JPEGs may expose only a tiny EXIF thumbnail. Keep it
-        // as a fallback while requesting a Filmstrip-sized raster decode.
+        // Camera JPEGs may expose only a tiny EXIF thumbnail. Keep it as a
+        // fallback while requesting a Filmstrip-sized raster decode.
         if let embedded {
-            guard !isRaw, allowFullDecodeFallback, maxPixelSize >= 1024,
+            guard !isRaw, maxPixelSize >= 1024,
                   let image = embedded.image, max(image.width, image.height) < 1024 else {
                 return embedded
             }

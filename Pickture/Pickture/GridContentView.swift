@@ -249,7 +249,7 @@ struct GridCellContainerView: View {
             isSelected: session.selectedItemID == item.id,
             style: style,
             isRecursiveMode: session.subfolderMode == .recursive,
-            previewSource: session.previewSource,
+            previewSource: session.thumbnailSource,
             cacheGeneration: session.cacheGeneration,
             aspectRatio: session.thumbnailAspectRatio(for: item),
             metadataDeckHeight: CullingLayoutCalculator.defaultGridMetadataDeckHeight,

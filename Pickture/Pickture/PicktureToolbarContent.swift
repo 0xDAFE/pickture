@@ -94,7 +94,7 @@ struct PicktureToolbarContent: ToolbarContent {
                 } label: {
                     Label(session.previewSource.shortLabel, systemImage: "photo.stack")
                 }
-                .help("Switch between Raster (JPEG/HEIC) and RAW preview (J)")
+                .help("Switch between the paired raster and camera preview (J)")
             }
 
             if #available(macOS 26, iOS 26, *) {
