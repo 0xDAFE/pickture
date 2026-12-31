@@ -496,15 +496,14 @@ final class MediaPipeline {
                 useHeavyDecodeLimiter: true
             )
             if let previewKey, let embedded = result?.embedded, result?.fallbackSource == nil,
-               maxPixelSize <= 360, !Task.isCancelled {
-                let key = embedded.edge >= 1600 ? previewKey : previewKey + "#intermediate"
+               maxPixelSize <= EmbeddedJPEG.gridEdge, !Task.isCancelled {
+                let key = embedded.cacheKey(for: previewKey)
                 // Only re-encode when orientation lives in the outer container.
                 let bytes: Data?
                 if let orientation = embedded.orientation, orientation != .up {
-                    bytes = await BlockingIOExecutor.run {
-                        RAWPreviewExtractor.decodeJPEG(data: embedded.data, maxPixelSize: Self.filmstripPreviewSize,
-                                                       fallbackOrientation: orientation)?.jpegData
-                    }
+                    bytes = await ImageDecoderActor.shared.decodeCameraJPEG(
+                        embedded.data, limit: Self.filmstripPreviewSize, orientation: orientation
+                    )?.jpegData
                 } else {
                     bytes = embedded.data
                 }
@@ -660,11 +659,13 @@ final class MediaPipeline {
     func intermediatePreview(for item: MediaItem, previewSource: PreviewSource) async -> CGImage? {
         guard storageVolumeProfile == .networkShare, item.hasRAWFile, !Task.isCancelled else { return nil }
         if item.isMediaPair && previewSource == .automatic {
-            guard let url = item.mediaPair?.rasterFile.url,
-                  let header = await cameraIndex.header(for: item), !Task.isCancelled else { return nil }
-            return await BlockingIOExecutor.run { header.temporaryImage(url) }
+            guard cacheOnlyPrefetch, let url = item.mediaPair?.rasterFile.url else { return nil }
+            return await heavyDecodeLimiter.withPermitIfNotCancelled { [cameraIndex] in
+                guard let header = await cameraIndex.header(for: item), !Task.isCancelled else { return nil }
+                return await header.temporaryImage(url)
+            }
         }
-        let key = previewCacheKey(for: item, previewSource: previewSource) + "#intermediate"
+        let key = EmbeddedJPEG.intermediateKey(for: previewCacheKey(for: item, previewSource: previewSource))
         guard let bytes = await cache.readData(forKey: key), !Task.isCancelled else { return nil }
         return await ImageDecoderActor.shared.decode(from: bytes, maxPixelSize: 1280)
     }

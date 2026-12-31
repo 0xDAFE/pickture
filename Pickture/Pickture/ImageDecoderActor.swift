@@ -16,6 +16,15 @@ actor ImageDecoderActor {
     static let shared = ImageDecoderActor()
 
     @concurrent
+    nonisolated func decodeCameraJPEG(
+        _ data: Data, limit: Int, orientation: CGImagePropertyOrientation
+    ) async -> RAWPreviewExtraction? {
+        guard !Task.isCancelled else { return nil }
+        let decoded = RAWPreviewExtractor.decodeJPEG(data: data, maxPixelSize: limit, fallbackOrientation: orientation)
+        return Task.isCancelled ? nil : decoded
+    }
+
+    @concurrent
     nonisolated func decodeCachedFullRAW(_ data: Data, cache: DecodedImageCache) async throws -> DecodedImageCache.DisplayImage? {
         try autoreleasepool {
             let options = [kCGImageSourceShouldCache: false] as CFDictionary

@@ -550,6 +550,38 @@ struct SMBIOPerformanceRegressionTests {
         #expect(session.previewSource == .preferRaster)
     }
 
+    @Test("Cold Filmstrip defers network thumbnails through selection and source changes")
+    @MainActor
+    func filmstripDefersColdThumbnails() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let jpeg = makeJPEGData(width: 1620, height: 1080)
+        let raw = makeRAF(embedding: jpeg)
+        try raw.write(to: root.appendingPathComponent("first.raf"))
+        try raw.write(to: root.appendingPathComponent("second.raf"))
+        try jpeg.write(to: root.appendingPathComponent("second.jpg"))
+        let session = CullingSession(storageRootURL: root.appendingPathComponent(".store"), decodedCache: DecodedImageCache())
+        try session.openFolder(at: root)
+        session.setStorageVolumeProfile(.networkShare)
+        await session.mediaPipeline.applyStorageVolumeProfile(.networkShare)
+        let first = try #require(session.items.first { !$0.isMediaPair })
+        let second = try #require(session.items.first { $0.isMediaPair })
+        session.selectedItemID = first.id
+        session.setViewMode(.filmstrip)
+        #expect(await session.loadThumbnailImage(for: first) == nil)
+        #expect(await session.loadThumbnailImage(for: second) == nil)
+        #expect(await session.loadFilmstripPreview(for: first)?.width == 1620)
+        #expect(await session.loadThumbnailImage(for: first)?.width == 360)
+        session.selectedItemID = second.id
+        #expect(await session.loadThumbnailImage(for: first)?.width == 360)
+        #expect(await session.loadThumbnailImage(for: second) == nil)
+        #expect(await session.loadFilmstripPreview(for: second)?.width == 1620)
+        session.togglePreviewSource()
+        #expect(await session.loadThumbnailImage(for: second) == nil)
+        #expect(await session.loadFilmstripPreview(for: second)?.width == 1620)
+        #expect(await session.loadThumbnailImage(for: second)?.width == 360)
+    }
+
     @Test("Automatic selects the HD entry after VGA and falls back to RAW on an invalid MPF range")
     @MainActor
     func multiplePairedJPEGPreviews() async throws {
@@ -594,6 +626,8 @@ struct SMBIOPerformanceRegressionTests {
         #expect(await pipeline.loadPreviewImage(for: item, previewSource: .preferRaster)?.width == 2048)
         await pipeline.clearCache()
         try bytes.dropLast(hd.count).write(to: jpeg)
+        // A malformed HD pointer must not hide a still-readable VGA preview.
+        #expect(await pipeline.intermediatePreview(for: item, previewSource: .automatic)?.width == 640)
         #expect(await pipeline.loadPreviewImage(for: item, previewSource: .automatic)?.width == 1800)
     }
 

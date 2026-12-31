@@ -545,19 +545,26 @@ struct RAWPreviewExtractionTests {
 private final class SonyFixtureBundle {}
 private let sonyCapture = Bundle(for: SonyFixtureBundle.self).url(forResource: "Sony42MP", withExtension: "ARW")
 
-private let cameraFixtures: [(URL, Int, Int, Bool)] = [
+private struct CameraFixture: Sendable {
+    let url: URL
+    let width: Int
+    let height: Int
+    let paired: Bool
+}
+
+private let cameraFixtures: [CameraFixture] = [
     ("sony_a7r_iii_24.arw", 1616, 1080),
     ("olympus_om_d_e_m1_mark_ii_85.orf", 1536, 2048),
     ("fujifilm_x100v_03.raf", 2048, 1365)
-].flatMap { name, width, height -> [(URL, Int, Int, Bool)] in
+].flatMap { name, width, height -> [CameraFixture] in
     let local = URL(fileURLWithPath: #filePath).resolvingSymlinksInPath().deletingLastPathComponent()
         .appendingPathComponent("Fixtures/RAW/\(name)")
     let url = Bundle(for: SonyFixtureBundle.self).url(forResource: name, withExtension: nil) ?? local
     guard FileManager.default.fileExists(atPath: url.path) else { return [] }
     let jpeg = url.deletingPathExtension().appendingPathExtension("jpg")
-    var cases = [(url, width, height, false)]
+    var cases = [CameraFixture(url: url, width: width, height: height, paired: false)]
     if FileManager.default.fileExists(atPath: jpeg.path) {
-        cases.append((url, width, height, true))
+        cases.append(CameraFixture(url: url, width: width, height: height, paired: true))
     }
     return cases
 }
@@ -567,13 +574,15 @@ extension RAWPreviewExtractionTests {
     @Test("Network RAWs and pairs use the oriented camera JPEG on first display and disk reload",
           .enabled(if: !cameraFixtures.isEmpty, "Requires camera originals in Fixtures/RAW"))
     func networkCameraPreviews() async throws {
-        for (url, width, height, paired) in cameraFixtures {
-            try await verifyCameraPreview(url: url, width: width, height: height, paired: paired)
+        for fixture in cameraFixtures {
+            try await verifyCameraPreview(fixture)
         }
     }
 
     @MainActor
-    private func verifyCameraPreview(url: URL, width: Int, height: Int, paired: Bool) async throws {
+    private func verifyCameraPreview(_ fixture: CameraFixture) async throws {
+        let url = fixture.url
+        let paired = fixture.paired
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -612,12 +621,12 @@ extension RAWPreviewExtractionTests {
         let offline = !paired || url.pathExtension.lowercased() == "arw"
         if offline { try FileManager.default.removeItem(at: raw) }
         let first = try #require(await pipeline.loadPreviewImage(for: item, previewSource: source))
-        #expect(first.width == width)
-        #expect(first.height == height)
+        #expect(first.width == fixture.width)
+        #expect(first.height == fixture.height)
         if paired {
             let raster = try #require(await pipeline.loadPreviewImage(for: item, previewSource: .preferRaster))
             #expect(max(raster.width, raster.height) == 2048)
-            #expect((raster.height > raster.width) == (height > width))
+            #expect((raster.height > raster.width) == (fixture.height > fixture.width))
         }
         await pipeline.flushIndexImmediately()
         if !offline { try FileManager.default.removeItem(at: raw) }
@@ -625,8 +634,8 @@ extension RAWPreviewExtractionTests {
         let reopened = MediaPipeline(cacheDirectoryURL: cache, decodedCache: DecodedImageCache())
         await reopened.applyStorageVolumeProfile(.networkShare)
         let disk = try #require(await reopened.loadPreviewImage(for: item, previewSource: source))
-        #expect(disk.width == width)
-        #expect(disk.height == height)
+        #expect(disk.width == fixture.width)
+        #expect(disk.height == fixture.height)
     }
 
     // Optional local fixture. Place a portrait full-frame A7R III capture in

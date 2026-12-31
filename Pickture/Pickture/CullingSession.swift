@@ -229,6 +229,7 @@ final class CullingSession: CullingInteractionTarget {
         didSet {
             guard selectedItemID != oldValue else { return }
             displayedFullRAW = nil
+            completedFilmstripPreviewKey = nil
             triggerPrefetch()
         }
     }
@@ -371,6 +372,7 @@ final class CullingSession: CullingInteractionTarget {
         didSet {
             guard viewMode != oldValue else { return }
             if viewMode == .grid {
+                completedFilmstripPreviewKey = nil
                 displayedFullRAW = nil
                 isPhotoFocusModeEnabled = false
                 clearZoomLock()
@@ -1079,6 +1081,7 @@ final class CullingSession: CullingInteractionTarget {
         loadedFullRAWItemIDs.removeAll()
         loadedFullRAWCacheKeys.removeAll()
         loadingFullRAWItemIDs.removeAll()
+        completedFilmstripPreviewKey = nil
         self.cacheGeneration &+= 1
         await mediaPipeline.clearCache()
     }
@@ -1785,7 +1788,41 @@ final class CullingSession: CullingInteractionTarget {
         }
     }
 
+    // A cold strip and its canvas otherwise race to download the same RAW.
+    // Cached cells remain visible while the selected preview has the link.
+    private var completedFilmstripPreviewKey: String?
+
+    var deferFilmstripDownloads: Bool {
+        guard viewMode == .filmstrip, storageVolumeProfile == .networkShare,
+              !isHighSpeedLANOverrideEnabled, let item = selectedItem, item.hasRAWFile,
+              previewRepresentation(for: item) != .fullRAW else { return false }
+        return completedFilmstripPreviewKey != previewCacheKey(for: item)
+    }
+
+    func loadFilmstripPreview(for item: MediaItem, onIntermediate: (CGImage) -> Void = { _ in }) async -> CGImage? {
+        let source = previewSource
+        let key = previewCacheKey(for: item)
+        defer {
+            if !Task.isCancelled, selectedItem?.id == item.id, completedFilmstripPreviewKey != key {
+                completedFilmstripPreviewKey = key
+            }
+        }
+        if let image = inMemoryPreviewImage(for: item) { return image }
+        if storageVolumeProfile == .networkShare, item.hasRAWFile {
+            if let cached = await mediaPipeline.cachedPreviewImage(for: item, previewSource: source) { return cached }
+            guard !Task.isCancelled else { return nil }
+            if let small = await mediaPipeline.intermediatePreview(for: item, previewSource: source), !Task.isCancelled {
+                onIntermediate(small)
+            }
+        }
+        guard !Task.isCancelled else { return nil }
+        return await mediaPipeline.loadPreviewImage(for: item, previewSource: source)
+    }
+
     func loadThumbnailImage(for item: MediaItem, maxPixelSize: Int = 360) async -> CGImage? {
+        if deferFilmstripDownloads {
+            return await cachedThumbnailImage(for: item, maxPixelSize: maxPixelSize)
+        }
         let source = thumbnailSource
         let image = await mediaPipeline.loadThumbnailImage(for: item, previewSource: source, maxPixelSize: maxPixelSize)
         if let image {
@@ -1844,6 +1881,10 @@ final class CullingSession: CullingInteractionTarget {
         return inMemoryFullRAWImage(for: item) != nil
     }
 
+    func canDisplayFullRAW(for item: MediaItem) -> Bool {
+        item.hasRAWFile && (!item.isMediaPair || previewSource != .preferRaster)
+    }
+
     func previewRepresentation(for item: MediaItem) -> PreviewRepresentation {
         if item.preferredFile(for: previewSource).formatKind == .raster {
             return .raster
@@ -1888,7 +1929,7 @@ final class CullingSession: CullingInteractionTarget {
 
     private func holdFullRAWForDisplay(_ bitmap: DecodedImageCache.DisplayImage, for item: MediaItem) {
         guard viewMode == .filmstrip, selectedItem?.id == item.id,
-              !item.isMediaPair || previewSource != .preferRaster else { return }
+              canDisplayFullRAW(for: item) else { return }
         displayedFullRAW = (item.id, bitmap)
     }
 

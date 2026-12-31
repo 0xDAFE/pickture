@@ -11,6 +11,14 @@ nonisolated struct PreviewDirectory {
         let value: Int
     }
 
+    static func olympusPreview(
+        directory: (Int) -> PreviewDirectory?
+    ) -> (offset: Int, length: Int)? {
+        guard let settings = directory(12)?[0x2020], let info = directory(settings),
+              info[0x0100] != 0, let offset = info[0x0101], let length = info[0x0102] else { return nil }
+        return (offset, length)
+    }
+
     let entries: [Entry]
     let next: Int
 
@@ -70,11 +78,11 @@ nonisolated struct CameraJPEG: Sendable {
     private var intermediate: Intermediate?
     private var aspectRatio: CGFloat?
 
-    static func scan(_ url: URL) -> CameraJPEG? {
+    static func scan(_ url: URL, isCancelled: () -> Bool) -> CameraJPEG? {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
         _ = fcntl(handle.fileDescriptor, F_RDAHEAD, 0)
-        guard let data = try? handle.read(upToCount: 128 * 1024),
+        guard !isCancelled(), let data = try? handle.read(upToCount: 128 * 1024), !isCancelled(),
               data.starts(with: [0xff, 0xd8]) else { return nil }
         var index = CameraJPEG()
         var cursor = 2
@@ -103,6 +111,13 @@ nonisolated struct CameraJPEG: Sendable {
             }
             cursor = end
         }
+        if let hd = index.hd {
+            var info = stat()
+            if !Self.payloadSize.contains(hd.count) ||
+                (fstat(handle.fileDescriptor, &info) == 0 && hd.upperBound > info.st_size) {
+                index.hd = nil
+            }
+        }
         return index
     }
 
@@ -123,12 +138,11 @@ nonisolated struct CameraJPEG: Sendable {
         // Olympus stores its medium preview outside APP1, relative to the MakerNote.
         guard let note = exif[0x927c], note < data.count, data[note...].starts(with: "OLYMPUS\0".utf8),
               let order = data.littleEndianMarker(at: note + 8),
-              let maker = PreviewDirectory(data, at: note + 12, little: order),
-              let settings = maker[0x2020],
-              let info = PreviewDirectory(data, at: note + settings, little: order),
-              info[0x0100] != 0, let relative = info[0x0101], let length = info[0x0102] else { return }
-        let offset = base + note + relative
-        intermediate = .external(offset..<offset + length)
+              let preview = PreviewDirectory.olympusPreview(directory: {
+                  PreviewDirectory(data, at: note + $0, little: order)
+              }) else { return }
+        let offset = base + note + preview.offset
+        intermediate = .external(offset..<offset + preview.length)
     }
 
     private mutating func readMPF(_ data: Data, base: Int) {
@@ -152,56 +166,65 @@ nonisolated struct CameraJPEG: Sendable {
         }
     }
 
-    private func read(_ range: Range<Int>, from url: URL) -> Data? {
-        guard (1024...4_194_304).contains(range.count),
+    private static let payloadSize = 1024...4_194_304
+
+    private func read(_ range: Range<Int>, from url: URL, isCancelled: () -> Bool) -> Data? {
+        guard Self.payloadSize.contains(range.count),
               let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
         var info = stat()
-        guard fstat(handle.fileDescriptor, &info) == 0, range.upperBound <= info.st_size else { return nil }
+        guard !isCancelled(), fstat(handle.fileDescriptor, &info) == 0, range.upperBound <= info.st_size else { return nil }
         _ = fcntl(handle.fileDescriptor, F_RDAHEAD, 0)
         do {
             try handle.seek(toOffset: UInt64(range.lowerBound))
-            guard let data = try handle.read(upToCount: range.count), data.count == range.count else { return nil }
+            guard !isCancelled(), let data = try handle.read(upToCount: range.count), data.count == range.count else { return nil }
             return data
         } catch { return nil }
     }
 
-    private func decode(_ data: Data?, limit: Int) -> PreviewExtractionResult? {
+    private func decodeRange(_ range: Range<Int>, from url: URL, limit: Int) async -> PreviewExtractionResult? {
+        let bytes = await BlockingIOExecutor.runCancellable { cancelled in
+            read(range, from: url, isCancelled: cancelled)
+        }
+        return await decode(bytes, limit: limit)
+    }
+
+    private func decode(_ data: Data?, limit: Int) async -> PreviewExtractionResult? {
         guard let data, data.starts(with: [0xff, 0xd8]),
               data.range(of: Data([0xff, 0xd9]), options: .backwards) != nil,
-              let result = RAWPreviewExtractor.decodeJPEG(data: data, maxPixelSize: limit, fallbackOrientation: orientation)
+              let result = await ImageDecoderActor.shared.decodeCameraJPEG(data, limit: limit, orientation: orientation)
         else { return nil }
         return PreviewExtractionResult(image: result.cgImage, jpegData: result.jpegData, strategy: .embeddedPreview)
     }
 
-    func filmstrip(_ url: URL, limit: Int) -> PreviewExtractionResult? {
-        guard let hd, let result = decode(read(hd, from: url), limit: limit), let image = result.image,
-              max(image.width, image.height) >= min(1600, limit) else { return nil }
+    func filmstrip(_ url: URL, limit: Int) async -> PreviewExtractionResult? {
+        guard let hd, let result = await decodeRange(hd, from: url, limit: limit), let image = result.image,
+              max(image.width, image.height) >= min(EmbeddedJPEG.hdEdge, limit) else { return nil }
         return result
     }
 
-    func grid(limit: Int) -> PreviewExtractionResult? {
-        if case .inline = intermediate, let image = inlineImage() {
+    func grid(limit: Int) async -> PreviewExtractionResult? {
+        if case .inline = intermediate, let image = await inlineImage() {
             let scaled = MetalDownsampler.downsample(cgImage: image, maxPixelSize: limit)
             if let data = PreviewLoader.encodeToJPEG(cgImage: scaled) {
                 return PreviewExtractionResult(image: scaled, jpegData: data, strategy: .embeddedPreview)
             }
         }
-        return decode(thumbnail, limit: limit)
+        return await decode(thumbnail, limit: limit)
     }
 
-    func temporaryImage(_ url: URL) -> CGImage? {
+    func temporaryImage(_ url: URL) async -> CGImage? {
         // Do not spend a second round trip on VGA when HD is directly available.
         guard hd == nil else { return nil }
         if case .external(let range) = intermediate {
-            return decode(read(range, from: url), limit: 1280)?.image
+            return await decodeRange(range, from: url, limit: 1280)?.image
         }
-        return inlineImage()
+        return await inlineImage()
     }
 
-    private func inlineImage() -> CGImage? {
+    private func inlineImage() async -> CGImage? {
         guard case .inline(let data, let letterboxed) = intermediate,
-              let image = decode(data, limit: 1280)?.image else { return nil }
+              let image = await decode(data, limit: 1280)?.image else { return nil }
         guard letterboxed, let aspectRatio, aspectRatio > 1 else { return image }
         return Self.removingBlackBars(image, aspectRatio: aspectRatio)
     }
@@ -248,7 +271,7 @@ actor CameraJPEGIndex {
         guard let file = item.mediaPair?.rasterFile, ["jpg", "jpeg"].contains(file.fileExtension.lowercased()) else { return nil }
         let url = file.url
         if let cached = headers.object(forKey: url as NSURL) { return cached.value }
-        guard let header = await BlockingIOExecutor.run(qos: .userInitiated, { CameraJPEG.scan(url) }),
+        guard let header = await BlockingIOExecutor.runCancellable({ CameraJPEG.scan(url, isCancelled: $0) }),
               !Task.isCancelled else { return nil }
         headers.setObject(Entry(header), forKey: url as NSURL)
         return header

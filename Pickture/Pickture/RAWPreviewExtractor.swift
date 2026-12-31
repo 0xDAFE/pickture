@@ -5,12 +5,30 @@ import Darwin
 import Foundation
 import ImageIO
 
+nonisolated struct EmbeddedJPEG: Sendable {
+    static let gridEdge = 360
+    static let hdEdge = 1600
+    static let intermediateEdge = 480
+
+    let data: Data
+    let edge: Int
+    let orientation: CGImagePropertyOrientation?
+
+    func cacheKey(for previewKey: String) -> String {
+        edge >= Self.hdEdge ? previewKey : Self.intermediateKey(for: previewKey)
+    }
+
+    static func intermediateKey(for previewKey: String) -> String {
+        previewKey + "#intermediate"
+    }
+}
+
 public nonisolated struct RAWPreviewExtraction: Sendable {
     public let cgImage: CGImage
     public let jpegData: Data
     // A Grid decode may already have fetched a larger JPEG. Retain its
     // original bytes for the caller without enlarging the thumbnail cache.
-    var embedded: (data: Data, edge: Int, orientation: CGImagePropertyOrientation?)?
+    var embedded: EmbeddedJPEG?
 
     public init(cgImage: CGImage, jpegData: Data) {
         self.cgImage = cgImage
@@ -296,7 +314,7 @@ public nonisolated enum RAWPreviewExtractor {
                ),
                !isCancelled(),
                let result = decodeJPEG(data: data, maxPixelSize: maxPixelSize, fallbackOrientation: orientation),
-               max(result.cgImage.width, result.cgImage.height) >= min(1600, maxPixelSize) {
+               max(result.cgImage.width, result.cgImage.height) >= min(EmbeddedJPEG.hdEdge, maxPixelSize) {
                 return .extracted(result)
             }
             // An unfamiliar layout or a small IFD0 thumbnail still gets the
@@ -381,7 +399,7 @@ public nonisolated enum RAWPreviewExtractor {
             }
             for cand in candidates {
                 guard !isCancelled() else { return .matchedFormatNoPreview }
-                if bestDimension >= 1600 && !reader.isInInitialBuffer(at: UInt64(cand.offset), length: Int(cand.length)) {
+                if bestDimension >= EmbeddedJPEG.hdEdge && !reader.isInInitialBuffer(at: UInt64(cand.offset), length: Int(cand.length)) {
                     continue
                 }
                 let step = processCandidate(cand) { data in
@@ -393,7 +411,7 @@ public nonisolated enum RAWPreviewExtractor {
                     }
                     let dimension = max(result.cgImage.width, result.cgImage.height)
                     guard dimension > bestDimension else { return .next }
-                    if dimension >= maxPixelSize || (preferHD && dimension >= 1600) { return .extracted(result) }
+                    if dimension >= maxPixelSize || (preferHD && dimension >= EmbeddedJPEG.hdEdge) { return .extracted(result) }
                     best = result
                     bestDimension = dimension
                     return .next
@@ -446,9 +464,9 @@ public nonisolated enum RAWPreviewExtractor {
         var toVisit = [first]
         var visited = Set<Int>()
 
-        func append(_ start: Int?, _ size: Int?, base: Int = 0) {
+        func append(_ start: Int?, _ size: Int?) {
             guard let start, let size, size > 1024, size <= maxEmbeddedPreviewByteLength,
-                  let offset = UInt32(exactly: start + base), UInt64(offset) + UInt64(size) <= fileSize else { return }
+                  let offset = UInt32(exactly: start), UInt64(offset) + UInt64(size) <= fileSize else { return }
             candidates.append((offset, UInt32(size)))
         }
 
@@ -547,11 +565,10 @@ public nonisolated enum RAWPreviewExtractor {
             guard let header = readBytes(at: UInt64(offset), length: 18) else { return nil }
             if header.starts(with: "OLYMPUS".utf8),
                let little = header.littleEndianMarker(at: 8),
-               let maker = directory(at: offset + 12, little: little),
-               let settings = maker[0x2020],
-               let info = directory(at: offset + settings, little: little),
-               let start = info[0x101], let length = info[0x102] {
-                return (offset + start, length)
+               let preview = PreviewDirectory.olympusPreview(directory: {
+                   directory(at: offset + $0, little: little)
+               }) {
+                return (offset + preview.offset, preview.length)
             }
             guard includeSmall else { return nil }
             if header.starts(with: "PENTAX ".utf8), let little = header.littleEndianMarker(at: 8),
@@ -717,8 +734,9 @@ public nonisolated enum RAWPreviewExtractor {
             }
 
             var extraction = RAWPreviewExtraction(cgImage: finalImage, jpegData: outJPEGData)
-            if maxPixelSize <= 360, let edge = jpegPixelMaxDimension(data: data), edge >= 480 {
-                extraction.embedded = (data, edge, hasOwnOrientation ? nil : fallbackOrientation)
+            if maxPixelSize <= EmbeddedJPEG.gridEdge, let edge = jpegPixelMaxDimension(data: data),
+               edge >= EmbeddedJPEG.intermediateEdge {
+                extraction.embedded = EmbeddedJPEG(data: data, edge: edge, orientation: hasOwnOrientation ? nil : fallbackOrientation)
             }
             return extraction
         }
