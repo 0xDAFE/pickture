@@ -268,7 +268,7 @@ actor CameraJPEGIndex {
     init() { headers.countLimit = 128 }
 
     func header(for item: MediaItem) async -> CameraJPEG? {
-        guard let file = item.mediaPair?.rasterFile, ["jpg", "jpeg"].contains(file.fileExtension.lowercased()) else { return nil }
+        guard let file = item.cameraJPEGFile else { return nil }
         let url = file.url
         if let cached = headers.object(forKey: url as NSURL) { return cached.value }
         guard let header = await BlockingIOExecutor.runCancellable({ CameraJPEG.scan(url, isCancelled: $0) }),

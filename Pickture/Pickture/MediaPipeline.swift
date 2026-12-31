@@ -327,18 +327,27 @@ final class MediaPipeline {
         let kind: Kind
 
         func cacheKey(for result: PreviewExtractionResult? = nil) -> String {
-            // Standalone files have just one representation. Keep using the
-            // original default key when automatic filmstrip and grid differ.
-            let actual = item.isMediaPair ? (result?.fallbackSource ?? source) : .preferRaster
+            let actual: PreviewSource
+            if item.isMediaPair {
+                actual = result?.fallbackSource ?? source
+            } else if item.isStandaloneJPEG && source == .automatic {
+                actual = .automatic
+            } else {
+                actual = .preferRaster
+            }
             let file = item.preferredFile(for: actual)
-            // A camera preview may come from either member. It must never
-            // satisfy an explicit RAW or Raster request.
+            // A camera preview may come from either member of a pair or from a
+            // standalone JPEG's MPF HD entry. It must never satisfy an explicit
+            // RAW or Raster request.
             if actual == .automatic, let pair = item.mediaPair {
                 return "\(pair.rawFile.id)#\(pair.rasterFile.id)#\(kind)#camera-v1#\(maxPixelSize)"
             }
+            if actual == .automatic, item.isStandaloneJPEG {
+                return "\(file.id)#\(kind)#camera-v1#\(maxPixelSize)"
+            }
             let pair = item.isMediaPair ? "#pair-v2" : ""
-            // Old paired and DNG previews may contain only the EXIF thumbnail.
-            let version = item.hasRAWFile ? "v4" : "v3"
+            // Old paired, DNG, and standalone JPEG previews may contain only the EXIF thumbnail.
+            let version = item.supportsAdaptivePreview ? "v4" : "v3"
             let preview = kind == .preview ? "#preview#\(version)" : ""
             return "\(file.id)\(pair)\(preview)#\(actual.rawValue)#\(maxPixelSize)"
         }
@@ -657,9 +666,9 @@ final class MediaPipeline {
 
     /// Temporary images never satisfy the final preview cache key.
     func intermediatePreview(for item: MediaItem, previewSource: PreviewSource) async -> CGImage? {
-        guard storageVolumeProfile == .networkShare, item.hasRAWFile, !Task.isCancelled else { return nil }
-        if item.isMediaPair && previewSource == .automatic {
-            guard cacheOnlyPrefetch, let url = item.mediaPair?.rasterFile.url else { return nil }
+        guard storageVolumeProfile == .networkShare, item.supportsAdaptivePreview, !Task.isCancelled else { return nil }
+        if previewSource == .automatic, let url = item.cameraJPEGFile?.url {
+            guard cacheOnlyPrefetch else { return nil }
             return await heavyDecodeLimiter.withPermitIfNotCancelled { [cameraIndex] in
                 guard let header = await cameraIndex.header(for: item), !Task.isCancelled else { return nil }
                 return await header.temporaryImage(url)
@@ -673,8 +682,8 @@ final class MediaPipeline {
     func prefetchPreview(for item: MediaItem, previewSource: PreviewSource) async {
         // A blocking read already in progress cannot yield the only SMB permit.
         // Warm from disk on slow shares. Even fast LANs should not prefetch
-        // whole paired JPGs when the user explicitly selects Raster.
-        if cacheOnlyPrefetch || (storageVolumeProfile == .networkShare && item.isMediaPair && previewSource == .preferRaster) {
+        // whole JPEGs when the user explicitly selects Raster.
+        if cacheOnlyPrefetch || (storageVolumeProfile == .networkShare && item.cameraJPEGFile != nil && previewSource == .preferRaster) {
             _ = await cachedPreviewImage(for: item, previewSource: previewSource)
             return
         }

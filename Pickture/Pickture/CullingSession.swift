@@ -1794,7 +1794,7 @@ final class CullingSession: CullingInteractionTarget {
 
     var deferFilmstripDownloads: Bool {
         guard viewMode == .filmstrip, storageVolumeProfile == .networkShare,
-              !isHighSpeedLANOverrideEnabled, let item = selectedItem, item.hasRAWFile,
+              !isHighSpeedLANOverrideEnabled, let item = selectedItem, item.supportsAdaptivePreview,
               previewRepresentation(for: item) != .fullRAW else { return false }
         return completedFilmstripPreviewKey != previewCacheKey(for: item)
     }
@@ -1808,7 +1808,7 @@ final class CullingSession: CullingInteractionTarget {
             }
         }
         if let image = inMemoryPreviewImage(for: item) { return image }
-        if storageVolumeProfile == .networkShare, item.hasRAWFile {
+        if storageVolumeProfile == .networkShare, item.supportsAdaptivePreview {
             if let cached = await mediaPipeline.cachedPreviewImage(for: item, previewSource: source) { return cached }
             guard !Task.isCancelled else { return nil }
             if let small = await mediaPipeline.intermediatePreview(for: item, previewSource: source), !Task.isCancelled {
@@ -1886,6 +1886,9 @@ final class CullingSession: CullingInteractionTarget {
     }
 
     func previewRepresentation(for item: MediaItem) -> PreviewRepresentation {
+        if item.isStandaloneJPEG && storageVolumeProfile == .networkShare && previewSource == .automatic {
+            return .cameraPreview
+        }
         if item.preferredFile(for: previewSource).formatKind == .raster {
             return .raster
         }

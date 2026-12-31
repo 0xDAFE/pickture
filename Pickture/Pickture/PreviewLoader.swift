@@ -155,7 +155,7 @@ nonisolated enum PreviewLoader {
         guard !Task.isCancelled else { return nil }
         switch item.kind {
         case .photo:
-            if let cameraIndex, let url = item.mediaPair?.rasterFile.url,
+            if let cameraIndex, let url = item.cameraJPEGFile?.url,
                (previewSource == .automatic || (previewSource == .preferRaster && maxPixelSize <= EmbeddedJPEG.gridEdge)),
                let header = await cameraIndex.header(for: item) {
                 let result = maxPixelSize <= EmbeddedJPEG.gridEdge
@@ -169,11 +169,15 @@ nonisolated enum PreviewLoader {
             let needsPreview = item.hasRAWFile && (maxPixelSize >= MediaPipeline.filmstripPreviewSize
                 || (!allowFullDecodeFallback && maxPixelSize >= 1024))
             func extract(_ source: PreviewSource) async -> PreviewExtractionResult? {
-                await extractImageThumbnailAsync(
+                let preferPrimaryRaster = source == .preferRaster && (item.isMediaPair || item.isStandaloneJPEG)
+                // Once a standalone JPEG misses CameraJPEG HD on a network share,
+                // skip the EXIF thumbnail probe and decode the main JPEG directly.
+                let skipStandaloneEXIF = item.isStandaloneJPEG && !allowFullDecodeFallback && maxPixelSize >= 1024
+                return await extractImageThumbnailAsync(
                     from: item.preferredFile(for: source).url,
                     maxPixelSize: maxPixelSize,
                     cache: cache,
-                    preferPrimaryRaster: item.isMediaPair && source == .preferRaster,
+                    preferPrimaryRaster: preferPrimaryRaster || skipStandaloneEXIF,
                     allowFullDecodeFallback: allowFullDecodeFallback,
                     useHeavyDecodeLimiter: useHeavyDecodeLimiter
                 )
@@ -331,10 +335,10 @@ nonisolated enum PreviewLoader {
         } else {
             embedded = await runEmbedded()
         }
-        // Local camera JPEGs may expose only a tiny EXIF thumbnail. Keep it
-        // as a fallback while requesting a Filmstrip-sized raster decode.
+        // Camera JPEGs may expose only a tiny EXIF thumbnail. Keep it as a
+        // fallback while requesting a Filmstrip-sized raster decode.
         if let embedded {
-            guard !isRaw, allowFullDecodeFallback, maxPixelSize >= 1024,
+            guard !isRaw, maxPixelSize >= 1024,
                   let image = embedded.image, max(image.width, image.height) < 1024 else {
                 return embedded
             }

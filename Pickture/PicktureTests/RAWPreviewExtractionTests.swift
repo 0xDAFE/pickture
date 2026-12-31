@@ -580,6 +580,54 @@ extension RAWPreviewExtractionTests {
     }
 
     @MainActor
+    @Test("Network standalone camera JPEGs use MPF HD or full decode instead of EXIF thumbnails",
+          .enabled(if: !cameraFixtures.isEmpty, "Requires camera originals in Fixtures/RAW"))
+    func networkStandaloneJPEGPreviews() async throws {
+        let pairedFixtures = cameraFixtures.filter(\.paired)
+        for fixture in pairedFixtures {
+            let jpegURL = fixture.url.deletingPathExtension().appendingPathExtension("jpg")
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let jpg = root.appendingPathComponent(jpegURL.lastPathComponent)
+            try FileManager.default.copyItem(at: jpegURL, to: jpg)
+            let items = try MediaDiscovery.discoverItems(inSingleDirectory: root, rootURL: root)
+            let item = try #require(items.first)
+            try #require(item.isStandaloneJPEG)
+            let cache = root.appendingPathComponent("cache")
+            let pipeline = MediaPipeline(cacheDirectoryURL: cache, decodedCache: DecodedImageCache())
+            await pipeline.applyStorageVolumeProfile(.networkShare)
+            let grid = try #require(await pipeline.loadThumbnailImage(for: item, previewSource: .preferRaster))
+            #expect((1...360).contains(max(grid.width, grid.height)))
+            let temporary = await pipeline.intermediatePreview(for: item, previewSource: .automatic)
+            switch fixture.url.pathExtension.lowercased() {
+            case "orf":
+                #expect(temporary?.width == 768)
+                #expect(temporary?.height == 1024)
+            case "raf":
+                #expect(temporary?.width == 640)
+                #expect(temporary?.height == 428)
+            default:
+                #expect(temporary == nil)
+            }
+            #expect(await pipeline.cachedPreviewImage(for: item, previewSource: .automatic) == nil)
+            let first = try #require(await pipeline.loadPreviewImage(for: item, previewSource: .automatic))
+            #expect(first.width == fixture.width)
+            #expect(first.height == fixture.height)
+            let raster = try #require(await pipeline.loadPreviewImage(for: item, previewSource: .preferRaster))
+            #expect(max(raster.width, raster.height) == 2048)
+            #expect((raster.height > raster.width) == (fixture.height > fixture.width))
+            await pipeline.flushIndexImmediately()
+            try FileManager.default.removeItem(at: jpg)
+            let reopened = MediaPipeline(cacheDirectoryURL: cache, decodedCache: DecodedImageCache())
+            await reopened.applyStorageVolumeProfile(.networkShare)
+            let disk = try #require(await reopened.loadPreviewImage(for: item, previewSource: .automatic))
+            #expect(disk.width == fixture.width)
+            #expect(disk.height == fixture.height)
+        }
+    }
+
+    @MainActor
     private func verifyCameraPreview(_ fixture: CameraFixture) async throws {
         let url = fixture.url
         let paired = fixture.paired

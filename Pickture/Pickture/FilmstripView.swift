@@ -231,7 +231,7 @@ struct FilmstripMainCanvasSection: View {
 
                             Spacer()
 
-                            if currentItem.isMediaPair || currentItem.hasRAWFile {
+                            if currentItem.isMediaPair || currentItem.hasRAWFile || (currentItem.isStandaloneJPEG && session.storageVolumeProfile == .networkShare) {
                                 FilmstripRepresentationControls(item: currentItem, session: session)
                             }
                         }
@@ -292,7 +292,7 @@ private struct ViewerOverlay: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 6) {
-            if item.hasRAWFile {
+            if item.hasRAWFile || (item.isStandaloneJPEG && session.storageVolumeProfile == .networkShare) {
                 FilmstripRepresentationControls(item: item, session: session)
             }
             Spacer(minLength: 0)
@@ -869,7 +869,8 @@ struct FilmstripRepresentationControls: View {
 
     @ViewBuilder
     private var representationPill: some View {
-        if item.isMediaPair {
+        let canToggle = item.isMediaPair || (item.isStandaloneJPEG && session.storageVolumeProfile == .networkShare)
+        if canToggle {
             Button {
                 session.togglePreviewSource()
             } label: {
@@ -880,8 +881,12 @@ struct FilmstripRepresentationControls: View {
                     #endif
             }
             .buttonStyle(.plain)
-            .accessibilityHint("Switches between the paired raster and camera preview")
-            .help(state.helpText(isMediaPair: true))
+            .accessibilityHint(
+                item.isMediaPair
+                    ? "Switches between the paired raster and camera preview"
+                    : "Switches between the full raster and camera preview"
+            )
+            .help(state.helpText(isMediaPair: item.isMediaPair))
         } else {
             pillContent
                 .help(state.helpText(isMediaPair: false))
@@ -959,9 +964,13 @@ extension PreviewRepresentation {
     func helpText(isMediaPair: Bool) -> String {
         switch self {
         case .raster:
-            return "Showing paired raster file. Switch to the camera preview (J)"
+            return isMediaPair
+                ? "Showing paired raster file. Switch to the camera preview (J)"
+                : "Showing full raster file. Switch to the camera preview (J)"
         case .cameraPreview:
-            return "Automatic camera preview. Switch to the paired raster file (J)"
+            return isMediaPair
+                ? "Automatic camera preview. Switch to the paired raster file (J)"
+                : "Automatic camera preview. Switch to the full raster file (J)"
         case .rawPreview:
             return isMediaPair
                 ? "Showing embedded RAW preview. Switch to the paired raster (J)"
@@ -1850,7 +1859,7 @@ struct FilmstripImageCanvasView: View {
             previewImage = cache.holdForDisplay(decoded)
             intermediate = nil
         } else {
-            previewUnavailable = item.hasRAWFile
+            previewUnavailable = item.supportsAdaptivePreview
         }
     }
 }

@@ -132,6 +132,22 @@ nonisolated struct MediaItem: Identifiable, Hashable, Codable, Sendable {
         mediaPair?.rawFile != nil || primaryFile.formatKind == .raw
     }
 
+    var cameraJPEGFile: MediaFile? {
+        let candidate = mediaPair?.rasterFile ?? (mediaPair == nil && kind == .photo ? primaryFile : nil)
+        guard let candidate, ["jpg", "jpeg"].contains(candidate.fileExtension.lowercased()) else {
+            return nil
+        }
+        return candidate
+    }
+
+    var isStandaloneJPEG: Bool {
+        mediaPair == nil && cameraJPEGFile != nil
+    }
+
+    var supportsAdaptivePreview: Bool {
+        hasRAWFile || isStandaloneJPEG
+    }
+
     func accessibilitySummary(curation: CurationMetadata, syncState: SyncState) -> String {
         var parts: [String] = [displayFileName]
         if let pair = mediaPair {
