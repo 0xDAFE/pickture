@@ -70,4 +70,6 @@ DerivedData/
 testfiles
 
 # Private camera originals for optional integration tests
+# https://www.photographyblog.com/ contains a good variety of RAW + JPG original files
+# but should not be commited to the repo due to copyright
 /Pickture/PicktureTests/Fixtures/RAW/
