@@ -8,6 +8,9 @@ import ImageIO
 public nonisolated struct RAWPreviewExtraction: Sendable {
     public let cgImage: CGImage
     public let jpegData: Data
+    // A Grid decode may already have fetched a larger JPEG. Retain its
+    // original bytes for the caller without enlarging the thumbnail cache.
+    var embedded: (data: Data, edge: Int, orientation: CGImagePropertyOrientation?)?
 
     public init(cgImage: CGImage, jpegData: Data) {
         self.cgImage = cgImage
@@ -34,7 +37,9 @@ public nonisolated enum RAWPreviewExtractor {
     }
 
     @concurrent
-    public static func extractEmbeddedPreview(from url: URL, maxPixelSize: Int = 4096) async -> RAWPreviewExtraction? {
+    public static func extractEmbeddedPreview(
+        from url: URL, maxPixelSize: Int = 4096, preferNetworkPreview: Bool = false
+    ) async -> RAWPreviewExtraction? {
         guard !Task.isCancelled else { return nil }
         return await BlockingIOExecutor.runCancellable(qos: .userInitiated) { isCancelled in
             guard !isCancelled() else { return nil }
@@ -51,7 +56,7 @@ public nonisolated enum RAWPreviewExtractor {
                 primaryOutcome = extractCR3(url: url, maxPixelSize: maxPixelSize, isCancelled: isCancelled)
             } else {
                 // TIFF-based (ARW, NEF, DNG, CR2, ORF, PEF, RW2, etc.)
-                primaryOutcome = extractTIFFBased(url: url, maxPixelSize: maxPixelSize, isCancelled: isCancelled)
+                primaryOutcome = extractTIFFBased(url: url, maxPixelSize: maxPixelSize, preferNetworkPreview: preferNetworkPreview, isCancelled: isCancelled)
             }
 
             switch primaryOutcome {
@@ -85,7 +90,7 @@ public nonisolated enum RAWPreviewExtractor {
             }
             guard !isCancelled() else { return nil }
             if !ranTIFF {
-                if case .extracted(let result) = extractTIFFBased(url: url, maxPixelSize: maxPixelSize, isCancelled: isCancelled) {
+                if case .extracted(let result) = extractTIFFBased(url: url, maxPixelSize: maxPixelSize, preferNetworkPreview: preferNetworkPreview, isCancelled: isCancelled) {
                     return result
                 }
             }
@@ -103,6 +108,7 @@ public nonisolated enum RAWPreviewExtractor {
         guard !isCancelled() else { return .matchedFormatNoPreview }
         guard let handle = try? FileHandle(forReadingFrom: url) else { return .wrongFormat }
         defer { try? handle.close() }
+        _ = fcntl(handle.fileDescriptor, F_RDAHEAD, 0)
 
         guard let headerData = try? handle.read(upToCount: rafInitialBufferSize), headerData.count >= 92 else {
             return .wrongFormat
@@ -124,7 +130,7 @@ public nonisolated enum RAWPreviewExtractor {
             ptr.loadUnaligned(fromByteOffset: 88, as: UInt32.self).bigEndian
         }
 
-        let size = fileSize(for: url, handle: handle)
+        let size = fileSize(of: handle)
         guard offset >= 92,
               length > 1024,
               UInt64(length) <= UInt64(maxEmbeddedPreviewByteLength),
@@ -152,7 +158,7 @@ public nonisolated enum RAWPreviewExtractor {
                 containerOrientation = PreviewLoader.extractContainerOrientation(from: nil, prefixData: nil, url: url)
             }
             if let result = decodeJPEG(data: jpegData, maxPixelSize: maxPixelSize, fallbackOrientation: containerOrientation) {
-                return .extracted(RAWPreviewExtraction(cgImage: result.cgImage, jpegData: result.jpegData))
+                return .extracted(result)
             }
         } catch {
             return .matchedFormatNoPreview
@@ -171,6 +177,7 @@ public nonisolated enum RAWPreviewExtractor {
         guard !isCancelled() else { return .matchedFormatNoPreview }
         guard let handle = try? FileHandle(forReadingFrom: url) else { return .wrongFormat }
         defer { try? handle.close() }
+        _ = fcntl(handle.fileDescriptor, F_RDAHEAD, 0)
 
         // Read initial container chunk to locate PRVW box (typically in first 96KB - 128KB)
         let searchSize = cr3InitialBufferSize
@@ -185,70 +192,87 @@ public nonisolated enum RAWPreviewExtractor {
 
         guard !isCancelled() else { return .matchedFormatNoPreview }
 
-        // Search for 'PRVW' fourcc: [0x50, 0x52, 0x56, 0x57]
-        let prvwPattern = Data([0x50, 0x52, 0x56, 0x57])
-        if let prvwIndex = chunk.range(of: prvwPattern)?.lowerBound, prvwIndex >= 4 {
-            let boxStart = prvwIndex - 4
-            let boxSize = chunk.withUnsafeBytes { ptr in
-                ptr.loadUnaligned(fromByteOffset: boxStart, as: UInt32.self).bigEndian
+        let size = fileSize(of: handle)
+        let reader = TIFFStreamReader(handle: handle, initialBuffer: chunk)
+        guard let box = canonPreviewBox(reader, size: size, isCancelled: isCancelled),
+              !isCancelled(),
+              let data = readValidatedJPEGPayload(offset: box.offset, length: box.length, fileSize: size, reader: reader),
+              !isCancelled() else { return .matchedFormatNoPreview }
+        var orientation: CGImagePropertyOrientation?
+        if !jpegHasExplicitOrientation(data: data) {
+            if let start = chunk.range(of: Data("CMT1".utf8))?.upperBound {
+                orientation = PreviewLoader.extractTIFFOrientation(from: chunk.subdata(in: start..<min(chunk.count, start + 4096)))
             }
-            let size = fileSize(for: url, handle: handle)
-            if boxSize > 24 {
-                let jpegOffset = UInt64(boxStart + 24)
-                let jpegLength64 = UInt64(boxSize - 24)
-                guard jpegLength64 <= UInt64(maxEmbeddedPreviewByteLength),
-                      jpegOffset <= size,
-                      jpegLength64 <= size - jpegOffset else {
-                    return .matchedFormatNoPreview
-                }
-                let jpegLength = Int(jpegLength64)
-                do {
-                    try handle.seek(toOffset: jpegOffset)
-                    guard !isCancelled() else { return .matchedFormatNoPreview }
-                    if let jpegData = try handle.read(upToCount: jpegLength),
-                       jpegData.count > 4,
-                       jpegData[0] == 0xFF, jpegData[1] == 0xD8 {
-                        guard !isCancelled() else { return .matchedFormatNoPreview }
-                        var containerOrientation: CGImagePropertyOrientation? = nil
-                        if !jpegHasExplicitOrientation(data: jpegData) {
-                            let cmt1Pattern = Data("CMT1".utf8)
-                            if let cmt1Index = chunk.range(of: cmt1Pattern)?.upperBound, cmt1Index + 12 <= chunk.count {
-                                let tiffSlice = chunk.subdata(in: cmt1Index..<min(chunk.count, cmt1Index + 4096))
-                                containerOrientation = PreviewLoader.extractTIFFOrientation(from: tiffSlice)
-                            }
-                            if containerOrientation == nil {
-                                containerOrientation = PreviewLoader.extractContainerOrientation(from: nil, url: url)
-                            }
-                        }
-                        if let result = decodeJPEG(data: jpegData, maxPixelSize: maxPixelSize, fallbackOrientation: containerOrientation) {
-                            return .extracted(RAWPreviewExtraction(cgImage: result.cgImage, jpegData: result.jpegData))
-                        }
-                    }
-                } catch { }
+            if orientation == nil {
+                orientation = PreviewLoader.extractContainerOrientation(from: nil, url: url)
             }
         }
+        guard let result = decodeJPEG(data: data, maxPixelSize: maxPixelSize, fallbackOrientation: orientation)
+        else { return .matchedFormatNoPreview }
+        return .extracted(result)
+    }
 
-        return .matchedFormatNoPreview
+    /// Skip large metadata boxes by size. Canon wraps PRVW in a UUID box.
+    private static func canonPreviewBox(
+        _ reader: TIFFStreamReader, size: UInt64, isCancelled: () -> Bool
+    ) -> (offset: UInt64, length: UInt64)? {
+        var cursor: UInt64 = 0
+        for _ in 0..<24 {
+            guard !isCancelled(), cursor < 8 * 1024 * 1024, cursor + 8 <= size,
+                  let header = reader.readBytes(at: cursor, length: Int(min(size - cursor, 64))),
+                  let length = header.long(0, false) else { break }
+            let type = header[4..<8]
+            if type.elementsEqual("mdat".utf8) { break }
+            var boxSize = UInt64(length)
+            if length == 1 {
+                guard header.count >= 16 else { break }
+                boxSize = header.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 8, as: UInt64.self).bigEndian }
+            }
+            guard boxSize >= (length == 1 ? 16 : 8), boxSize <= size - cursor else { break }
+            if type.elementsEqual("uuid".utf8) || type.elementsEqual("PRVW".utf8),
+               let marker = header.range(of: Data("PRVW".utf8))?.lowerBound, marker >= 4,
+               let bytes = header.long(marker - 4, false), bytes > 24, marker - 4 + bytes <= boxSize {
+                return (cursor + UInt64(marker + 20), UInt64(bytes - 24))
+            }
+            cursor += boxSize
+        }
+        // Some older containers have nonstandard wrapping inside the initial header.
+        let chunk = reader.initialBuffer
+        guard let marker = chunk.range(of: Data("PRVW".utf8))?.lowerBound, marker >= 4,
+              let bytes = chunk.long(marker - 4, false), bytes > 24 else { return nil }
+        return (UInt64(marker + 20), UInt64(bytes - 24))
     }
 
     // MARK: - TIFF-Based (ARW, NEF, DNG, ORF, CR2, RW2)
 
-    private static func fileSize(for url: URL, handle: FileHandle) -> UInt64 {
-        (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize.map(UInt64.init)
-            ?? (try? handle.seekToEnd())
-            ?? 0
+    private static func fileSize(of handle: FileHandle) -> UInt64 {
+        // Use the open file for bounds checks. Looking up the URL again can
+        // cost several serial metadata round trips over SMB.
+        var info = stat()
+        if fstat(handle.fileDescriptor, &info) == 0, info.st_size >= 0 {
+            return UInt64(info.st_size)
+        }
+        return (try? handle.seekToEnd()) ?? 0
     }
 
     private static func extractTIFFBased(
         url: URL,
         maxPixelSize: Int,
+        preferNetworkPreview: Bool,
         isCancelled: () -> Bool
     ) -> ProbeOutcome {
         guard !isCancelled() else { return .matchedFormatNoPreview }
         guard let handle = try? FileHandle(forReadingFrom: url) else { return .wrongFormat }
         defer { try? handle.close() }
+        _ = fcntl(handle.fileDescriptor, F_RDAHEAD, 0)
 
-        guard let reader = try? TIFFStreamReader(handle: handle, upfrontBufferSize: tiffInitialBufferSize) else {
+        // Sony stores the screen JPEG and orientation directly in IFD0.
+        // Avoid fetching the small thumbnail and distant sensor
+        // SubIFD when the primary JPEG already supplies enough detail.
+        let primaryFirst = url.pathExtension.lowercased() == "arw"
+            && maxPixelSize <= MediaPipeline.filmstripPreviewSize
+        let headerSize = primaryFirst || url.pathExtension.lowercased() == "orf" ? 16 * 1024 : tiffInitialBufferSize
+        guard let reader = try? TIFFStreamReader(handle: handle, upfrontBufferSize: headerSize) else {
             return .wrongFormat
         }
         guard reader.initialBuffer.count >= 8 else { return .wrongFormat }
@@ -261,9 +285,27 @@ public nonisolated enum RAWPreviewExtractor {
 
         guard !isCancelled() else { return .matchedFormatNoPreview }
 
-        let size = fileSize(for: url, handle: handle)
+        let size = fileSize(of: handle)
 
-        guard let parseResult = parseTIFFHeader(reader: reader, fileSize: size, isCancelled: isCancelled) else {
+        if primaryFirst {
+            if let primary = parseTIFFHeader(reader: reader, fileSize: size, primaryOnly: true, isCancelled: isCancelled),
+               let orientation = primary.orientation, let jpeg = primary.candidates.first,
+               !isCancelled(),
+               let data = readValidatedJPEGPayload(
+                   offset: UInt64(jpeg.offset), length: UInt64(jpeg.length), fileSize: size, reader: reader
+               ),
+               !isCancelled(),
+               let result = decodeJPEG(data: data, maxPixelSize: maxPixelSize, fallbackOrientation: orientation),
+               max(result.cgImage.width, result.cgImage.height) >= min(1600, maxPixelSize) {
+                return .extracted(result)
+            }
+            // An unfamiliar layout or a small IFD0 thumbnail still gets the
+            // normal bounded TIFF search, including the other buffered JPEGs.
+            guard !isCancelled() else { return .matchedFormatNoPreview }
+            reader.extendHeader(to: Int(min(size, UInt64(tiffInitialBufferSize))))
+        }
+
+        guard let parseResult = parseTIFFHeader(reader: reader, fileSize: size, includeSmall: maxPixelSize < 1024, isCancelled: isCancelled) else {
             return .matchedFormatNoPreview
         }
 
@@ -306,7 +348,7 @@ public nonisolated enum RAWPreviewExtractor {
                     let maxDim = jpegPixelMaxDimension(data: data) ?? 0
                     if maxDim >= maxPixelSize {
                         if let result = decodeJPEG(data: data, maxPixelSize: maxPixelSize, fallbackOrientation: parseResult.orientation) {
-                            return .extracted(RAWPreviewExtraction(cgImage: result.cgImage, jpegData: result.jpegData))
+                            return .extracted(result)
                         }
                     } else {
                         bestSubTargetData = data
@@ -322,16 +364,24 @@ public nonisolated enum RAWPreviewExtractor {
 
             if let fallbackData = bestSubTargetData, !isCancelled(),
                let result = decodeJPEG(data: fallbackData, maxPixelSize: maxPixelSize, fallbackOrientation: parseResult.orientation) {
-                return .extracted(RAWPreviewExtraction(cgImage: result.cgImage, jpegData: result.jpegData))
+                return .extracted(result)
             }
         } else {
-            // Byte length is a cheap first guess. If it delivers a small image,
-            // compare other JPEGs already in memory without another range read.
             var best: RAWPreviewExtraction?
             var bestDimension = 0
-            for cand in parseResult.candidates.sorted(by: { $0.length > $1.length }) {
+            // NEF can have both an HD preview and a multi-megabyte JPEG.
+            // Use size only to order reads, then verify the decoded dimensions.
+            let preferHD = preferNetworkPreview && url.pathExtension.lowercased() == "nef" && maxPixelSize <= MediaPipeline.filmstripPreviewSize
+            let candidates = parseResult.candidates.sorted { lhs, rhs in
+                if preferHD {
+                    let band: Range<UInt32> = 100_000..<1_800_000
+                    if band.contains(lhs.length) != band.contains(rhs.length) { return band.contains(lhs.length) }
+                }
+                return lhs.length > rhs.length
+            }
+            for cand in candidates {
                 guard !isCancelled() else { return .matchedFormatNoPreview }
-                if best != nil && !reader.isInInitialBuffer(at: UInt64(cand.offset), length: Int(cand.length)) {
+                if bestDimension >= 1600 && !reader.isInInitialBuffer(at: UInt64(cand.offset), length: Int(cand.length)) {
                     continue
                 }
                 let step = processCandidate(cand) { data in
@@ -343,9 +393,8 @@ public nonisolated enum RAWPreviewExtractor {
                     }
                     let dimension = max(result.cgImage.width, result.cgImage.height)
                     guard dimension > bestDimension else { return .next }
-                    let preview = RAWPreviewExtraction(cgImage: result.cgImage, jpegData: result.jpegData)
-                    if dimension >= maxPixelSize { return .extracted(preview) }
-                    best = preview
+                    if dimension >= maxPixelSize || (preferHD && dimension >= 1600) { return .extracted(result) }
+                    best = result
                     bestDimension = dimension
                     return .next
                 }
@@ -373,7 +422,7 @@ public nonisolated enum RAWPreviewExtractor {
             return nil
         }
         guard let data = reader.readPayload(at: offset, length: Int(length)),
-              data.count >= 4,
+              data.count == length, data.count >= 4,
               data[0] == 0xFF,
               data[1] == 0xD8 else {
             return nil
@@ -384,168 +433,59 @@ public nonisolated enum RAWPreviewExtractor {
     internal static func parseTIFFHeader(
         reader: TIFFStreamReader,
         fileSize: UInt64,
+        primaryOnly: Bool = false,
+        includeSmall: Bool = false,
         isCancelled: () -> Bool = { false }
     ) -> TIFFHeaderParseResult? {
         guard reader.initialBuffer.count >= 8 else { return nil }
 
-        let header = reader.initialBuffer.prefix(8)
-        let isLittleEndian: Bool
-        if header[0] == 0x49 && header[1] == 0x49 {
-            isLittleEndian = true
-        } else if header[0] == 0x4D && header[1] == 0x4D {
-            isLittleEndian = false
-        } else {
-            return nil
+        guard let little = reader.initialBuffer.littleEndianMarker(at: 0),
+              let first = reader.initialBuffer.long(4, little), first >= 8 else { return nil }
+        var candidates: [(offset: UInt32, length: UInt32)] = []
+        var containerOrientation: CGImagePropertyOrientation?
+        var toVisit = [first]
+        var visited = Set<Int>()
+
+        func append(_ start: Int?, _ size: Int?, base: Int = 0) {
+            guard let start, let size, size > 1024, size <= maxEmbeddedPreviewByteLength,
+                  let offset = UInt32(exactly: start + base), UInt64(offset) + UInt64(size) <= fileSize else { return }
+            candidates.append((offset, UInt32(size)))
         }
 
-        // First IFD offset
-        let ifd0Offset = isLittleEndian
-            ? header.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self).littleEndian }
-            : header.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self).bigEndian }
-
-        guard ifd0Offset >= 8 else { return nil }
-
-        var candidates: [(offset: UInt32, length: UInt32)] = []
-        var containerOrientation: CGImagePropertyOrientation? = nil
-
-        var toVisit: [UInt32] = [ifd0Offset]
-        var visited = Set<UInt32>()
-
         while !toVisit.isEmpty && visited.count < 30 {
-            if isCancelled() { return nil }
+            guard !isCancelled() else { return nil }
             toVisit.sort()
             let offset = toVisit.removeFirst()
-            guard offset > 0, offset < fileSize, !visited.contains(offset) else { continue }
-            visited.insert(offset)
+            guard offset > 0, offset < fileSize, visited.insert(offset).inserted,
+                  let directory = reader.directory(at: offset, little: little) else { continue }
+            if containerOrientation == nil, let value = directory[0x0112] {
+                containerOrientation = CGImagePropertyOrientation(rawValue: UInt32(value))
+            }
+            append(directory[0x0201], directory[0x0202])
+            if primaryOnly { break }
 
-            guard let countData = reader.readBytes(at: UInt64(offset), length: 2), countData.count == 2 else { continue }
-            let entryCount = Int(isLittleEndian
-                ? countData.withUnsafeBytes { $0.loadUnaligned(as: UInt16.self).littleEndian }
-                : countData.withUnsafeBytes { $0.loadUnaligned(as: UInt16.self).bigEndian })
-
-            guard entryCount > 0, entryCount < 1000 else { continue }
-
-            let entriesByteCount = entryCount * 12
-            guard let entriesData = reader.readBytes(at: UInt64(offset + 2), length: entriesByteCount),
-                  entriesData.count == entriesByteCount else { continue }
-
-            var currentJpegOffset: UInt32? = nil
-            var currentJpegLength: UInt32? = nil
-
-            for i in 0..<entryCount {
-                let entryStart = i * 12
-                let tag = isLittleEndian
-                    ? entriesData.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: entryStart, as: UInt16.self).littleEndian }
-                    : entriesData.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: entryStart, as: UInt16.self).bigEndian }
-                let count = isLittleEndian
-                    ? entriesData.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: entryStart + 4, as: UInt32.self).littleEndian }
-                    : entriesData.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: entryStart + 4, as: UInt32.self).bigEndian }
-                let val = isLittleEndian
-                    ? entriesData.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: entryStart + 8, as: UInt32.self).littleEndian }
-                    : entriesData.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: entryStart + 8, as: UInt32.self).bigEndian }
-
-                switch tag {
-                case 0x0112: // Orientation
-                    if containerOrientation == nil, let ori = CGImagePropertyOrientation(rawValue: val) {
-                        containerOrientation = ori
+            // DNG stores both sensor data and reduced JPEGs in strips. Never
+            // treat a sensor strip or a fragmented image as a display JPEG.
+            if directory[0xfe] == 1, directory[0x0103] == 7,
+               let strip = directory.entries.first(where: { $0.tag == 0x111 && $0.count == 1 }),
+               let length = directory.entries.first(where: { $0.tag == 0x117 && $0.count == 1 }) {
+                append(strip.value, length.value)
+            }
+            if let sub = directory.entries.first(where: { $0.tag == 0x014a }) {
+                if sub.count == 1 {
+                    toVisit.append(sub.value)
+                } else if (2..<20).contains(sub.count),
+                          let offsets = reader.readBytes(at: UInt64(sub.value), length: sub.count * 4) {
+                    for i in 0..<sub.count {
+                        if let value = offsets.long(i * 4, little), value > 0 { toVisit.append(value) }
                     }
-                case 0x014A: // SubIFDs
-                    if count == 1 {
-                        toVisit.append(val)
-                    } else if count > 1 && count < 20 {
-                        if let subData = reader.readBytes(at: UInt64(val), length: Int(count * 4)),
-                           subData.count == Int(count * 4) {
-                            for s in 0..<Int(count) {
-                                let subOff = isLittleEndian
-                                    ? subData.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: s * 4, as: UInt32.self).littleEndian }
-                                    : subData.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: s * 4, as: UInt32.self).bigEndian }
-                                if subOff > 0 {
-                                    toVisit.append(subOff)
-                                }
-                            }
-                        }
-                    }
-                case 0x8769: // ExifIFD
-                    toVisit.append(val)
-                case 0x927C: // MakerNote
-                    // Check Olympus MakerNote: "OLYMPUS\0"
-                    if let mnHdr = reader.readBytes(at: UInt64(val), length: 16),
-                       mnHdr.count >= 12,
-                       let sig = String(data: mnHdr.prefix(8), encoding: .ascii),
-                       sig.hasPrefix("OLYMPUS") {
-                        // Olympus MakerNote IFD is at val + 12
-                        let mnIFDOffset = val + 12
-                        if let mnCountData = reader.readBytes(at: UInt64(mnIFDOffset), length: 2), mnCountData.count == 2 {
-                            let mnCount = Int(isLittleEndian
-                                ? mnCountData.withUnsafeBytes { $0.loadUnaligned(as: UInt16.self).littleEndian }
-                                : mnCountData.withUnsafeBytes { $0.loadUnaligned(as: UInt16.self).bigEndian })
-                            if mnCount > 0 && mnCount < 1000,
-                               let mnEntries = reader.readBytes(at: UInt64(mnIFDOffset + 2), length: mnCount * 12),
-                               mnEntries.count == mnCount * 12 {
-                                for m in 0..<mnCount {
-                                    let mTag = isLittleEndian
-                                        ? mnEntries.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: m * 12, as: UInt16.self).littleEndian }
-                                        : mnEntries.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: m * 12, as: UInt16.self).bigEndian }
-                                    let mVal = isLittleEndian
-                                        ? mnEntries.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: m * 12 + 8, as: UInt32.self).littleEndian }
-                                        : mnEntries.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: m * 12 + 8, as: UInt32.self).bigEndian }
-                                    if mTag == 0x2020 { // CameraSettingsIFD
-                                        // Tag 0x2020 offset is relative to val (MakerNote start)
-                                        let csOffset = val + mVal
-                                        if let csCountData = reader.readBytes(at: UInt64(csOffset), length: 2), csCountData.count == 2 {
-                                            let csCount = Int(isLittleEndian
-                                                ? csCountData.withUnsafeBytes { $0.loadUnaligned(as: UInt16.self).littleEndian }
-                                                : csCountData.withUnsafeBytes { $0.loadUnaligned(as: UInt16.self).bigEndian })
-                                            if csCount > 0 && csCount < 1000,
-                                               let csEntries = reader.readBytes(at: UInt64(csOffset + 2), length: csCount * 12),
-                                               csEntries.count == csCount * 12 {
-                                                var orfJpgStart: UInt32? = nil
-                                                var orfJpgLen: UInt32? = nil
-                                                for c in 0..<csCount {
-                                                    let cTag = isLittleEndian
-                                                        ? csEntries.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: c * 12, as: UInt16.self).littleEndian }
-                                                        : csEntries.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: c * 12, as: UInt16.self).bigEndian }
-                                                    let cVal = isLittleEndian
-                                                        ? csEntries.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: c * 12 + 8, as: UInt32.self).littleEndian }
-                                                        : csEntries.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: c * 12 + 8, as: UInt32.self).bigEndian }
-                                                    if cTag == 0x0101 { // PreviewImageStart
-                                                        orfJpgStart = val + cVal
-                                                    } else if cTag == 0x0102 { // PreviewImageLength
-                                                        orfJpgLen = cVal
-                                                    }
-                                                }
-                                                if let s = orfJpgStart, let l = orfJpgLen, l > 1024 {
-                                                    candidates.append((offset: s, length: l))
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                case 0x0201: // JPEGInterchangeFormat
-                    currentJpegOffset = val
-                case 0x0202: // JPEGInterchangeFormatLength
-                    currentJpegLength = val
-                default:
-                    break
                 }
             }
-
-            if let jOff = currentJpegOffset, let jLen = currentJpegLength, jLen > 1024 {
-                candidates.append((offset: jOff, length: jLen))
-            }
-
-            // Next IFD in main chain
-            let nextIFDOffset = UInt64(offset + 2 + UInt32(entriesByteCount))
-            if let nextData = reader.readBytes(at: nextIFDOffset, length: 4), nextData.count == 4 {
-                let nextIFD = isLittleEndian
-                    ? nextData.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).littleEndian }
-                    : nextData.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).bigEndian }
-                if nextIFD > 0 {
-                    toVisit.append(nextIFD)
-                }
+            if directory.next != 0 { toVisit.append(directory.next) }
+            if let exif = directory[0x8769] { toVisit.append(exif) }
+            if let note = directory[0x927c] ?? directory[0xc634],
+               let preview = reader.makerPreview(at: note, includeSmall: includeSmall) {
+                append(preview.offset, preview.length)
             }
         }
 
@@ -576,7 +516,7 @@ public nonisolated enum RAWPreviewExtractor {
 
     nonisolated internal final class TIFFStreamReader {
         let handle: FileHandle
-        let initialBuffer: Data
+        private(set) var initialBuffer: Data
         private var targetedBuffer: (offset: UInt64, data: Data)? = nil
         private(set) var readCount: Int
 
@@ -591,6 +531,49 @@ public nonisolated enum RAWPreviewExtractor {
             self.handle = handle
             self.initialBuffer = initialBuffer
             self.readCount = initialBuffer.isEmpty ? 0 : 1
+        }
+
+        func directory(at offset: Int, little: Bool) -> PreviewDirectory? {
+            guard let prefix = readBytes(at: UInt64(offset), length: 2),
+                  let count = prefix.word(0, little), (1..<1000).contains(count),
+                  let table = readBytes(at: UInt64(offset), length: 2 + count * 12 + 4)
+                    ?? readBytes(at: UInt64(offset), length: 2 + count * 12) else { return nil }
+            return PreviewDirectory(table, at: 0, little: little)
+        }
+
+        /// Manufacturer offsets are relative to the note or its nested TIFF.
+        /// Only visit small PreviewIFDs when building a Grid thumbnail.
+        func makerPreview(at offset: Int, includeSmall: Bool) -> (offset: Int, length: Int)? {
+            guard let header = readBytes(at: UInt64(offset), length: 18) else { return nil }
+            if header.starts(with: "OLYMPUS".utf8),
+               let little = header.littleEndianMarker(at: 8),
+               let maker = directory(at: offset + 12, little: little),
+               let settings = maker[0x2020],
+               let info = directory(at: offset + settings, little: little),
+               let start = info[0x101], let length = info[0x102] {
+                return (offset + start, length)
+            }
+            guard includeSmall else { return nil }
+            if header.starts(with: "PENTAX ".utf8), let little = header.littleEndianMarker(at: 8),
+               let maker = directory(at: offset + 10, little: little),
+               let start = maker[4], let length = maker[3] {
+                return (offset + start, length)
+            }
+            if header.starts(with: "Nikon".utf8), let little = header.littleEndianMarker(at: 10),
+               let first = header.long(14, little),
+               let maker = directory(at: offset + 10 + first, little: little),
+               let preview = maker[0x11],
+               let info = directory(at: offset + 10 + preview, little: little),
+               let start = info[0x201], let length = info[0x202] {
+                return (offset + 10 + start, length)
+            }
+            return nil
+        }
+
+        func extendHeader(to count: Int) {
+            guard count > initialBuffer.count,
+                  let rest = readBytes(at: UInt64(initialBuffer.count), length: count - initialBuffer.count) else { return }
+            initialBuffer.append(rest)
         }
 
         func isInInitialBuffer(at offset: UInt64, length: Int) -> Bool {
@@ -687,11 +670,11 @@ public nonisolated enum RAWPreviewExtractor {
         }
     }
 
-    private static func decodeJPEG(
+    static func decodeJPEG(
         data: Data,
         maxPixelSize: Int,
         fallbackOrientation: CGImagePropertyOrientation? = nil
-    ) -> (cgImage: CGImage, jpegData: Data)? {
+    ) -> RAWPreviewExtraction? {
         autoreleasepool {
             let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
             let options: [CFString: Any] = [
@@ -733,7 +716,11 @@ public nonisolated enum RAWPreviewExtractor {
                 outJPEGData = data
             }
 
-            return (cgImage: finalImage, jpegData: outJPEGData)
+            var extraction = RAWPreviewExtraction(cgImage: finalImage, jpegData: outJPEGData)
+            if maxPixelSize <= 360, let edge = jpegPixelMaxDimension(data: data), edge >= 480 {
+                extraction.embedded = (data, edge, hasOwnOrientation ? nil : fallbackOrientation)
+            }
+            return extraction
         }
     }
 }

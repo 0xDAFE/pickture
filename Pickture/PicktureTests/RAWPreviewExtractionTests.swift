@@ -275,6 +275,52 @@ struct RAWPreviewExtractionTests {
         data[offset + 3] = UInt8((val >> 24) & 0xFF)
     }
 
+    @Test("A single JPEG DNG strip must be a reduced image, never sensor data")
+    func dngPreviewStrip() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".dng")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let jpeg = makeValidJPEGData(width: 1616, height: 1080)
+        var data = Data(count: 512)
+        data[0] = 0x49
+        data[1] = 0x49
+        writeUInt16LE(42, to: &data, at: 2)
+        writeUInt32LE(8, to: &data, at: 4)
+        let fields: [(UInt16, UInt32)] = [(0xfe, 1), (0x103, 7), (0x111, 512), (0x117, UInt32(jpeg.count)), (0x112, 8)]
+        writeUInt16LE(UInt16(fields.count), to: &data, at: 8)
+        for (index, field) in fields.enumerated() {
+            let start = 10 + index * 12
+            writeUInt16LE(field.0, to: &data, at: start)
+            writeUInt16LE(4, to: &data, at: start + 2)
+            writeUInt32LE(1, to: &data, at: start + 4)
+            writeUInt32LE(field.1, to: &data, at: start + 8)
+        }
+        data.append(jpeg)
+        try data.write(to: url)
+        let preview = try #require(await RAWPreviewExtractor.extractEmbeddedPreview(from: url))
+        #expect(preview.cgImage.width == 1080)
+        #expect(preview.cgImage.height == 1616)
+        writeUInt32LE(0, to: &data, at: 18)
+        try data.write(to: url)
+        #expect(await RAWPreviewExtractor.extractEmbeddedPreview(from: url) == nil)
+    }
+
+    @Test("Canon preview after a large metadata box is still accessible")
+    func distantCanonPreview() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".cr3")
+        defer { try? FileManager.default.removeItem(at: url) }
+        func box(_ name: String, _ payload: Data) -> Data {
+            var size = UInt32(payload.count + 8).bigEndian
+            return withUnsafeBytes(of: &size) { Data($0) } + Data(name.utf8) + payload
+        }
+        var data = box("ftyp", Data("crx ".utf8))
+        data.append(box("free", Data(count: 150_000)))
+        let preview = box("PRVW", Data(count: 16) + makeValidJPEGData(width: 1620, height: 1080))
+        data.append(box("uuid", Data(count: 16) + preview))
+        try data.write(to: url)
+        let image = try #require(await RAWPreviewExtractor.extractEmbeddedPreview(from: url))
+        #expect(image.cgImage.width == 1620)
+    }
+
     private func createSyntheticInRAMTIFF(at fileURL: URL) throws {
         var data = Data(count: 65_536)
         let jpeg = makeValidJPEGData(width: 200, height: 100)
@@ -365,6 +411,38 @@ struct RAWPreviewExtractionTests {
         // Insert JPEG payload at jpegOffset (180,000)
         data.replaceSubrange(Int(jpegOffset)..<(Int(jpegOffset) + jpeg.count), with: jpeg)
         try data.write(to: fileURL)
+    }
+
+    @Test("Sony filmstrip reads the IFD0 JPEG without following the distant sensor directory")
+    func sonyPrimaryJPEG() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).arw")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try createSyntheticInRAMTIFF(at: url)
+        var data = try Data(contentsOf: url)
+        let jpeg = makeValidJPEGData(width: 1616, height: 1080)
+        // Follow the orientation and JPEG tags with a distant sensor SubIFD.
+        writeUInt16LE(4, to: &data, at: 8)
+        writeUInt32LE(151_714, to: &data, at: 30)
+        writeUInt32LE(UInt32(jpeg.count), to: &data, at: 42)
+        writeUInt16LE(0x014A, to: &data, at: 46)
+        writeUInt16LE(4, to: &data, at: 48)
+        writeUInt32LE(1, to: &data, at: 50)
+        writeUInt32LE(150_152, to: &data, at: 54)
+        data.append(Data(count: 151_714 - data.count))
+        data.append(jpeg)
+        try data.write(to: url)
+
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        let reader = try RAWPreviewExtractor.TIFFStreamReader(handle: handle, upfrontBufferSize: 16 * 1024)
+        let primary = try #require(RAWPreviewExtractor.parseTIFFHeader(
+            reader: reader, fileSize: UInt64(data.count), primaryOnly: true
+        ))
+        #expect(primary.headerReadCount == 1)
+        #expect(primary.candidates.first?.offset == 151_714)
+        let result = try #require(await RAWPreviewExtractor.extractEmbeddedPreview(from: url, maxPixelSize: 2048))
+        #expect(result.cgImage.width == 1080)
+        #expect(result.cgImage.height == 1616)
     }
 
     @Test("In-memory TIFF parsing within 128 KB buffer parses tags with 0 extra reads")
@@ -467,7 +545,90 @@ struct RAWPreviewExtractionTests {
 private final class SonyFixtureBundle {}
 private let sonyCapture = Bundle(for: SonyFixtureBundle.self).url(forResource: "Sony42MP", withExtension: "ARW")
 
+private let cameraFixtures: [(URL, Int, Int, Bool)] = [
+    ("sony_a7r_iii_24.arw", 1616, 1080),
+    ("olympus_om_d_e_m1_mark_ii_85.orf", 1536, 2048),
+    ("fujifilm_x100v_03.raf", 2048, 1365)
+].flatMap { name, width, height -> [(URL, Int, Int, Bool)] in
+    let local = URL(fileURLWithPath: #filePath).resolvingSymlinksInPath().deletingLastPathComponent()
+        .appendingPathComponent("Fixtures/RAW/\(name)")
+    let url = Bundle(for: SonyFixtureBundle.self).url(forResource: name, withExtension: nil) ?? local
+    guard FileManager.default.fileExists(atPath: url.path) else { return [] }
+    let jpeg = url.deletingPathExtension().appendingPathExtension("jpg")
+    var cases = [(url, width, height, false)]
+    if FileManager.default.fileExists(atPath: jpeg.path) {
+        cases.append((url, width, height, true))
+    }
+    return cases
+}
+
 extension RAWPreviewExtractionTests {
+    @MainActor
+    @Test("Network RAWs and pairs use the oriented camera JPEG on first display and disk reload",
+          .enabled(if: !cameraFixtures.isEmpty, "Requires camera originals in Fixtures/RAW"))
+    func networkCameraPreviews() async throws {
+        for (url, width, height, paired) in cameraFixtures {
+            try await verifyCameraPreview(url: url, width: width, height: height, paired: paired)
+        }
+    }
+
+    @MainActor
+    private func verifyCameraPreview(url: URL, width: Int, height: Int, paired: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let raw = root.appendingPathComponent(url.lastPathComponent)
+        try FileManager.default.copyItem(at: url, to: raw)
+        let jpeg = raw.deletingPathExtension().appendingPathExtension("jpg")
+        if paired {
+            let original = url.deletingPathExtension().appendingPathExtension("jpg")
+            try FileManager.default.copyItem(at: original, to: jpeg)
+        }
+        let items = try MediaDiscovery.discoverItems(inSingleDirectory: root, rootURL: root)
+        let item = try #require(items.first)
+        try #require(item.isMediaPair == paired)
+        let cache = root.appendingPathComponent("cache")
+        let pipeline = MediaPipeline(cacheDirectoryURL: cache, decodedCache: DecodedImageCache())
+        await pipeline.applyStorageVolumeProfile(.networkShare)
+        let source = pipeline.storageVolumeProfile.defaultPreviewSource
+        let grid = try #require(await pipeline.loadThumbnailImage(for: item, previewSource: .preferRaster))
+        #expect((1...360).contains(max(grid.width, grid.height)))
+        if paired {
+            let temporary = await pipeline.intermediatePreview(for: item, previewSource: source)
+            switch url.pathExtension.lowercased() {
+            case "orf":
+                #expect(temporary?.width == 768)
+                #expect(temporary?.height == 1024)
+            case "raf":
+                #expect(temporary?.width == 640)
+                #expect(temporary?.height == 428)
+            default:
+                #expect(temporary == nil)
+            }
+            #expect(await pipeline.cachedPreviewImage(for: item, previewSource: source) == nil)
+        }
+        // A paired HD JPEG must work without opening the RAW. With only a RAW,
+        // keep the camera preview already fetched to draw the Grid.
+        let offline = !paired || url.pathExtension.lowercased() == "arw"
+        if offline { try FileManager.default.removeItem(at: raw) }
+        let first = try #require(await pipeline.loadPreviewImage(for: item, previewSource: source))
+        #expect(first.width == width)
+        #expect(first.height == height)
+        if paired {
+            let raster = try #require(await pipeline.loadPreviewImage(for: item, previewSource: .preferRaster))
+            #expect(max(raster.width, raster.height) == 2048)
+            #expect((raster.height > raster.width) == (height > width))
+        }
+        await pipeline.flushIndexImmediately()
+        if !offline { try FileManager.default.removeItem(at: raw) }
+        if paired { try FileManager.default.removeItem(at: jpeg) }
+        let reopened = MediaPipeline(cacheDirectoryURL: cache, decodedCache: DecodedImageCache())
+        await reopened.applyStorageVolumeProfile(.networkShare)
+        let disk = try #require(await reopened.loadPreviewImage(for: item, previewSource: source))
+        #expect(disk.width == width)
+        #expect(disk.height == height)
+    }
+
     // Optional local fixture. Place a portrait full-frame A7R III capture in
     // PicktureTests/Fixtures/RAW as Sony42MP.ARW. Run on iOS as well as Mac.
     @Test("Full RAW exceeds Sony’s embedded preview and survives a phone-sized cache budget",

@@ -57,7 +57,7 @@ Read-only technical capture attributes of a `MediaItem` (camera model, lens mode
 _Avoid_: Technical properties, Camera info, File info
 
 **PreviewSource**:
-The active representation preference (`PreferRaster` or `PreferRAW`) that determines whether a `MediaPair` displays its paired raster image or its embedded RAW preview.
+The representation preference for a `MediaPair`. `Automatic` uses the raster for Grid thumbnails and local previews. On network shares, Filmstrip looks for an HD camera JPEG inside the paired JPG and falls back to the RAW embedded preview. An intermediate preview can appear during loading. `PreferRaster` requests the paired raster image and `PreferRAW` requests the preview embedded in the RAW file.
 _Avoid_: Render mode, View source, Image quality
 
 **FilterCriteria**:

@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import ImageIO
 import Observation
 
 actor ThumbnailQueueActor {
@@ -150,6 +151,8 @@ final class MediaPipeline {
     @ObservationIgnored
     let cache: MediaCache
     nonisolated let decodedCache: DecodedImageCache
+    @ObservationIgnored private var cameraIndex = CameraJPEGIndex()
+    private var cacheOnlyPrefetch = false
     @ObservationIgnored
     let thumbnailQueue: ThumbnailQueueActor
     @ObservationIgnored
@@ -249,6 +252,7 @@ final class MediaPipeline {
 
     func applyStorageVolumeProfile(_ profile: StorageVolumeProfile, isHighSpeedLAN: Bool = false) async {
         self.storageVolumeProfile = profile
+        cacheOnlyPrefetch = profile == .networkShare && !isHighSpeedLAN
         let thumbWorkers = profile.effectiveThumbnailWorkers(isHighSpeedLAN: isHighSpeedLAN)
         let heavyPermits = profile.effectiveHeavyDecodes(isHighSpeedLAN: isHighSpeedLAN)
         await thumbnailQueue.setMaxConcurrentWorkers(thumbWorkers)
@@ -265,6 +269,7 @@ final class MediaPipeline {
     }
 
     private func cancelAllInFlightAndPersistenceTasks() -> [Task<Void, Never>] {
+        cameraIndex = CameraJPEGIndex()
         let previewEntries = inFlightPreviewTasks
         inFlightPreviewTasks.removeAll()
         for (_, entry) in previewEntries {
@@ -305,6 +310,9 @@ final class MediaPipeline {
     }
 
     func flushIndexImmediately() async {
+        // Include preview writes already scheduled when the workspace closes.
+        let pending = activePersistenceTasks.values.map(\.task)
+        for task in pending { await task.value }
         await cache.flushIndexImmediately()
     }
 
@@ -319,11 +327,19 @@ final class MediaPipeline {
         let kind: Kind
 
         func cacheKey(for result: PreviewExtractionResult? = nil) -> String {
-            let actual = result?.fallbackSource ?? source
+            // Standalone files have just one representation. Keep using the
+            // original default key when automatic filmstrip and grid differ.
+            let actual = item.isMediaPair ? (result?.fallbackSource ?? source) : .preferRaster
             let file = item.preferredFile(for: actual)
-            // Earlier paired keys could contain either representation.
+            // A camera preview may come from either member. It must never
+            // satisfy an explicit RAW or Raster request.
+            if actual == .automatic, let pair = item.mediaPair {
+                return "\(pair.rawFile.id)#\(pair.rasterFile.id)#\(kind)#camera-v1#\(maxPixelSize)"
+            }
             let pair = item.isMediaPair ? "#pair-v2" : ""
-            let preview = kind == .preview ? "#preview#v3" : ""
+            // Old paired and DNG previews may contain only the EXIF thumbnail.
+            let version = item.hasRAWFile ? "v4" : "v3"
+            let preview = kind == .preview ? "#preview#\(version)" : ""
             return "\(file.id)\(pair)\(preview)#\(actual.rawValue)#\(maxPixelSize)"
         }
     }
@@ -445,6 +461,7 @@ final class MediaPipeline {
     private func queuedThumbnail(for request: ImageRequest, key: String) async -> PreviewExtractionResult? {
         guard !Task.isCancelled else { return nil }
         let allowFallback = allowsRawFullDecodeFallback
+        let index = allowFallback ? nil : cameraIndex
         let diskCache = cache
         let maxPixelSize = request.maxPixelSize
         let previewKey = storageVolumeProfile == .networkShare && maxPixelSize <= Self.filmstripPreviewSize
@@ -469,14 +486,31 @@ final class MediaPipeline {
                     return PreviewExtractionResult(image: thumbnail, jpegData: data, strategy: .cachedPreview)
                 }
             }
-            return await PreviewLoader.extractThumbnail(
+            let result = await PreviewLoader.extractThumbnail(
                 for: request.item,
                 previewSource: request.source,
+                cameraIndex: index,
                 maxPixelSize: maxPixelSize,
                 cache: decodedCache,
                 allowFullDecodeFallback: allowFallback,
                 useHeavyDecodeLimiter: true
             )
+            if let previewKey, let embedded = result?.embedded, result?.fallbackSource == nil,
+               maxPixelSize <= 360, !Task.isCancelled {
+                let key = embedded.edge >= 1600 ? previewKey : previewKey + "#intermediate"
+                // Only re-encode when orientation lives in the outer container.
+                let bytes: Data?
+                if let orientation = embedded.orientation, orientation != .up {
+                    bytes = await BlockingIOExecutor.run {
+                        RAWPreviewExtractor.decodeJPEG(data: embedded.data, maxPixelSize: Self.filmstripPreviewSize,
+                                                       fallbackOrientation: orientation)?.jpegData
+                    }
+                } else {
+                    bytes = embedded.data
+                }
+                if let bytes, !Task.isCancelled { await diskCache.storeData(bytes, forKey: key) }
+            }
+            return result
         }
     }
 
@@ -622,6 +656,30 @@ final class MediaPipeline {
         }
     }
 
+    /// Temporary images never satisfy the final preview cache key.
+    func intermediatePreview(for item: MediaItem, previewSource: PreviewSource) async -> CGImage? {
+        guard storageVolumeProfile == .networkShare, item.hasRAWFile, !Task.isCancelled else { return nil }
+        if item.isMediaPair && previewSource == .automatic {
+            guard let url = item.mediaPair?.rasterFile.url,
+                  let header = await cameraIndex.header(for: item), !Task.isCancelled else { return nil }
+            return await BlockingIOExecutor.run { header.temporaryImage(url) }
+        }
+        let key = previewCacheKey(for: item, previewSource: previewSource) + "#intermediate"
+        guard let bytes = await cache.readData(forKey: key), !Task.isCancelled else { return nil }
+        return await ImageDecoderActor.shared.decode(from: bytes, maxPixelSize: 1280)
+    }
+
+    func prefetchPreview(for item: MediaItem, previewSource: PreviewSource) async {
+        // A blocking read already in progress cannot yield the only SMB permit.
+        // Warm from disk on slow shares. Even fast LANs should not prefetch
+        // whole paired JPGs when the user explicitly selects Raster.
+        if cacheOnlyPrefetch || (storageVolumeProfile == .networkShare && item.isMediaPair && previewSource == .preferRaster) {
+            _ = await cachedPreviewImage(for: item, previewSource: previewSource)
+            return
+        }
+        _ = await loadPreviewImage(for: item, previewSource: previewSource)
+    }
+
     func loadPreviewImage(for item: MediaItem, previewSource: PreviewSource, maxPixelSize: Int = MediaPipeline.filmstripPreviewSize) async -> CGImage? {
         let request = ImageRequest(item: item, source: previewSource, maxPixelSize: maxPixelSize, kind: .preview)
         let key = request.cacheKey()
@@ -629,6 +687,7 @@ final class MediaPipeline {
         let decodedCache = self.decodedCache
         let limiter = self.heavyDecodeLimiter
         let allowFallback = self.allowsRawFullDecodeFallback
+        let index = allowFallback ? nil : cameraIndex
         let result = await awaitDeduplicatedLoad(in: .preview, forKey: key) { token in
             Task.detached(priority: .userInitiated) { [weak self, diskCache, limiter, request, key, allowFallback, token] in
                 var finalImage: CGImage? = decodedCache.image(forKey: key)
@@ -646,6 +705,7 @@ final class MediaPipeline {
                         return await PreviewLoader.extractThumbnail(
                             for: request.item,
                             previewSource: request.source,
+                            cameraIndex: index,
                             maxPixelSize: request.maxPixelSize,
                             cache: decodedCache,
                             allowFullDecodeFallback: allowFallback,
@@ -683,12 +743,14 @@ final class MediaPipeline {
         }
         guard !Task.isCancelled else { return nil }
         let allowFallback = allowsRawFullDecodeFallback
+        let index = allowFallback ? nil : cameraIndex
         let extracted = await self.heavyDecodeLimiter.withPermitIfNotCancelled { [decodedCache] () -> PreviewExtractionResult? in
             guard !Task.isCancelled else { return nil }
             // Pass useHeavyDecodeLimiter: false because we already hold the permit
             return await PreviewLoader.extractThumbnail(
                 for: item,
                 previewSource: previewSource,
+                cameraIndex: index,
                 maxPixelSize: maxPixelSize,
                 cache: decodedCache,
                 allowFullDecodeFallback: allowFallback,

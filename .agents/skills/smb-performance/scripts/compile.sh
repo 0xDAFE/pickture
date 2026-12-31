@@ -9,5 +9,5 @@ if [[ "$2" == mini ]]; then
 fi
 "${compiler[@]}" -swift-version 6 -default-isolation MainActor \
     -enable-upcoming-feature NonisolatedNonsendingByDefault -O -whole-module-optimization -module-cache-path "$out/modules" \
-    {BlockingIOExecutor,CacheMemorySupport,DecodedImageCache,DomainModels,ExifHeaderExtractor,ImageDecoderActor,MediaCache,MediaDiscovery,MediaPipeline,MetalDownsampler,PreviewLoader,RAWPreviewExtractor,SQLiteMediaCacheIndex,SidecarCodec,StorageVolumeProfile}.swift \
+    {BlockingIOExecutor,CameraJPEG,CacheMemorySupport,DecodedImageCache,DomainModels,ExifHeaderExtractor,ImageDecoderActor,MediaCache,MediaDiscovery,MediaPipeline,MetalDownsampler,PreviewLoader,RAWPreviewExtractor,SQLiteMediaCacheIndex,SidecarCodec,StorageVolumeProfile}.swift \
     "$here/Bench.swift" -o "$out/bench"

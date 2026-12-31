@@ -52,6 +52,12 @@ public nonisolated enum StorageVolumeProfile: String, CaseIterable, Codable, Sen
         }
     }
 
+    // Automatic checks both containers for a camera preview on network shares.
+    // Local pairs still open the actual raster file by default.
+    var defaultPreviewSource: PreviewSource {
+        self == .networkShare ? .automatic : .preferRaster
+    }
+
     public var defaultThumbnailWorkers: Int {
         Self.thumbnailWorkers(for: self, isUnifiedMemoryConstrained: Self.isUnifiedMemoryConstrainedPlatform)
     }

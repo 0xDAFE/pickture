@@ -808,7 +808,7 @@ struct FilmstripThumbnailCellContainerView: View {
             syncState: session.syncState(for: item),
             isSelected: selectedID == item.id,
             dockPosition: dockPosition,
-            previewSource: session.previewSource,
+            previewSource: session.thumbnailSource,
             cacheGeneration: session.cacheGeneration,
             aspectRatio: session.thumbnailAspectRatio(for: item),
             needsHydration: session.needsHydration(for: item),
@@ -858,7 +858,7 @@ struct FilmstripRepresentationControls: View {
                 .modifier(ViewerControlVisibility(hidden: session.isPhotoFocusModeEnabled))
                 #endif
 
-            if item.hasRAWFile && (session.previewSource == .preferRAW || !item.isMediaPair) {
+            if item.hasRAWFile && (session.previewSource != .preferRaster || !item.isMediaPair) {
                 FullRAWActionButton(item: item, session: session)
                     .id(item.id)
             }
@@ -924,7 +924,7 @@ extension PreviewRepresentation {
         switch self {
         case .raster:
             return "photo.stack"
-        case .rawPreview:
+        case .cameraPreview, .rawPreview:
             return "viewfinder"
         case .fullRAW:
             return "camera.aperture"
@@ -935,6 +935,8 @@ extension PreviewRepresentation {
         switch self {
         case .raster:
             return "Raster"
+        case .cameraPreview:
+            return "Camera Preview"
         case .rawPreview:
             return "RAW Preview"
         case .fullRAW:
@@ -946,7 +948,7 @@ extension PreviewRepresentation {
         switch self {
         case .raster:
             return .blue
-        case .rawPreview:
+        case .cameraPreview, .rawPreview:
             return .orange
         case .fullRAW:
             return .purple
@@ -957,6 +959,8 @@ extension PreviewRepresentation {
         switch self {
         case .raster:
             return "Showing paired raster file. Toggle between Raster and RAW (J)"
+        case .cameraPreview:
+            return "Automatic camera preview. Switch to the paired raster file (J)"
         case .rawPreview:
             return isMediaPair
                 ? "Showing embedded RAW preview. Toggle between Raster and RAW (J)"
@@ -1523,6 +1527,8 @@ struct FilmstripImageCanvasView: View {
     @Environment(\.displayScale) private var displayScale
     private var zoomPreferences = FilmstripZoomPreferences()
     @State private var previewImage: DecodedImageCache.DisplayImage?
+    @State private var intermediate: DecodedImageCache.DisplayImage?
+    @State private var previewUnavailable = false
     @State private var zoomScale: CGFloat
     @State private var pinch: FilmstripPinch?
     @State private var panOffset: CGSize = .zero
@@ -1548,7 +1554,7 @@ struct FilmstripImageCanvasView: View {
     }
 
     private var decodedImage: CGImage? {
-        if (session.previewSource == .preferRAW || !item.isMediaPair),
+        if (session.previewSource != .preferRaster || !item.isMediaPair),
            let fullRaw = session.inMemoryFullRAWImage(for: item) {
             return fullRaw
         }
@@ -1606,7 +1612,7 @@ struct FilmstripImageCanvasView: View {
     var body: some View {
         GeometryReader { geo in
             let decoded = decodedImage
-            let resolvedImage = decoded ?? session.inMemoryThumbnailImage(for: item, maxPixelSize: 360)
+            let resolvedImage = decoded ?? intermediate?.image ?? session.inMemoryThumbnailImage(for: item, maxPixelSize: 360)
             let imageSize = imageSize(for: resolvedImage)
             let zoom = FilmstripZoom(
                 imageSize: imageSize, containerSize: geo.size, displayScale: displayScale,
@@ -1629,6 +1635,28 @@ struct FilmstripImageCanvasView: View {
                 : .zero
 
             previewContent(effectiveScale: effectiveScale, resolvedImage: resolvedImage, currentPan: currentPan, tiltAngle: tiltAngle, isSwipeOffsetActive: isSwipeCullingActive || isSwipeNavActive)
+                .overlay(alignment: .bottomTrailing) {
+                    // On slow shares the grid thumbnail can remain visible for
+                    // several seconds while the camera preview arrives.
+                    if isLoading, decoded == nil, resolvedImage != nil, session.storageVolumeProfile == .networkShare {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(.white)
+                            .padding(8)
+                            .background(.black.opacity(0.6), in: Circle())
+                            .padding(12)
+                            .allowsHitTesting(false)
+                            .accessibilityLabel("Loading preview")
+                    } else if previewUnavailable, decoded == nil {
+                        Text("Larger preview unavailable")
+                            .font(.caption)
+                            .foregroundStyle(.white)
+                            .padding(8)
+                            .background(.black.opacity(0.6), in: Capsule())
+                            .padding(12)
+                            .allowsHitTesting(false)
+                    }
+                }
                 .preference(
                     key: FilmstripZoomPercentKey.self,
                     value: zoomPreferences.showZoom && resolvedImage != nil ? zoom.percent(at: effectiveScale) : nil
@@ -1712,13 +1740,17 @@ struct FilmstripImageCanvasView: View {
                 .onDisappear {
                     isCanvasVisible = false
                     previewImage = nil
+                    intermediate = nil
                 }
                 .modifier(
                     TransientImageLifecycleModifier(
                         isVisible: isCanvasVisible,
                         isLoading: isLoading,
-                        hasImage: previewImage != nil,
-                        onClear: { previewImage = nil },
+                        hasImage: previewImage != nil || intermediate != nil,
+                        onClear: {
+                            previewImage = nil
+                            intermediate = nil
+                        },
                         onReload: { memoryPurgeGeneration &+= 1 }
                     )
                 )
@@ -1790,6 +1822,9 @@ struct FilmstripImageCanvasView: View {
     }
 
     private func loadPreviewTask() async {
+        intermediate = nil
+        previewUnavailable = false
+        isLoading = false
         if session.previewRepresentation(for: item) == .fullRAW,
            let image = session.inMemoryFullRAWImage(for: item) {
             session.holdFullRAWForDisplay(image, for: item)
@@ -1803,10 +1838,25 @@ struct FilmstripImageCanvasView: View {
         }
         previewImage = nil
         isLoading = true
-        defer { isLoading = false }
+        defer { if !Task.isCancelled { isLoading = false } }
+        if session.storageVolumeProfile == .networkShare, item.hasRAWFile {
+            if let cached = await session.cachedPreviewImage(for: item) {
+                guard !Task.isCancelled else { return }
+                previewImage = cache.holdForDisplay(cached)
+                return
+            }
+            guard !Task.isCancelled else { return }
+            let small = await session.mediaPipeline.intermediatePreview(for: item, previewSource: session.previewSource)
+            guard !Task.isCancelled else { return }
+            intermediate = small.map(cache.holdForDisplay)
+        }
         let decoded = await session.loadPreviewImage(for: item)
-        if !Task.isCancelled {
-            previewImage = decoded.map(cache.holdForDisplay)
+        guard !Task.isCancelled else { return }
+        if let decoded {
+            previewImage = cache.holdForDisplay(decoded)
+            intermediate = nil
+        } else {
+            previewUnavailable = item.hasRAWFile
         }
     }
 }
