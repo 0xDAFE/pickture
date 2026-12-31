@@ -2,7 +2,6 @@ import SwiftUI
 
 struct PicktureToolbarContent: ToolbarContent {
     @Environment(\.horizontalSizeClass) private var envHorizontalSizeClass
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Bindable var session: CullingSession
     @Binding var isFolderImporterPresented: Bool
     @Binding var isSettingsPresented: Bool
@@ -51,15 +50,7 @@ struct PicktureToolbarContent: ToolbarContent {
                         FilterCriteriaBarView(session: session, libraryWidth: libraryWidth)
                     }
                     flexibleBottomBarSpacer
-                    ToolbarItem(placement: .bottomBar) {
-                        LibraryFlagPicker(session: session)
-                    }
-                    .sharedBackgroundVisibilityIfAvailable(
-                        LibraryFlagPicker.showsMenu(
-                            flags: session.filterCriteria.pickFlags,
-                            dynamicTypeSize: dynamicTypeSize
-                        ) ? .automatic : .hidden
-                    )
+                    LibraryFlagPickerToolbarItem(session: session)
                     flexibleBottomBarSpacer
                     ToolbarItem(placement: .bottomBar) { searchButton }
                 }
@@ -471,6 +462,25 @@ struct PicktureToolbarContent: ToolbarContent {
         }
     }
 }
+
+#if os(iOS)
+private struct LibraryFlagPickerToolbarItem: ToolbarContent {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    let session: CullingSession
+
+    var body: some ToolbarContent {
+        ToolbarItem(placement: .bottomBar) {
+            LibraryFlagPicker(session: session)
+        }
+        .sharedBackgroundVisibilityIfAvailable(
+            LibraryFlagPicker.showsMenu(
+                flags: session.filterCriteria.pickFlags,
+                dynamicTypeSize: dynamicTypeSize
+            ) ? .automatic : .hidden
+        )
+    }
+}
+#endif
 
 private extension ToolbarContent {
     @ToolbarContentBuilder
