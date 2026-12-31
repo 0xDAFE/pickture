@@ -11,6 +11,9 @@ struct FilmstripScrubber: View {
     @Environment(\.layoutDirection) private var layoutDirection
     @GestureState private var dragTranslation: CGSize = .zero
     @Binding var isScrubbing: Bool
+    @State private var scrubHaptic = FilmstripScrubHaptic()
+    @State private var hapticTrigger = FilmstripHapticTrigger()
+    private var hapticPreferences = FilmstripHapticPreferences()
     #else
     private let isScrubbing = false
     #endif
@@ -61,11 +64,29 @@ struct FilmstripScrubber: View {
                 .updating($dragTranslation) { value, state, _ in state = value.translation })
             .scrollIndicators(.hidden)
             .modifier(ScrubActivity(isScrubbing: $isScrubbing, centerID: centerID))
-            .onDisappear { isScrubbing = false }
+            .onChange(of: isScrubbing) { _, scrubbing in
+                if !scrubbing { resetScrubHapticIfNeeded() }
+            }
+            .onDisappear {
+                isScrubbing = false
+                resetScrubHapticIfNeeded()
+            }
             .onChange(of: centerID) { _, id in
                 guard isScrubbing, let id, id != session.selectedItemID,
-                      session.cullingSequence.index(for: id) != nil else { return }
+                      let index = session.cullingSequence.index(for: id) else { return }
                 session.selectItemDirectly(id: id)
+                if hapticPreferences.scrubbingEnabled,
+                   let event = scrubHaptic.record(
+                       index: index,
+                       count: session.cullingSequence.items.count,
+                       at: ProcessInfo.processInfo.systemUptime
+                   )
+                {
+                    hapticTrigger.emit(event)
+                }
+            }
+            .sensoryFeedback(trigger: hapticTrigger) { old, new in
+                new.count != old.count ? new.event.sensoryFeedback : nil
             }
             #endif
             .accessibilityIdentifier("Thumbnails")
@@ -85,9 +106,83 @@ struct FilmstripScrubber: View {
             }
         }
     }
+    #if os(iOS)
+    private func resetScrubHapticIfNeeded() {
+        if scrubHaptic.needsReset {
+            scrubHaptic.reset()
+        }
+    }
+    #endif
 }
 
 #if os(iOS)
+/// Tracks haptic ticks during touch scrubbing of the filmstrip:
+/// - Emits `.step` (`.selection`) for discrete item changes, throttled to avoid buzzing on fast flings.
+/// - Emits `.boundary` (subtle rigid impact) when arriving at the first or last item of strips with 3+ items.
+/// Boundary events use a separate path from `lastStepTime` so reversing off an end is not swallowed.
+nonisolated struct FilmstripScrubHaptic: Equatable, Sendable {
+    enum Event: Equatable, Sendable {
+        case step
+        case boundary
+
+        var sensoryFeedback: SensoryFeedback {
+            switch self {
+            case .step:
+                .selection
+            case .boundary:
+                .impact(flexibility: .rigid, intensity: 0.5)
+            }
+        }
+    }
+
+    let minimumStepInterval: TimeInterval
+    private var lastIndex: Int?
+    private var lastStepTime: TimeInterval?
+
+    var needsReset: Bool {
+        lastIndex != nil || lastStepTime != nil
+    }
+
+    init(minimumStepInterval: TimeInterval = 0.04) {
+        self.minimumStepInterval = minimumStepInterval
+    }
+
+    static func event(for index: Int, count: Int) -> Event? {
+        guard count > 1, (0..<count).contains(index) else { return nil }
+        return count > 2 && (index == 0 || index == count - 1) ? .boundary : .step
+    }
+
+    mutating func record(index: Int, count: Int, at timestamp: TimeInterval) -> Event? {
+        guard let event = Self.event(for: index, count: count), index != lastIndex else {
+            return nil
+        }
+        lastIndex = index
+        if event == .boundary {
+            return .boundary
+        }
+        if let lastStepTime, timestamp - lastStepTime < minimumStepInterval {
+            return nil
+        }
+        lastStepTime = timestamp
+        return .step
+    }
+
+    mutating func reset() {
+        lastIndex = nil
+        lastStepTime = nil
+    }
+}
+
+struct FilmstripHapticTrigger: Equatable {
+    var count = 0
+    var event: FilmstripScrubHaptic.Event = .step
+
+    mutating func emit(_ event: FilmstripScrubHaptic.Event) {
+        self.event = event
+        count &+= 1
+    }
+}
+
 /// The scroll targets keep a constant pitch, even as the selected image expands.
 /// Move the buttons on either side together so only the two adjacent gaps grow.
 struct FilmstripThumbnailLayout {
