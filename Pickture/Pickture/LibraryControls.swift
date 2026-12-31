@@ -7,9 +7,13 @@ struct LibraryFlagPicker: View {
     @Bindable var session: CullingSession
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
+    static func showsMenu(flags: Set<PickFlag>, dynamicTypeSize: DynamicTypeSize) -> Bool {
+        dynamicTypeSize.isAccessibilitySize || flags.count > 1 || flags.contains(.unflagged)
+    }
+
     var body: some View {
         let flags = session.filterCriteria.pickFlags
-        if dynamicTypeSize.isAccessibilitySize || flags.count > 1 || flags.contains(.unflagged) {
+        if Self.showsMenu(flags: flags, dynamicTypeSize: dynamicTypeSize) {
             Menu {
                 Button("All Flags") { session.filterCriteria.pickFlags = [] }
                 PickFlagFilterOptions(session: session)

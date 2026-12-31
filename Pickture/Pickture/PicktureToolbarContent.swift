@@ -2,6 +2,7 @@ import SwiftUI
 
 struct PicktureToolbarContent: ToolbarContent {
     @Environment(\.horizontalSizeClass) private var envHorizontalSizeClass
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Bindable var session: CullingSession
     @Binding var isFolderImporterPresented: Bool
     @Binding var isSettingsPresented: Bool
@@ -49,11 +50,17 @@ struct PicktureToolbarContent: ToolbarContent {
                     ToolbarItem(placement: .bottomBar) {
                         FilterCriteriaBarView(session: session, libraryWidth: libraryWidth)
                     }
-                    ToolbarItem(placement: .bottomBar) { Spacer() }
+                    flexibleBottomBarSpacer
                     ToolbarItem(placement: .bottomBar) {
                         LibraryFlagPicker(session: session)
                     }
-                    ToolbarItem(placement: .bottomBar) { Spacer() }
+                    .sharedBackgroundVisibilityIfAvailable(
+                        LibraryFlagPicker.showsMenu(
+                            flags: session.filterCriteria.pickFlags,
+                            dynamicTypeSize: dynamicTypeSize
+                        ) ? .automatic : .hidden
+                    )
+                    flexibleBottomBarSpacer
                     ToolbarItem(placement: .bottomBar) { searchButton }
                 }
             } else {
@@ -122,6 +129,15 @@ struct PicktureToolbarContent: ToolbarContent {
     }
 
     #if os(iOS)
+    @ToolbarContentBuilder
+    private var flexibleBottomBarSpacer: some ToolbarContent {
+        if #available(iOS 26, *) {
+            ToolbarSpacer(.flexible, placement: .bottomBar)
+        } else {
+            ToolbarItem(placement: .bottomBar) { Spacer() }
+        }
+    }
+
     private var searchButton: some View {
         Button("Search", systemImage: "magnifyingglass") {
             session.isSearchFieldFocused = true
@@ -461,6 +477,15 @@ private extension ToolbarContent {
     func highVisibilityPriorityIfAvailable() -> some ToolbarContent {
         if #available(macOS 26.1, iOS 27, *) {
             self.visibilityPriority(.high)
+        } else {
+            self
+        }
+    }
+
+    @ToolbarContentBuilder
+    func sharedBackgroundVisibilityIfAvailable(_ visibility: Visibility) -> some ToolbarContent {
+        if #available(iOS 26, macOS 26, *) {
+            self.sharedBackgroundVisibility(visibility)
         } else {
             self
         }

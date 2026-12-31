@@ -244,6 +244,22 @@ struct ContentViewDecompositionTests {
     }
     #endif
 
+    #if os(iOS)
+    @Test("LibraryFlagPicker switches to menu only for accessibility Dynamic Type, multiple flags, or unflagged")
+    func libraryFlagPickerShowsMenuRules() {
+        // Default segmented states (single known flag or empty, standard Dynamic Type)
+        #expect(LibraryFlagPicker.showsMenu(flags: [], dynamicTypeSize: .large) == false)
+        #expect(LibraryFlagPicker.showsMenu(flags: [.picked], dynamicTypeSize: .large) == false)
+        #expect(LibraryFlagPicker.showsMenu(flags: [.rejected], dynamicTypeSize: .xxxLarge) == false)
+
+        // Menu fallback states
+        #expect(LibraryFlagPicker.showsMenu(flags: [.unflagged], dynamicTypeSize: .large) == true)
+        #expect(LibraryFlagPicker.showsMenu(flags: [.picked, .rejected], dynamicTypeSize: .large) == true)
+        #expect(LibraryFlagPicker.showsMenu(flags: [], dynamicTypeSize: .accessibility1) == true)
+        #expect(LibraryFlagPicker.showsMenu(flags: [.picked], dynamicTypeSize: .accessibility3) == true)
+    }
+    #endif
+
     @Test("PicktureApp background and memory-warning cleanup helpers clear transient caches")
     func picktureAppCleanupHelpersPurgeTransientCaches() throws {
         let session = CullingSession()
