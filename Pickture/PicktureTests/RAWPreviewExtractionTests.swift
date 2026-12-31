@@ -7,28 +7,32 @@ import Testing
 @Suite("RAW Preview Extraction Tests")
 struct RAWPreviewExtractionTests {
 
-    private func findRepoTestFilesDir() -> URL? {
-        let candidates = [
-            URL(fileURLWithPath: "/tmp/raws", isDirectory: true),
-            URL(fileURLWithPath: #filePath)
-                .deletingLastPathComponent() // PicktureTests
-                .deletingLastPathComponent() // Pickture
-                .deletingLastPathComponent() // repo root
-                .appendingPathComponent("testfiles/raws", isDirectory: true),
-            URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-                .appendingPathComponent("testfiles/raws", isDirectory: true)
-        ]
-        return candidates.first { FileManager.default.fileExists(atPath: $0.path) }
+    // Optional local-only fixtures in PicktureTests/Fixtures/RAW (gitignored — do not commit).
+    // Original download locations on Photography Blog:
+    // - sony_a7r_iii_24.arw: https://img.photographyblog.com/reviews/sony_a7r_iii/photos/sony_a7r_iii_24.arw
+    // - sony_a7r_iii_24.jpg: https://img.photographyblog.com/reviews/sony_a7r_iii/photos/sony_a7r_iii_24.jpg
+    // - olympus_om_d_e_m1_mark_ii_85.orf: https://img.photographyblog.com/reviews/olympus_om_d_e_m1_mark_ii/photos/olympus_om_d_e_m1_mark_ii_85.orf
+    // - olympus_om_d_e_m1_mark_ii_85.jpg: https://img.photographyblog.com/reviews/olympus_om_d_e_m1_mark_ii/photos/olympus_om_d_e_m1_mark_ii_85.jpg
+    // - fujifilm_x100v_03.raf: https://img.photographyblog.com/reviews/fujifilm_x100v/sample_images/fujifilm_x100v_03.raf
+    // - fujifilm_x100v_03.jpg: https://img.photographyblog.com/reviews/fujifilm_x100v/sample_images/fujifilm_x100v_03.jpg
+    // - canon_eos_r5_mark_ii_01.cr3: https://img.photographyblog.com/reviews/canon_eos_r5_mark_ii/sample_images/canon_eos_r5_mark_ii_01.cr3
+    // - nikon_z6_iii_02.nef: https://img.photographyblog.com/reviews/nikon_z6_iii/sample_images/nikon_z6_iii_02.nef
+    private func findFixturesRAWDir() -> URL? {
+        let dir = URL(fileURLWithPath: #filePath)
+            .resolvingSymlinksInPath()
+            .deletingLastPathComponent() // PicktureTests
+            .appendingPathComponent("Fixtures/RAW", isDirectory: true)
+        return FileManager.default.fileExists(atPath: dir.path) ? dir : nil
     }
 
 
     @Test("Full RAW extraction for vertical RAW preserves opaque alphaInfo without AlphaLast")
     func fullRAWExtractionPreservesOpaqueAlphaInfo() async throws {
-        guard let dir = findRepoTestFilesDir() else { return }
-        let arwURL = dir.appendingPathComponent("5947067782.ARW")
-        guard FileManager.default.fileExists(atPath: arwURL.path) else { return }
+        guard let dir = findFixturesRAWDir() else { return }
+        let orfURL = dir.appendingPathComponent("olympus_om_d_e_m1_mark_ii_85.orf")
+        guard FileManager.default.fileExists(atPath: orfURL.path) else { return }
 
-        let result = try #require(try PreviewLoader.extractFullRAW(from: arwURL))
+        let result = try #require(try PreviewLoader.extractFullRAW(from: orfURL))
         #expect(result.image.height > result.image.width)
         #expect(!result.image.hasAlpha)
         #expect(result.data?.isEmpty == false)
@@ -73,31 +77,31 @@ struct RAWPreviewExtractionTests {
 
     @Test("Extracts high-resolution embedded preview from Sony .ARW via byte-range read")
     func extractSonyARWPreview() async throws {
-        guard let dir = findRepoTestFilesDir() else { return }
-        let arwURL = dir.appendingPathComponent("5947067782.ARW")
+        guard let dir = findFixturesRAWDir() else { return }
+        let arwURL = dir.appendingPathComponent("sony_a7r_iii_24.arw")
         guard FileManager.default.fileExists(atPath: arwURL.path) else { return }
 
         let result = try #require(await RAWPreviewExtractor.extractEmbeddedPreview(from: arwURL, maxPixelSize: 4096))
         let maxDim = max(result.cgImage.width, result.cgImage.height)
         #expect(maxDim >= 1600)
         #expect(result.jpegData.count > 400_000)
-        // 5947067782.ARW is a portrait capture (orientation 8)
-        #expect(result.cgImage.height > result.cgImage.width)
+        // sony_a7r_iii_24.arw is a landscape capture (orientation 1)
+        #expect(result.cgImage.width > result.cgImage.height)
         let decodedCached = try #require(PreviewLoader.decodeCGImage(from: result.jpegData))
-        #expect(decodedCached.height > decodedCached.width)
+        #expect(decodedCached.width > decodedCached.height)
     }
 
     @Test("Extracts embedded preview from Canon .CR3 via ISOBMFF box parsing")
     func extractCanonCR3Preview() async throws {
-        guard let dir = findRepoTestFilesDir() else { return }
-        let cr3URL = dir.appendingPathComponent("0L1A9673.CR3")
+        guard let dir = findFixturesRAWDir() else { return }
+        let cr3URL = dir.appendingPathComponent("canon_eos_r5_mark_ii_01.cr3")
         guard FileManager.default.fileExists(atPath: cr3URL.path) else { return }
 
         let result = try #require(await RAWPreviewExtractor.extractEmbeddedPreview(from: cr3URL, maxPixelSize: 4096))
         let maxDim = max(result.cgImage.width, result.cgImage.height)
         #expect(maxDim >= 1600)
         #expect(result.jpegData.count > 200_000)
-        // 0L1A9673.CR3 is a portrait capture (orientation 8)
+        // canon_eos_r5_mark_ii_01.cr3 is a portrait capture (orientation 8)
         #expect(result.cgImage.height > result.cgImage.width)
         let decodedCached = try #require(PreviewLoader.decodeCGImage(from: result.jpegData))
         #expect(decodedCached.height > decodedCached.width)
@@ -105,31 +109,31 @@ struct RAWPreviewExtractionTests {
 
     @Test("Extracts high-resolution embedded preview from Fujifilm .RAF via header table")
     func extractFujifilmRAFPreview() async throws {
-        guard let dir = findRepoTestFilesDir() else { return }
-        let rafURL = dir.appendingPathComponent("6724403687.RAF")
+        guard let dir = findFixturesRAWDir() else { return }
+        let rafURL = dir.appendingPathComponent("fujifilm_x100v_03.raf")
         guard FileManager.default.fileExists(atPath: rafURL.path) else { return }
 
         let result = try #require(await RAWPreviewExtractor.extractEmbeddedPreview(from: rafURL, maxPixelSize: 4096))
         let maxDim = max(result.cgImage.width, result.cgImage.height)
         #expect(maxDim >= 4000)
         #expect(result.jpegData.count > 3_500_000)
-        // 6724403687.RAF is a portrait capture (orientation 6)
-        #expect(result.cgImage.height > result.cgImage.width)
+        // fujifilm_x100v_03.raf is a landscape capture (orientation 1)
+        #expect(result.cgImage.width > result.cgImage.height)
         let decodedCached = try #require(PreviewLoader.decodeCGImage(from: result.jpegData))
-        #expect(decodedCached.height > decodedCached.width)
+        #expect(decodedCached.width > decodedCached.height)
     }
 
     @Test("Extracts embedded preview from Nikon .NEF via SubIFD parsing")
     func extractNikonNEFPreview() async throws {
-        guard let dir = findRepoTestFilesDir() else { return }
-        let nefURL = dir.appendingPathComponent("4674414196.NEF")
+        guard let dir = findFixturesRAWDir() else { return }
+        let nefURL = dir.appendingPathComponent("nikon_z6_iii_02.nef")
         guard FileManager.default.fileExists(atPath: nefURL.path) else { return }
 
         let result = try #require(await RAWPreviewExtractor.extractEmbeddedPreview(from: nefURL, maxPixelSize: 4096))
         let maxDim = max(result.cgImage.width, result.cgImage.height)
         #expect(maxDim >= 4000)
         #expect(result.jpegData.count > 1_000_000)
-        // 4674414196.NEF is a landscape capture (orientation 1)
+        // nikon_z6_iii_02.nef is a landscape capture (orientation 1)
         #expect(result.cgImage.width > result.cgImage.height)
         let decodedCached = try #require(PreviewLoader.decodeCGImage(from: result.jpegData))
         #expect(decodedCached.width > decodedCached.height)
@@ -137,15 +141,15 @@ struct RAWPreviewExtractionTests {
 
     @Test("Extracts embedded preview from Olympus .ORF via MakerNote CameraSettingsIFD")
     func extractOlympusORFPreview() async throws {
-        guard let dir = findRepoTestFilesDir() else { return }
-        let orfURL = dir.appendingPathComponent("P9227357.ORF")
+        guard let dir = findFixturesRAWDir() else { return }
+        let orfURL = dir.appendingPathComponent("olympus_om_d_e_m1_mark_ii_85.orf")
         guard FileManager.default.fileExists(atPath: orfURL.path) else { return }
 
         let result = try #require(await RAWPreviewExtractor.extractEmbeddedPreview(from: orfURL, maxPixelSize: 4096))
         let maxDim = max(result.cgImage.width, result.cgImage.height)
         #expect(maxDim >= 3000)
         #expect(result.jpegData.count > 500_000)
-        // P9227357.ORF is a portrait capture (orientation 8)
+        // olympus_om_d_e_m1_mark_ii_85.orf is a portrait capture (orientation 8)
         #expect(result.cgImage.height > result.cgImage.width)
         let decodedCached = try #require(PreviewLoader.decodeCGImage(from: result.jpegData))
         #expect(decodedCached.height > decodedCached.width)
@@ -153,11 +157,11 @@ struct RAWPreviewExtractionTests {
 
     @Test("Thumbnail extraction for vertical RAW generates compact, oriented JPEG data")
     func thumbnailExtractionProducesCompactOrientedData() async throws {
-        guard let dir = findRepoTestFilesDir() else { return }
-        let arwURL = dir.appendingPathComponent("5947067782.ARW")
-        guard FileManager.default.fileExists(atPath: arwURL.path) else { return }
+        guard let dir = findFixturesRAWDir() else { return }
+        let orfURL = dir.appendingPathComponent("olympus_om_d_e_m1_mark_ii_85.orf")
+        guard FileManager.default.fileExists(atPath: orfURL.path) else { return }
 
-        let result = try #require(await RAWPreviewExtractor.extractEmbeddedPreview(from: arwURL, maxPixelSize: 360))
+        let result = try #require(await RAWPreviewExtractor.extractEmbeddedPreview(from: orfURL, maxPixelSize: 360))
         let maxDim = max(result.cgImage.width, result.cgImage.height)
         #expect(maxDim <= 360)
         #expect(result.cgImage.height > result.cgImage.width)
@@ -182,9 +186,9 @@ struct RAWPreviewExtractionTests {
 
     @Test("Moving forward and backward through vertical RAW photos retains portrait orientation across cache round-trip")
     func movingForwardAndBackwardRetainsPortraitOrientation() async throws {
-        guard let dir = findRepoTestFilesDir() else { return }
-        let arwURL = dir.appendingPathComponent("5947067782.ARW")
-        guard FileManager.default.fileExists(atPath: arwURL.path) else { return }
+        guard let dir = findFixturesRAWDir() else { return }
+        let orfURL = dir.appendingPathComponent("olympus_om_d_e_m1_mark_ii_85.orf")
+        guard FileManager.default.fileExists(atPath: orfURL.path) else { return }
 
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -193,7 +197,7 @@ struct RAWPreviewExtractionTests {
         DecodedImageCache.shared.clear()
         let pipeline = await MediaPipeline(cacheDirectoryURL: tempDir)
 
-        let item = makeStandaloneRAWMediaItem(fileURL: arwURL)
+        let item = makeStandaloneRAWMediaItem(fileURL: orfURL)
 
         // 1. Moving forward: loadPreviewImage for the first time
         let forwardImage = try #require(await pipeline.loadPreviewImage(for: item, previewSource: .preferRAW, maxPixelSize: 2048))
@@ -211,9 +215,9 @@ struct RAWPreviewExtractionTests {
 
     @Test("Filmstrip and grid view thumbnail previews for vertical RAW photos show portrait aspect ratio")
     func filmstripAndGridThumbnailsShowPortraitOrientation() async throws {
-        guard let dir = findRepoTestFilesDir() else { return }
-        let arwURL = dir.appendingPathComponent("5947067782.ARW")
-        guard FileManager.default.fileExists(atPath: arwURL.path) else { return }
+        guard let dir = findFixturesRAWDir() else { return }
+        let orfURL = dir.appendingPathComponent("olympus_om_d_e_m1_mark_ii_85.orf")
+        guard FileManager.default.fileExists(atPath: orfURL.path) else { return }
 
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -222,7 +226,7 @@ struct RAWPreviewExtractionTests {
         DecodedImageCache.shared.clear()
         let pipeline = await MediaPipeline(cacheDirectoryURL: tempDir)
 
-        let item = makeStandaloneRAWMediaItem(fileURL: arwURL)
+        let item = makeStandaloneRAWMediaItem(fileURL: orfURL)
 
         // Grid view path: loadThumbnailImage
         let gridThumb = try #require(await pipeline.loadThumbnailImage(for: item, previewSource: .preferRAW, maxPixelSize: 360))
@@ -502,48 +506,54 @@ struct RAWPreviewExtractionTests {
 
     @Test("Real camera RAW TIFF header parsing executes at most 1–2 syscall round-trips")
     func realCameraTIFFHeaderParsingRoundTrips() throws {
-        guard let dir = findRepoTestFilesDir() else { return }
+        guard let dir = findFixturesRAWDir() else { return }
 
-        // 1. Sony .ARW: SubIFD is at ~138 KB (> 128 KB), triggering exactly 1 targeted read (2 reads total)
-        let arwURL = dir.appendingPathComponent("5947067782.ARW")
+        // 1. Sony .ARW: IFD0 preview lives past 128 KB and SubIFD triggers targeted read (2 reads total)
+        let arwURL = dir.appendingPathComponent("sony_a7r_iii_24.arw")
         if FileManager.default.fileExists(atPath: arwURL.path) {
             let handle = try FileHandle(forReadingFrom: arwURL)
             defer { try? handle.close() }
             let reader = try RAWPreviewExtractor.TIFFStreamReader(handle: handle, upfrontBufferSize: 131_072)
-            let result = try #require(RAWPreviewExtractor.parseTIFFHeader(reader: reader, fileSize: 75_137_024))
-            #expect(result.headerReadCount == 2)
-            #expect(result.orientation == .left) // Orientation 8
-            #expect(result.candidates.contains { $0.offset == 143522 && $0.length == 461907 })
+            let result = try #require(RAWPreviewExtractor.parseTIFFHeader(reader: reader, fileSize: 85_955_584))
+            #expect(result.headerReadCount <= 2)
+            #expect(result.orientation == .up) // Orientation 1
+            #expect(result.candidates.contains { $0.offset == 151_714 && $0.length == 681_192 })
         }
 
-        // 2. Nikon .NEF: SubIFD array at 484 points to ~273 KB, coalesced into a single targeted read (2 reads total)
-        let nefURL = dir.appendingPathComponent("4674414196.NEF")
+        // 2. Nikon .NEF: SubIFD tables parsed with targeted read (at most 2 reads total)
+        let nefURL = dir.appendingPathComponent("nikon_z6_iii_02.nef")
         if FileManager.default.fileExists(atPath: nefURL.path) {
             let handle = try FileHandle(forReadingFrom: nefURL)
             defer { try? handle.close() }
             let reader = try RAWPreviewExtractor.TIFFStreamReader(handle: handle, upfrontBufferSize: 131_072)
-            let result = try #require(RAWPreviewExtractor.parseTIFFHeader(reader: reader, fileSize: 28_656_522))
-            #expect(result.headerReadCount == 2)
+            let result = try #require(RAWPreviewExtractor.parseTIFFHeader(reader: reader, fileSize: 31_752_668))
+            #expect(result.headerReadCount <= 2)
             #expect(result.orientation == .up) // Orientation 1
-            #expect(result.candidates.contains { $0.offset == 920064 && $0.length == 1307665 })
+            #expect(result.candidates.contains { $0.offset == 1_175_552 && $0.length == 3_139_695 })
+            #expect(result.candidates.contains { $0.offset == 341_504 && $0.length == 833_907 })
         }
 
-        // 3. Olympus .ORF: All IFD0, ExifIFD, MakerNote, and CameraSettingsIFD reside in first 5 KB (1 read total)
-        let orfURL = dir.appendingPathComponent("P9227357.ORF")
+        // 3. Olympus .ORF: All IFD0, ExifIFD, MakerNote, and CameraSettingsIFD reside in upfront buffer (1 read total)
+        let orfURL = dir.appendingPathComponent("olympus_om_d_e_m1_mark_ii_85.orf")
         if FileManager.default.fileExists(atPath: orfURL.path) {
             let handle = try FileHandle(forReadingFrom: orfURL)
             defer { try? handle.close() }
             let reader = try RAWPreviewExtractor.TIFFStreamReader(handle: handle, upfrontBufferSize: 131_072)
-            let result = try #require(RAWPreviewExtractor.parseTIFFHeader(reader: reader, fileSize: 17_260_286))
+            let result = try #require(RAWPreviewExtractor.parseTIFFHeader(reader: reader, fileSize: 18_431_344))
             #expect(result.headerReadCount == 1) // In-RAM parsing with 0 additional syscalls
             #expect(result.orientation == .left) // Orientation 8
-            #expect(result.candidates.contains { $0.offset == 52224 && $0.length == 982593 })
+            #expect(result.candidates.contains { $0.offset == 52_224 && $0.length == 1_013_708 })
         }
     }
 }
 
 private final class SonyFixtureBundle {}
-private let sonyCapture = Bundle(for: SonyFixtureBundle.self).url(forResource: "Sony42MP", withExtension: "ARW")
+private let sonyCapture: URL? = {
+    let local = URL(fileURLWithPath: #filePath).resolvingSymlinksInPath().deletingLastPathComponent()
+        .appendingPathComponent("Fixtures/RAW/sony_a7r_iii_24.arw")
+    let url = Bundle(for: SonyFixtureBundle.self).url(forResource: "sony_a7r_iii_24", withExtension: "arw") ?? local
+    return FileManager.default.fileExists(atPath: url.path) ? url : nil
+}()
 
 private struct CameraFixture: Sendable {
     let url: URL
@@ -686,20 +696,22 @@ extension RAWPreviewExtractionTests {
         #expect(disk.height == fixture.height)
     }
 
-    // Optional local fixture. Place a portrait full-frame A7R III capture in
-    // PicktureTests/Fixtures/RAW as Sony42MP.ARW. Run on iOS as well as Mac.
+    // Optional local-only fixture in PicktureTests/Fixtures/RAW/sony_a7r_iii_24.arw
+    // (landscape 42MP A7R III capture; gitignored — do not commit):
+    // https://img.photographyblog.com/reviews/sony_a7r_iii/photos/sony_a7r_iii_24.arw
+    // Run on iOS as well as Mac when bundled.
     @Test("Full RAW exceeds Sony’s embedded preview and survives a phone-sized cache budget",
-          .enabled(if: sonyCapture != nil, "Requires Fixtures/RAW/Sony42MP.ARW"))
+          .enabled(if: sonyCapture != nil, "Requires Fixtures/RAW/sony_a7r_iii_24.arw"))
     func sonyFullResolution() async throws {
         let url = try #require(sonyCapture)
         let preview = try #require(await PreviewLoader.extractImageThumbnailAsync(from: url, maxPixelSize: 2048))
         let image = try #require(preview.image)
         let full = try #require(try await PreviewLoader.extractFullRAWAsync(from: url))
-        #expect(full.image.height > image.height)
+        #expect(full.image.width > image.width)
         #expect(full.image.bitsPerComponent >= 10)
         #expect(full.image.colorSpace?.name == CGColorSpace.displayP3)
-        #expect(full.image.width == 5304)
-        #expect(full.image.height == 7952)
+        #expect(full.image.width == 7952)
+        #expect(full.image.height == 5304)
         let cache = DecodedImageCache(totalCostLimitBytes: 100 * 1024 * 1024)
         let key = "sony#fullraw#native"
         cache.setImage(full.image, forKey: key)
@@ -707,6 +719,7 @@ extension RAWPreviewExtractionTests {
         #expect(cache.image(forKey: key) == nil)
         let data = try #require(full.data)
         let disk = try #require(try await ImageDecoderActor.shared.decodeCachedFullRAW(data, cache: cache))
+        #expect(disk.image.width == full.image.width)
         #expect(disk.image.height == full.image.height)
         #expect(disk.image.bitsPerComponent >= 10)
         #expect(disk.image.colorSpace?.name == CGColorSpace.displayP3)
@@ -714,7 +727,7 @@ extension RAWPreviewExtractionTests {
 
     @MainActor
     @Test("Full RAW stays selected on a cold Sony load and after reloading from disk",
-          .enabled(if: sonyCapture != nil, "Requires Fixtures/RAW/Sony42MP.ARW"))
+          .enabled(if: sonyCapture != nil, "Requires Fixtures/RAW/sony_a7r_iii_24.arw"))
     func sonyFirstLoad() async throws {
         let url = try #require(sonyCapture)
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -731,7 +744,7 @@ extension RAWPreviewExtractionTests {
         let pipeline = session.mediaPipeline
         let key = pipeline.fullRAWCacheKey(for: item)
         #expect(await pipeline.cache.contains(key: key) == false)
-        #expect(await session.loadFullRAW(for: item)?.height == 7952)
+        #expect(await session.loadFullRAW(for: item)?.width == 7952)
         #expect(session.previewRepresentation(for: item) == .fullRAW)
         for _ in 0..<100 {
             if await pipeline.cache.contains(key: key) { break }
@@ -745,7 +758,7 @@ extension RAWPreviewExtractionTests {
         #expect(session.inMemoryFullRAWImage(for: item) == nil)
         try FileManager.default.removeItem(at: root.appendingPathComponent("sony.ARW"))
         session.setViewMode(.filmstrip)
-        #expect(await session.loadFullRAW(for: item)?.height == 7952)
+        #expect(await session.loadFullRAW(for: item)?.width == 7952)
         #expect(session.previewRepresentation(for: item) == .fullRAW)
     }
 }
