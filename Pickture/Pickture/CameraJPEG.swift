@@ -210,7 +210,11 @@ nonisolated struct CameraJPEG: Sendable {
                 return PreviewExtractionResult(image: scaled, jpegData: data, strategy: .embeddedPreview)
             }
         }
-        return await decode(thumbnail, limit: limit)
+        guard let result = await decode(thumbnail, limit: limit) else { return nil }
+        guard let image = result.image, let aspectRatio else { return result }
+        let cropped = Self.removingBlackBars(image, aspectRatio: aspectRatio)
+        guard cropped !== image, let data = PreviewLoader.encodeToJPEG(cgImage: cropped) else { return result }
+        return PreviewExtractionResult(image: cropped, jpegData: data, strategy: .embeddedPreview)
     }
 
     func temporaryImage(_ url: URL) async -> CGImage? {
@@ -225,17 +229,19 @@ nonisolated struct CameraJPEG: Sendable {
     private func inlineImage() async -> CGImage? {
         guard case .inline(let data, let letterboxed) = intermediate,
               let image = await decode(data, limit: 1280)?.image else { return nil }
-        guard letterboxed, let aspectRatio, aspectRatio > 1 else { return image }
+        guard letterboxed, let aspectRatio else { return image }
         return Self.removingBlackBars(image, aspectRatio: aspectRatio)
     }
 
-    private static func removingBlackBars(_ image: CGImage, aspectRatio: CGFloat) -> CGImage {
+    static func removingBlackBars(_ image: CGImage, aspectRatio: CGFloat) -> CGImage {
+        let normalizedRatio = aspectRatio > 1 ? aspectRatio : (aspectRatio > 0 ? 1 / aspectRatio : 0)
+        guard normalizedRatio.isFinite, normalizedRatio > 1 else { return image }
         let portrait = image.height > image.width
         let width = max(image.width, image.height)
         let height = min(image.width, image.height)
-        let inset = Int((CGFloat(height) - CGFloat(width) / aspectRatio) / 2)
+        let inset = Int(((CGFloat(height) - CGFloat(width) / normalizedRatio) / 2).rounded(.up))
         guard inset >= 4, inset < height / 4 else { return image }
-        // Check the actual border pixels before cropping the FlashPix preview.
+        // Check the actual border pixels before cropping letterboxed camera previews.
         guard let context = CGContext(data: nil, width: image.width, height: image.height,
                                       bitsPerComponent: 8, bytesPerRow: 0,
                                       space: CGColorSpaceCreateDeviceGray(),

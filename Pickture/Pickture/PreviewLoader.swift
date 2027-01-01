@@ -225,6 +225,7 @@ nonisolated enum PreviewLoader {
         guard !isCancelled(), let source, CGImageSourceGetCount(source) > 0 else { return nil }
 
         return autoreleasepool {
+            let referenceAspectRatio: CGFloat? = isRaw ? nil : sourceAspectRatio(from: source)
             let sizedEmbeddedOptions: [CFString: Any] = [
                 kCGImageSourceShouldCache: false,
                 kCGImageSourceShouldCacheImmediately: true,
@@ -235,7 +236,8 @@ nonisolated enum PreviewLoader {
             ]
             if let embeddedCGImage = CGImageSourceCreateThumbnailAtIndex(source, 0, sizedEmbeddedOptions as CFDictionary) {
                 guard !isCancelled() else { return nil }
-                let scaled = downsampleIfNeeded(cgImage: embeddedCGImage, maxPixelSize: maxPixelSize)
+                let unbarred = referenceAspectRatio.map { CameraJPEG.removingBlackBars(embeddedCGImage, aspectRatio: $0) } ?? embeddedCGImage
+                let scaled = downsampleIfNeeded(cgImage: unbarred, maxPixelSize: maxPixelSize)
                 if let jpegData = encodeToJPEG(cgImage: scaled) {
                     return PreviewExtractionResult(image: scaled, jpegData: jpegData, strategy: .embeddedPreview)
                 }
@@ -252,7 +254,8 @@ nonisolated enum PreviewLoader {
             ]
             if let embeddedCGImage = CGImageSourceCreateThumbnailAtIndex(source, 0, unsizedEmbeddedOptions as CFDictionary) {
                 guard !isCancelled() else { return nil }
-                let scaled = downsampleIfNeeded(cgImage: embeddedCGImage, maxPixelSize: maxPixelSize)
+                let unbarred = referenceAspectRatio.map { CameraJPEG.removingBlackBars(embeddedCGImage, aspectRatio: $0) } ?? embeddedCGImage
+                let scaled = downsampleIfNeeded(cgImage: unbarred, maxPixelSize: maxPixelSize)
                 if let jpegData = encodeToJPEG(cgImage: scaled) {
                     return PreviewExtractionResult(image: scaled, jpegData: jpegData, strategy: .embeddedPreview)
                 }
@@ -260,6 +263,17 @@ nonisolated enum PreviewLoader {
 
             return nil
         }
+    }
+
+    private static func sourceAspectRatio(from source: CGImageSource) -> CGFloat? {
+        let options: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let props = CGImageSourceCopyPropertiesAtIndex(source, 0, options as CFDictionary) as? [CFString: Any] else {
+            return nil
+        }
+        let width = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue ?? 0
+        let height = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue ?? 0
+        guard width > 0, height > 0 else { return nil }
+        return CGFloat(width / height)
     }
 
     static func extractImageThumbnail(from url: URL, maxPixelSize: Int = 360) -> PreviewExtractionResult? {
