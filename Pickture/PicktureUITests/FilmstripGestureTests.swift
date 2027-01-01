@@ -28,7 +28,7 @@ final class FilmstripGestureTests: XCTestCase {
         }
         let app = XCUIApplication()
         app.launchEnvironment["PICKTURE_UI_TEST_ROOT"] = root.path()
-        app.launchArguments = ["-library.gridStyle", "square", "-library.zoom", "2"]
+        app.launchArguments = ["-library.gridStyle", "square", "-library.zoom", "2", "-filmstrip.ratings.automatic", "YES"]
         app.launch()
         addTeardownBlock { @MainActor in
             app.terminate()
@@ -104,25 +104,68 @@ final class FilmstripGestureTests: XCTestCase {
     }
 
     @MainActor
+    private func openPhotoForColorMenu() throws -> XCUIApplication {
+        let original = XCUIDevice.shared.orientation
+        addTeardownBlock { @MainActor in XCUIDevice.shared.orientation = original }
+        XCUIDevice.shared.orientation = UIDevice.current.userInterfaceIdiom == .pad ? .landscapeLeft : .portrait
+        return try openPhoto()
+    }
+
+    @MainActor
     func testCompactColorMenuAppliesAndClearsLabel() throws {
-        let device = XCUIDevice.shared
-        let original = device.orientation
-        defer { device.orientation = original }
-        device.orientation = .portrait
-        let app = try openPhoto()
+        let app = try openPhotoForColorMenu()
         let menu = app.buttons["Color Label"].firstMatch
         if UIDevice.current.userInterfaceIdiom == .pad && !menu.exists {
-            // The inline inspector leaves less space for rating controls.
-            app.buttons["MediaInfo"].firstMatch.tap()
-            try XCTSkipUnless(menu.waitForExistence(timeout: 3), "Requires the compact rating controls")
+            // A sidebar or the inline inspector makes the rating bar collapse on wider iPads.
+            let sidebar = app.buttons["Show Sidebar"].firstMatch
+            if sidebar.exists { sidebar.tap() }
+            if !menu.waitForExistence(timeout: 2) { app.buttons["MediaInfo"].firstMatch.tap() }
         }
         XCTAssertTrue(menu.waitForExistence(timeout: 3))
         menu.tap()
+        try assertSwatch(in: app.buttons["Red"].firstMatch, color: .systemRed)
         app.buttons["Green"].firstMatch.tap()
         XCTAssertEqual(menu.value as? String, "Green")
         menu.tap()
         app.buttons["None"].firstMatch.tap()
         XCTAssertEqual(menu.value as? String, "None")
+    }
+
+    @MainActor
+    func testMoreColorsShowsOrangeSwatchOnIOS17() throws {
+        if #available(iOS 18, *) { throw XCTSkip("iOS 17 menu rendering fallback") }
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "Requires the full rating bar")
+        let app = try openPhotoForColorMenu()
+        app.buttons["More Colors"].firstMatch.tap()
+        let orange = app.buttons["Orange"].firstMatch
+        try assertSwatch(in: orange, color: .systemOrange)
+        orange.tap()
+        XCTAssertEqual(app.buttons["More Colors"].firstMatch.value as? String, "Orange")
+    }
+
+    // A menu can report the correct selection while drawing every icon in white.
+    // Sample the row without depending on which side of the label holds the icon.
+    @MainActor
+    private func assertSwatch(in row: XCUIElement, color: UIColor) throws {
+        XCTAssertTrue(row.waitForExistence(timeout: 3))
+        let image = try XCTUnwrap(row.screenshot().image.cgImage)
+        let width = 128, height = 24
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        try pixels.withUnsafeMutableBytes { buffer in
+            let context = try XCTUnwrap(CGContext(
+                data: buffer.baseAddress, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        }
+        var red: CGFloat = 0, green: CGFloat = 0, blue: CGFloat = 0
+        XCTAssertTrue(color.getRed(&red, green: &green, blue: &blue, alpha: nil))
+        let matches = stride(from: 0, to: width * height * 4, by: 4).filter { i in
+            abs(Int(pixels[i]) - Int(red * 255)) < 45 &&
+            abs(Int(pixels[i + 1]) - Int(green * 255)) < 45 &&
+            abs(Int(pixels[i + 2]) - Int(blue * 255)) < 45
+        }
+        XCTAssertGreaterThan(matches.count, 5, "Missing color swatch for \(row.label)")
     }
 
     @MainActor
