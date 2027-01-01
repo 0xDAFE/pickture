@@ -1,0 +1,39 @@
+name: Build & Test
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+jobs:
+  build-and-test:
+    name: Build & Test (${{ matrix.name }})
+    runs-on: xcode-27
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS
+            destination: "platform=macOS"
+            code_sign_identity: "-"
+          - name: iOS Simulator
+            destination: "platform=iOS Simulator,name=iPhone 17"
+            code_sign_identity: ""
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build and test
+        run: |
+          set -o pipefail
+          xcodebuild test \
+            -project Pickture/Pickture.xcodeproj \
+            -scheme Pickture \
+            -destination "${{ matrix.destination }}" \
+            -parallel-testing-enabled NO \
+            CODE_SIGN_IDENTITY="${{ matrix.code_sign_identity }}" \
+            CODE_SIGNING_REQUIRED=NO \
+            DEVELOPMENT_TEAM="" \
+            | xcbeautify
