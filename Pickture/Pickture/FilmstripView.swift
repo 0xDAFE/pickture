@@ -330,6 +330,10 @@ private struct FilmstripActiveMediaCanvas: View {
     let onShowInfo: () -> Void
     @Environment(\.isFilmstripScrubbing) private var isScrubbing
     @State private var scrubStartVideo: MediaItem?
+    #if os(iOS)
+    @State private var edgeTapHapticTrigger = FilmstripHapticTrigger()
+    private var hapticPreferences = FilmstripHapticPreferences()
+    #endif
 
     var body: some View {
         // Removing a live VideoPlayer cancels the strip's drag just like inserting one.
@@ -339,17 +343,42 @@ private struct FilmstripActiveMediaCanvas: View {
             if displayed.kind == .video {
                 FilmstripVideoCanvasView(
                     url: displayed.primaryFile.url, item: displayed, session: session,
-                    onShowInfo: onShowInfo
+                    onShowInfo: onShowInfo,
+                    onEdgeTapNavigate: edgeTapHandler
                 )
                 .id(displayed.id)
             } else {
-                FilmstripImageCanvasView(item: item, session: session, onShowInfo: onShowInfo)
-                    .id(item.id)
+                FilmstripImageCanvasView(
+                    item: item, session: session, onShowInfo: onShowInfo,
+                    onEdgeTapNavigate: edgeTapHandler
+                )
+                .id(item.id)
             }
         }
         .onChange(of: isScrubbing) { _, moving in
             scrubStartVideo = moving && item.kind == .video ? item : nil
         }
+        #if os(iOS)
+        .sensoryFeedback(trigger: edgeTapHapticTrigger) { old, new in
+            new.count != old.count ? new.event.sensoryFeedback : nil
+        }
+        #endif
+    }
+
+    private var edgeTapHandler: ((MediaItem.ID) -> Void)? {
+        #if os(iOS)
+        { id in
+            guard hapticPreferences.scrubbingEnabled,
+                  let index = session.cullingSequence.index(for: id),
+                  let event = FilmstripScrubHaptic.event(
+                      for: index,
+                      count: session.cullingSequence.items.count
+                  ) else { return }
+            edgeTapHapticTrigger.emit(event)
+        }
+        #else
+        nil
+        #endif
     }
 }
 
@@ -357,11 +386,16 @@ private struct FilmstripBorderTapOverlayView: View {
     let session: CullingSession
     let zoneWidth: CGFloat
     let isCompactHeight: Bool
+    var onNavigate: ((MediaItem.ID) -> Void)? = nil
 
     var body: some View {
         HStack {
             Button {
+                let previousID = session.selectedItemID
                 session.selectPreviousItem()
+                if let newID = session.selectedItemID, newID != previousID {
+                    onNavigate?(newID)
+                }
             } label: {
                 Color.white.opacity(0.001)
                     .frame(width: max(zoneWidth, 44))
@@ -389,7 +423,11 @@ private struct FilmstripBorderTapOverlayView: View {
             Spacer()
 
             Button {
+                let previousID = session.selectedItemID
                 session.selectNextItem()
+                if let newID = session.selectedItemID, newID != previousID {
+                    onNavigate?(newID)
+                }
             } label: {
                 Color.white.opacity(0.001)
                     .frame(width: max(zoneWidth, 44))
@@ -1160,6 +1198,7 @@ private struct FilmstripSwipePinchModifier: ViewModifier {
     @Binding var swipeTranslation: CGFloat
     @Binding var pinch: FilmstripPinch?
     let onShowInfo: () -> Void
+    var onEdgeTapNavigate: ((MediaItem.ID) -> Void)? = nil
     var onZoomPanChanged: ((CGSize) -> Void)? = nil
     var onZoomPanEnded: ((CGSize) -> Void)? = nil
     var onPinchZoomEnded: ((FilmstripPinch) -> Void)? = nil
@@ -1378,7 +1417,8 @@ private struct FilmstripSwipePinchModifier: ViewModifier {
                 FilmstripBorderTapOverlayView(
                     session: session,
                     zoneWidth: CullingLayoutCalculator.borderTapZoneWidth(for: containerSize.width),
-                    isCompactHeight: verticalSizeClass == .compact
+                    isCompactHeight: verticalSizeClass == .compact,
+                    onNavigate: onEdgeTapNavigate
                 )
             }
         }
@@ -1531,6 +1571,7 @@ struct FilmstripImageCanvasView: View {
     let item: MediaItem
     let session: CullingSession
     var onShowInfo: () -> Void = {}
+    var onEdgeTapNavigate: ((MediaItem.ID) -> Void)? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -1552,9 +1593,15 @@ struct FilmstripImageCanvasView: View {
 
     /// Intentional one-time view-owned @State initialization from parent session.zoomLockState.
     /// Subsequent scale and anchor mutations are driven locally by canvas gestures and synced back.
-    init(item: MediaItem, session: CullingSession, onShowInfo: @escaping () -> Void = {}) {
+    init(
+        item: MediaItem,
+        session: CullingSession,
+        onShowInfo: @escaping () -> Void = {},
+        onEdgeTapNavigate: ((MediaItem.ID) -> Void)? = nil
+    ) {
         self.item = item
         self.onShowInfo = onShowInfo
+        self.onEdgeTapNavigate = onEdgeTapNavigate
         self.session = session
         if let lock = session.zoomLockState, lock.scale > 1.0 {
             _zoomScale = State(initialValue: lock.scale)
@@ -1713,6 +1760,7 @@ struct FilmstripImageCanvasView: View {
                         swipeTranslation: $swipeTranslation,
                         pinch: $pinch,
                         onShowInfo: onShowInfo,
+                        onEdgeTapNavigate: onEdgeTapNavigate,
                         onZoomPanChanged: { dragOffset = $0 },
                         onZoomPanEnded: { handleZoomPanEnded($0, zoom: zoom) },
                         onPinchZoomEnded: { handlePinchZoomEnded($0, initialPan: basePan, zoom: zoom) }
@@ -1927,6 +1975,7 @@ struct FilmstripVideoCanvasView: View {
     let item: MediaItem
     let session: CullingSession
     var onShowInfo: () -> Void = {}
+    var onEdgeTapNavigate: ((MediaItem.ID) -> Void)? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
@@ -1975,7 +2024,8 @@ struct FilmstripVideoCanvasView: View {
                     allowBottomTransportClearance: true,
                     swipeTranslation: $swipeTranslation,
                     pinch: $pinch,
-                    onShowInfo: onShowInfo
+                    onShowInfo: onShowInfo,
+                    onEdgeTapNavigate: onEdgeTapNavigate
                 )
             )
             .onChange(of: isScrubbing, initial: true) { _, moving in

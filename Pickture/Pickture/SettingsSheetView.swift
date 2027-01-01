@@ -36,6 +36,13 @@ struct FilmstripZoomPreferences: DynamicProperty {
 }
 
 #if os(iOS)
+struct FilmstripHapticPreferences: DynamicProperty {
+    static let scrubbingEnabledKey = "filmstrip.haptics.scrubbing"
+    @AppStorage(Self.scrubbingEnabledKey) var scrubbingEnabled = true
+}
+#endif
+
+#if os(iOS)
 private struct LibraryAppearanceSection: View {
     private var preferences = LibraryGridPreferences()
 
@@ -54,6 +61,9 @@ private struct LibraryAppearanceSection: View {
 
 struct SettingsSheetView: View {
     private var zoomPreferences = FilmstripZoomPreferences()
+    #if os(iOS)
+    private var hapticPreferences = FilmstripHapticPreferences()
+    #endif
     @Bindable var session: CullingSession
     var showsDismissButton: Bool = true
     @Environment(\.dismiss) private var dismiss
@@ -75,11 +85,14 @@ struct SettingsSheetView: View {
             }
             Toggle("Show Zoom Percentage", isOn: zoomPreferences.$showZoom)
             Toggle("Edge Tap Navigation", isOn: $session.isBorderTapNavigationEnabled)
+            #if os(iOS)
+            Toggle("Scrubbing Haptics", isOn: hapticPreferences.$scrubbingEnabled)
+            #endif
         } header: {
             Text("Filmstrip & Touch")
         } footer: {
             #if os(iOS)
-            Text("Tap a photo to hide the controls. Double-tap to zoom. At full view, swipe up for Info or down to return to the grid. With Edge Tap Navigation on, tap either side to change photos.")
+            Text("Tap a photo to hide the controls. Double-tap to zoom. At full view, swipe up for Info or down to return to the grid. With Edge Tap Navigation on, tap either side to change photos. Scrubbing Haptics plays subtle ticks when scrolling the thumbnail strip or using edge tap navigation.")
             #else
             Text("With Edge Tap Navigation enabled, tapping the left or right edge of a photo navigates to the previous or next item. Turn off to avoid accidental taps while holding your device.")
             #endif

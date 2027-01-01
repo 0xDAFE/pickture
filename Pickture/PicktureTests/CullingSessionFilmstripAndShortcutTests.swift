@@ -1229,4 +1229,115 @@ extension CullingSessionFilmstripAndShortcutTests {
         #expect(right.expansionAfterDrag(CGSize(width: 18, height: 0)) == nil)
         #expect(bottom.expansionAfterDrag(CGSize(width: 95, height: 22)) == nil)
     }
+
+    #if os(iOS)
+    @Test("Filmstrip scrub haptics emit selection ticks, throttle fast scrubs, and signal boundaries")
+    func filmstripScrubHaptics() {
+        var haptic = FilmstripScrubHaptic(minimumStepInterval: 0.04)
+        #expect(!haptic.needsReset)
+
+        // Single-item or out-of-range sequences never emit.
+        #expect(haptic.record(index: 0, count: 1, at: 1.0) == nil)
+        #expect(haptic.record(index: -1, count: 5, at: 1.0) == nil)
+        #expect(haptic.record(index: 5, count: 5, at: 1.0) == nil)
+        #expect(!haptic.needsReset)
+
+        // Two-item sequences emit gentle step ticks instead of boundary bumps.
+        #expect(haptic.record(index: 1, count: 2, at: 0.50) == .step)
+        #expect(haptic.record(index: 0, count: 2, at: 0.60) == .step)
+        haptic.reset()
+        #expect(!haptic.needsReset)
+
+        // First interior step emits selection feedback.
+        #expect(haptic.record(index: 2, count: 10, at: 1.00) == .step)
+        #expect(haptic.needsReset)
+        // Repeated same index does not re-fire.
+        #expect(haptic.record(index: 2, count: 10, at: 1.005) == nil)
+
+        // Rapid interior steps within minimumStepInterval are throttled.
+        #expect(haptic.record(index: 3, count: 10, at: 1.01) == nil)
+        #expect(haptic.record(index: 4, count: 10, at: 1.03) == nil)
+        // Once the throttle window elapses, the next interior step fires.
+        #expect(haptic.record(index: 5, count: 10, at: 1.05) == .step)
+
+        // Reaching either boundary fires immediately even within the step throttle window.
+        #expect(haptic.record(index: 9, count: 10, at: 1.06) == .boundary)
+        #expect(haptic.record(index: 9, count: 10, at: 1.065) == nil)
+        #expect(haptic.record(index: 0, count: 10, at: 1.07) == .boundary)
+
+        // Reversing immediately off a boundary is not swallowed by the boundary timestamp.
+        haptic.reset()
+        #expect(haptic.record(index: 0, count: 10, at: 1.08) == .boundary)
+        #expect(haptic.record(index: 1, count: 10, at: 1.09) == .step)
+
+        // Direct event lookup used by edge tap navigation matches scrubbing semantics.
+        #expect(FilmstripScrubHaptic.event(for: 0, count: 1) == nil)
+        #expect(FilmstripScrubHaptic.event(for: 0, count: 2) == .step)
+        #expect(FilmstripScrubHaptic.event(for: 1, count: 2) == .step)
+        #expect(FilmstripScrubHaptic.event(for: 0, count: 5) == .boundary)
+        #expect(FilmstripScrubHaptic.event(for: 2, count: 5) == .step)
+        #expect(FilmstripScrubHaptic.event(for: 4, count: 5) == .boundary)
+    }
+
+    @Test("Filmstrip scrubbing haptics default to enabled and respect stored preference")
+    func filmstripScrubHapticsPreference() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (session, _) = try makeRatingFixture(at: root)
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        #expect(defaults.object(forKey: FilmstripHapticPreferences.scrubbingEnabledKey) == nil)
+
+        struct Probe: View {
+            private var preferences = FilmstripHapticPreferences()
+            let onRead: (Bool) -> Void
+            var body: some View {
+                Color.clear
+                    .onAppear { onRead(preferences.scrubbingEnabled) }
+                    .onChange(of: preferences.scrubbingEnabled) { _, newValue in onRead(newValue) }
+            }
+        }
+
+        let scene = try #require(
+            UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .first
+        )
+        let window = UIWindow(windowScene: scene)
+        window.frame = scene.coordinateSpace.bounds
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+
+        var observedEnabled: Bool?
+        let probeHost = UIHostingController(
+            rootView: Probe { observedEnabled = $0 }.defaultAppStorage(defaults)
+        )
+        window.rootViewController = probeHost
+        window.makeKeyAndVisible()
+        probeHost.view.setNeedsLayout()
+        probeHost.view.layoutIfNeeded()
+
+        func waitUntil(_ condition: () -> Bool) async -> Bool {
+            let deadline = ContinuousClock.now + .seconds(1)
+            while !condition() && ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(5))
+            }
+            return condition()
+        }
+
+        #expect(await waitUntil { observedEnabled == true })
+
+        defaults.set(false, forKey: FilmstripHapticPreferences.scrubbingEnabledKey)
+        #expect(await waitUntil { observedEnabled == false })
+
+        let settingsHost = UIHostingController(
+            rootView: SettingsSheetView(session: session).defaultAppStorage(defaults)
+        )
+        #expect(settingsHost.sizeThatFits(in: CGSize(width: 390, height: 844)).height > 0)
+    }
+    #endif
 }
