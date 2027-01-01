@@ -1231,6 +1231,25 @@ extension CullingSessionFilmstripAndShortcutTests {
     }
 
     #if os(iOS)
+    @Test("Scrubbing counts whole slots from the original selection on either axis")
+    func filmstripScrubTargets() {
+        let side = FilmstripThumbnailLayout(position: .right)
+        let bottom = FilmstripThumbnailLayout(position: .bottom)
+        let up = CGSize(width: 12, height: -240)
+        let left = CGSize(width: -184, height: 8)
+        #expect(side.scrubIndex(from: 2, translation: up, count: 10, rightToLeft: false) == 6)
+        #expect(side.scrubIndex(from: 2, translation: up, count: 10, rightToLeft: true) == 6)
+        #expect(bottom.scrubIndex(from: 2, translation: left, count: 10, rightToLeft: false) == 6)
+        #expect(bottom.scrubIndex(from: 6, translation: left, count: 10, rightToLeft: true) == 2)
+        #expect(bottom.scrubIndex(from: 2, translation: up, count: 10, rightToLeft: false) == 2)
+        let down = CGSize(width: 0, height: 30)
+        #expect(side.scrubIndex(from: 2, translation: down, count: 10, rightToLeft: false) == 1)
+        #expect(side.scrubIndex(from: 2, translation: .zero, count: 10, rightToLeft: false) == 2)
+        #expect(side.scrubIndex(from: 8, translation: up, count: 10, rightToLeft: false) == 9)
+        #expect(bottom.scrubIndex(from: 2, translation: left, count: 10, rightToLeft: true) == 0)
+        #expect(bottom.scrubIndex(from: 2, translation: left, count: 0, rightToLeft: true) == nil)
+    }
+
     @Test("Filmstrip scrub haptics emit selection ticks, throttle fast scrubs, and signal boundaries")
     func filmstripScrubHaptics() {
         var haptic = FilmstripScrubHaptic(minimumStepInterval: 0.04)

@@ -10,6 +10,7 @@ struct FilmstripScrubber: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.layoutDirection) private var layoutDirection
     @GestureState private var dragTranslation: CGSize = .zero
+    @GestureState private var dragOrigin: MediaItem.ID?
     @Binding var isScrubbing: Bool
     @State private var scrubHaptic = FilmstripScrubHaptic()
     @State private var hapticTrigger = FilmstripHapticTrigger()
@@ -36,16 +37,16 @@ struct FilmstripScrubber: View {
         GeometryReader { geometry in
             let length = horizontal ? geometry.size.width : geometry.size.height
             #if os(iOS)
-            let slot = FilmstripThumbnailLayout(position: position).slot
-            let interval = horizontal ? slot.width : slot.height
+            let layout = FilmstripThumbnailLayout(position: position)
             // Pad the stack itself. Changing the scroll view's safe area during
             // rotation makes it compensate again for the new navigation bar.
-            let inset = max(0, (length - interval) / 2)
+            let inset = max(0, (length - layout.interval) / 2)
             #endif
-            ScrollView(horizontal ? .horizontal : .vertical) {
+            let scroll = ScrollView(horizontal ? .horizontal : .vertical) {
                 #if os(iOS)
                 FilmstripThumbnails(session: session, position: position, spacing: 0)
                     .padding(horizontal ? .horizontal : .vertical, inset)
+                    .disabled(dragOrigin != nil)
                 #else
                 FilmstripThumbnails(session: session, position: position, spacing: 8)
                     .padding(.horizontal, horizontal ? 12 : 8)
@@ -54,59 +55,108 @@ struct FilmstripScrubber: View {
             }
             .scrollPosition(id: $centerID, anchor: .center)
             #if os(iOS)
-            .defaultScrollAnchor(startingAnchor)
-            .scrollTargetBehavior(AlignThumbnails(
-                interval: interval,
-                translation: horizontal ? dragTranslation.width * (layoutDirection == .rightToLeft ? -1 : 1)
-                    : dragTranslation.height
-            ))
-            .simultaneousGesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
-                .updating($dragTranslation) { value, state, _ in state = value.translation })
-            .scrollIndicators(.hidden)
-            .modifier(ScrubActivity(isScrubbing: $isScrubbing, centerID: centerID))
-            .onChange(of: isScrubbing) { _, scrubbing in
-                if !scrubbing { resetScrubHapticIfNeeded() }
-            }
-            .onDisappear {
-                isScrubbing = false
-                resetScrubHapticIfNeeded()
-            }
-            .onChange(of: centerID) { _, id in
-                guard isScrubbing, let id, id != session.selectedItemID,
-                      let index = session.cullingSequence.index(for: id) else { return }
-                session.selectItemDirectly(id: id)
-                if hapticPreferences.scrubbingEnabled,
-                   let event = scrubHaptic.record(
-                       index: index,
-                       count: session.cullingSequence.items.count,
-                       at: ProcessInfo.processInfo.systemUptime
-                   )
-                {
-                    hapticTrigger.emit(event)
+            let tracked = trackingScrub(scroll.defaultScrollAnchor(startingAnchor), layout: layout)
+                .scrollIndicators(.hidden)
+                .onChange(of: isScrubbing) { _, scrubbing in
+                    if !scrubbing { resetScrubHapticIfNeeded() }
                 }
-            }
-            .sensoryFeedback(trigger: hapticTrigger) { old, new in
-                new.count != old.count ? new.event.sensoryFeedback : nil
-            }
+                .onDisappear {
+                    isScrubbing = false
+                    resetScrubHapticIfNeeded()
+                }
+                .onChange(of: centerID) { _, id in
+                    if #available(iOS 18, *), isScrubbing, let id {
+                        selectScrubbedItem(id)
+                    }
+                }
+                .sensoryFeedback(trigger: hapticTrigger) { old, new in
+                    new.count != old.count ? new.event.sensoryFeedback : nil
+                }
+            #else
+            let tracked = scroll
             #endif
-            .accessibilityIdentifier("Thumbnails")
-            .onChange(of: length, initial: true) {
-                if !isScrubbing { centerID = session.selectedItem?.id }
-            }
-            .onChange(of: session.selectedItem?.id) { _, id in
-                guard !isScrubbing, let id, id != centerID else { return }
-                #if os(macOS)
-                // Keep keyboard selection visible even when the window is inactive.
-                centerID = id
-                #else
-                withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
-                    centerID = id
+            tracked
+                .accessibilityIdentifier("Thumbnails")
+                .onChange(of: length, initial: true) {
+                    if !isScrubbing { centerID = session.selectedItem?.id }
                 }
-                #endif
-            }
+                .onChange(of: session.selectedItem?.id) { _, id in
+                    guard !isScrubbing, let id, id != centerID else { return }
+                    #if os(macOS)
+                    // Keep keyboard selection visible even when the window is inactive.
+                    centerID = id
+                    #else
+                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
+                        centerID = id
+                    }
+                    #endif
+                }
         }
     }
+
     #if os(iOS)
+    @ViewBuilder
+    private func trackingScrub(_ scroll: some View, layout: FilmstripThumbnailLayout) -> some View {
+        if #available(iOS 18, *) {
+            scroll
+                .scrollTargetBehavior(AlignThumbnails(
+                    interval: layout.interval,
+                    translation: layout.distance(dragTranslation, rightToLeft: layoutDirection == .rightToLeft)
+                ))
+                .simultaneousGesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
+                    .updating($dragTranslation) { value, state, _ in state = value.translation })
+                .onScrollPhaseChange { _, phase in
+                    isScrubbing = phase == .interacting || phase == .decelerating
+                }
+        } else {
+            // On iOS 17 a simultaneous drag can consume the scroll view's pan.
+            // Use one gesture for the entire scrub, including the projected end of a flick.
+            scroll
+                .scrollDisabled(true)
+                .contentShape(Rectangle())
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 5, coordinateSpace: .global)
+                        .updating($dragOrigin) { _, origin, _ in
+                            if origin == nil { origin = session.selectedItem?.id }
+                        }
+                        .onChanged { value in
+                            scrub(from: dragOrigin, translation: value.translation, layout: layout)
+                        }
+                        .onEnded { value in
+                            scrub(from: dragOrigin, translation: value.predictedEndTranslation, layout: layout)
+                        }
+                )
+                .onChange(of: dragOrigin) { _, origin in
+                    isScrubbing = origin != nil
+                }
+        }
+    }
+
+    private func scrub(from origin: MediaItem.ID?, translation: CGSize, layout: FilmstripThumbnailLayout) {
+        let sequence = session.cullingSequence
+        guard let origin, let start = sequence.index(for: origin),
+              let index = layout.scrubIndex(
+                  from: start, translation: translation, count: sequence.items.count,
+                  rightToLeft: layoutDirection == .rightToLeft
+              ) else { return }
+        let id = sequence.items[index].id
+        if centerID != id { centerID = id }
+        selectScrubbedItem(id)
+    }
+
+    private func selectScrubbedItem(_ id: MediaItem.ID) {
+        guard id != session.selectedItemID, let index = session.cullingSequence.index(for: id) else { return }
+        session.selectItemDirectly(id: id)
+        if hapticPreferences.scrubbingEnabled,
+           let event = scrubHaptic.record(
+               index: index,
+               count: session.cullingSequence.items.count,
+               at: ProcessInfo.processInfo.systemUptime
+           ) {
+            hapticTrigger.emit(event)
+        }
+    }
+
     private func resetScrubHapticIfNeeded() {
         if scrubHaptic.needsReset {
             scrubHaptic.reset()
@@ -196,6 +246,19 @@ struct FilmstripThumbnailLayout {
         position == .bottom ? CGSize(width: 46, height: 44) : CGSize(width: 72, height: 60)
     }
 
+    var interval: CGFloat { position == .bottom ? slot.width : slot.height }
+
+    func distance(_ translation: CGSize, rightToLeft: Bool) -> CGFloat {
+        position == .bottom ? translation.width * (rightToLeft ? -1 : 1) : translation.height
+    }
+
+    func scrubIndex(from start: Int, translation: CGSize, count: Int, rightToLeft: Bool) -> Int? {
+        let travel = distance(translation, rightToLeft: rightToLeft)
+        guard travel.isFinite, (0..<count).contains(start) else { return nil }
+        let target = CGFloat(start) - (travel / interval).rounded()
+        return Int(min(max(target, 0), CGFloat(count - 1)))
+    }
+
     var neighborOffset: CGFloat { selectionGap - gap + expansion / 2 }
 
     func imageSize(selected: Bool) -> CGSize {
@@ -222,39 +285,6 @@ private struct AlignThumbnails: ScrollTargetBehavior {
         // Use the full finger travel at rest and preserve native momentum on a flick.
         let position = context.velocity == .zero && translation != 0 ? initial - translation : proposed
         target.rect.origin[keyPath: axis] = (position / interval).rounded() * interval
-    }
-}
-
-private struct ScrubActivity: ViewModifier {
-    @GestureState private var dragging = false
-    @Binding var isScrubbing: Bool
-    let centerID: MediaItem.ID?
-
-    func body(content: Content) -> some View {
-        if #available(iOS 18, *) {
-            content.onScrollPhaseChange { _, phase in
-                isScrubbing = phase == .interacting || phase == .decelerating
-            }
-        } else {
-            content.simultaneousGesture(
-                DragGesture(minimumDistance: 5)
-                    .updating($dragging) { _, active, _ in active = true }
-            )
-            .onChange(of: dragging) {
-                if dragging { isScrubbing = true }
-            }
-            // iOS 17 has no scroll phases. Keep following deceleration until
-            // the center stops changing, cancelling the wait on every new tile.
-            .task(id: dragging ? nil : (centerID ?? "")) {
-                guard !dragging, isScrubbing else { return }
-                do {
-                    try await Task.sleep(for: .milliseconds(200))
-                    isScrubbing = false
-                } catch {
-                    // The strip moved again or disappeared.
-                }
-            }
-        }
     }
 }
 #endif
