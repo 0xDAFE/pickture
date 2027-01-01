@@ -49,11 +49,9 @@ struct PicktureToolbarContent: ToolbarContent {
                     ToolbarItem(placement: .bottomBar) {
                         FilterCriteriaBarView(session: session, libraryWidth: libraryWidth)
                     }
-                    ToolbarItem(placement: .bottomBar) { Spacer() }
-                    ToolbarItem(placement: .bottomBar) {
-                        LibraryFlagPicker(session: session)
-                    }
-                    ToolbarItem(placement: .bottomBar) { Spacer() }
+                    flexibleBottomBarSpacer
+                    LibraryFlagPickerToolbarItem(session: session)
+                    flexibleBottomBarSpacer
                     ToolbarItem(placement: .bottomBar) { searchButton }
                 }
             } else {
@@ -122,6 +120,15 @@ struct PicktureToolbarContent: ToolbarContent {
     }
 
     #if os(iOS)
+    @ToolbarContentBuilder
+    private var flexibleBottomBarSpacer: some ToolbarContent {
+        if #available(iOS 26, *) {
+            ToolbarSpacer(.flexible, placement: .bottomBar)
+        } else {
+            ToolbarItem(placement: .bottomBar) { Spacer() }
+        }
+    }
+
     private var searchButton: some View {
         Button("Search", systemImage: "magnifyingglass") {
             session.isSearchFieldFocused = true
@@ -456,11 +463,39 @@ struct PicktureToolbarContent: ToolbarContent {
     }
 }
 
+#if os(iOS)
+private struct LibraryFlagPickerToolbarItem: ToolbarContent {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    let session: CullingSession
+
+    var body: some ToolbarContent {
+        ToolbarItem(placement: .bottomBar) {
+            LibraryFlagPicker(session: session)
+        }
+        .sharedBackgroundVisibilityIfAvailable(
+            LibraryFlagPicker.showsMenu(
+                flags: session.filterCriteria.pickFlags,
+                dynamicTypeSize: dynamicTypeSize
+            ) ? .automatic : .hidden
+        )
+    }
+}
+#endif
+
 private extension ToolbarContent {
     @ToolbarContentBuilder
     func highVisibilityPriorityIfAvailable() -> some ToolbarContent {
         if #available(macOS 26.1, iOS 27, *) {
             self.visibilityPriority(.high)
+        } else {
+            self
+        }
+    }
+
+    @ToolbarContentBuilder
+    func sharedBackgroundVisibilityIfAvailable(_ visibility: Visibility) -> some ToolbarContent {
+        if #available(iOS 26, macOS 26, *) {
+            self.sharedBackgroundVisibility(visibility)
         } else {
             self
         }
