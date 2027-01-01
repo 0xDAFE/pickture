@@ -104,6 +104,28 @@ final class FilmstripGestureTests: XCTestCase {
     }
 
     @MainActor
+    func testCompactColorMenuAppliesAndClearsLabel() throws {
+        let device = XCUIDevice.shared
+        let original = device.orientation
+        defer { device.orientation = original }
+        device.orientation = .portrait
+        let app = try openPhoto()
+        let menu = app.buttons["Color Label"].firstMatch
+        if UIDevice.current.userInterfaceIdiom == .pad && !menu.exists {
+            // The inline inspector leaves less space for rating controls.
+            app.buttons["MediaInfo"].firstMatch.tap()
+            try XCTSkipUnless(menu.waitForExistence(timeout: 3), "Requires the compact rating controls")
+        }
+        XCTAssertTrue(menu.waitForExistence(timeout: 3))
+        menu.tap()
+        app.buttons["Green"].firstMatch.tap()
+        XCTAssertEqual(menu.value as? String, "Green")
+        menu.tap()
+        app.buttons["None"].firstMatch.tap()
+        XCTAssertEqual(menu.value as? String, "None")
+    }
+
+    @MainActor
     func testInfoStaysOpenAcrossIPadRotation() throws {
         try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "Requires an iPad layout")
         let device = XCUIDevice.shared
