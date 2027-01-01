@@ -64,11 +64,6 @@ struct FilmstripScrubber: View {
                     isScrubbing = false
                     resetScrubHapticIfNeeded()
                 }
-                .onChange(of: centerID) { _, id in
-                    if #available(iOS 18, *), isScrubbing, let id {
-                        selectScrubbedItem(id)
-                    }
-                }
                 .sensoryFeedback(trigger: hapticTrigger) { old, new in
                     new.count != old.count ? new.event.sensoryFeedback : nil
                 }
@@ -108,6 +103,9 @@ struct FilmstripScrubber: View {
                 .onScrollPhaseChange { _, phase in
                     isScrubbing = phase == .interacting || phase == .decelerating
                 }
+                .onChange(of: centerID) { _, id in
+                    if isScrubbing, let id { selectScrubbedItem(id) }
+                }
         } else {
             // On iOS 17 a simultaneous drag can consume the scroll view's pan.
             // Use one gesture for the entire scrub, including the projected end of a flick.
@@ -129,7 +127,17 @@ struct FilmstripScrubber: View {
                 .onChange(of: dragOrigin) { _, origin in
                     isScrubbing = origin != nil
                 }
+                .accessibilityScrollAction(scrollForAccessibility)
         }
+    }
+
+    private func scrollForAccessibility(toward edge: Edge) {
+        let items = session.cullingSequence.items
+        let layout = FilmstripThumbnailLayout(position: position)
+        guard let current = session.currentSequenceIndex,
+              let next = layout.accessibilityScrollIndex(from: current, toward: edge, count: items.count)
+        else { return }
+        session.selectItemDirectly(id: items[next].id)
     }
 
     private func scrub(from origin: MediaItem.ID?, translation: CGSize, layout: FilmstripThumbnailLayout) {
@@ -257,6 +265,17 @@ struct FilmstripThumbnailLayout {
         guard travel.isFinite, (0..<count).contains(start) else { return nil }
         let target = CGFloat(start) - (travel / interval).rounded()
         return Int(min(max(target, 0), CGFloat(count - 1)))
+    }
+
+    // SwiftUI supplies logical edges, so leading always means the previous item.
+    func accessibilityScrollIndex(from current: Int, toward edge: Edge, count: Int) -> Int? {
+        let next: Int
+        switch (position, edge) {
+        case (.bottom, .leading), (.right, .top): next = current - 1
+        case (.bottom, .trailing), (.right, .bottom): next = current + 1
+        default: return nil
+        }
+        return (0..<count).contains(next) ? next : nil
     }
 
     var neighborOffset: CGFloat { selectionGap - gap + expansion / 2 }

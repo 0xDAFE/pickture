@@ -1250,6 +1250,20 @@ extension CullingSessionFilmstripAndShortcutTests {
         #expect(bottom.scrubIndex(from: 2, translation: left, count: 0, rightToLeft: true) == nil)
     }
 
+    @Test("Accessibility scrolling follows the strip axis and stops at either end")
+    func filmstripAccessibilityScroll() {
+        let side = FilmstripThumbnailLayout(position: .right)
+        let bottom = FilmstripThumbnailLayout(position: .bottom)
+        #expect(side.accessibilityScrollIndex(from: 1, toward: .top, count: 3) == 0)
+        #expect(side.accessibilityScrollIndex(from: 1, toward: .bottom, count: 3) == 2)
+        #expect(bottom.accessibilityScrollIndex(from: 1, toward: .leading, count: 3) == 0)
+        #expect(bottom.accessibilityScrollIndex(from: 1, toward: .trailing, count: 3) == 2)
+        #expect(side.accessibilityScrollIndex(from: 0, toward: .top, count: 3) == nil)
+        #expect(bottom.accessibilityScrollIndex(from: 2, toward: .trailing, count: 3) == nil)
+        #expect(side.accessibilityScrollIndex(from: 1, toward: .trailing, count: 3) == nil)
+        #expect(bottom.accessibilityScrollIndex(from: 1, toward: .top, count: 3) == nil)
+    }
+
     @Test("Filmstrip scrub haptics emit selection ticks, throttle fast scrubs, and signal boundaries")
     func filmstripScrubHaptics() {
         var haptic = FilmstripScrubHaptic(minimumStepInterval: 0.04)
