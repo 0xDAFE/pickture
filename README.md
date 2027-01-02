@@ -52,6 +52,8 @@ The folder sidebar follows [ADR 0004](docs/adr/0004-adaptive-split-view-navigati
 | Filmstrip | Swipe down or pinch inward at fit | Return to the grid with the current item selected. |
 | Filmstrip | Drag along the thumbnails | Scrub through the current results. |
 
+Turn on **Settings → Filmstrip & Touch → Disable Navigation Animations** to keep the image still during a navigation swipe and switch items on release. The thumbnails follow the selection instantly. Swipe Culling keeps its usual animations, subject to the system Reduce Motion setting. This preference is off by default and saved on each device.
+
 Choose **More → View Options → Grid with Ratings** to see filenames and rating controls under the thumbnails. The **All**, **Picked**, and **Rejected** shortcuts change only the flag filter. Use **Reset** to clear all criteria.
 
 With a keyboard, press **G** for the Grid, **E** for Filmstrip, **⌘F** for filename search, or **⌘I** to toggle Info in Filmstrip.

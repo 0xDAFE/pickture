@@ -11,6 +11,8 @@ import UIKit
 
 struct FilmstripView: View {
     let session: CullingSession
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private var navigationPreferences = FilmstripNavigationPreferences()
 
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -40,6 +42,10 @@ struct FilmstripView: View {
             }
             #endif
         }
+        .environment(\.filmstripMotion, FilmstripMotion(
+            navigationAnimationsDisabled: navigationPreferences.disableNavigationAnimations,
+            reduceMotion: reduceMotion
+        ))
         #if os(iOS)
         .focusedSceneValue(\.isMediaInfoPresented, $showsInfo)
         #endif
@@ -822,7 +828,7 @@ struct FilmstripThumbnailCellContainerView: View {
     let dockPosition: FilmstripDockPosition
 
     #if os(iOS)
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.filmstripMotion) private var motion
 
     private func displacement(from selectedID: MediaItem.ID?, by distance: CGFloat) -> CGSize {
         let sequence = session.cullingSequence
@@ -871,7 +877,7 @@ struct FilmstripThumbnailCellContainerView: View {
         #if os(iOS)
         .offset(offset)
         .frame(width: layout.slot.width, height: layout.slot.height)
-        .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: offset)
+        .animation(motion.animatesNavigation ? .snappy(duration: 0.2) : nil, value: offset)
         #else
         .padding(dockPosition == .bottom ? .horizontal : .vertical, selectedID == item.id ? 5 : 0)
         #endif
@@ -1204,6 +1210,7 @@ private struct FilmstripSwipePinchModifier: ViewModifier {
     var onPinchZoomEnded: ((FilmstripPinch) -> Void)? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.filmstripMotion) private var motion
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @GestureState private var isInteracting = false
     @State private var initialPinchTranslation: CGSize = .zero
@@ -1267,11 +1274,13 @@ private struct FilmstripSwipePinchModifier: ViewModifier {
             swipeTranslation = value.translation.width
             hasCrossedSwipeThreshold = abs(value.translation.width) >= threshold
         } else if isSwipeNavActive {
-            swipeTranslation = CullingLayoutCalculator.swipeNavigationTranslation(
-                offset: value.translation.width,
-                isAtLeadingBoundary: isAtLeading,
-                isAtTrailingBoundary: isAtTrailing
-            )
+            if motion.tracksNavigationDrag {
+                swipeTranslation = CullingLayoutCalculator.swipeNavigationTranslation(
+                    offset: value.translation.width,
+                    isAtLeadingBoundary: isAtLeading,
+                    isAtTrailingBoundary: isAtTrailing
+                )
+            }
             let canCommit = (value.translation.width < 0 && session.canSelectNextItem)
                 || (value.translation.width > 0 && session.canSelectPreviousItem)
             hasCrossedSwipeThreshold = canCommit && abs(value.translation.width) >= threshold
@@ -1373,7 +1382,7 @@ private struct FilmstripSwipePinchModifier: ViewModifier {
     func body(content: Content) -> some View {
         ZStack {
             #if os(iOS)
-            if isSwipeNavActive, swipeTranslation != 0, !reduceMotion,
+            if isSwipeNavActive, swipeTranslation != 0, motion.animatesNavigation,
                let index = session.currentSequenceIndex {
                 let adjacentIndex = index + (swipeTranslation < 0 ? 1 : -1)
                 if session.visibleItems.indices.contains(adjacentIndex) {
@@ -1448,7 +1457,7 @@ private struct FilmstripSwipePinchModifier: ViewModifier {
     }
 
     private func commitSwipe(_ direction: SwipeDirection) {
-        if reduceMotion {
+        if !motion.animatesSwipeCulling {
             swipeTranslation = 0
             session.executeSwipe(direction, for: item)
             return
@@ -1474,7 +1483,7 @@ private struct FilmstripSwipePinchModifier: ViewModifier {
             }
         }
 
-        if reduceMotion {
+        if !motion.animatesNavigation {
             swipeTranslation = 0
             navigate()
             return
@@ -1492,6 +1501,7 @@ private struct FilmstripSwipePinchModifier: ViewModifier {
     }
 
     private func resetSwipeTranslation() {
+        guard swipeTranslation != 0 || verticalDrag != 0 else { return }
         withAnimation(reduceMotion ? nil : .snappy(duration: 0.24)) {
             swipeTranslation = 0
             verticalDrag = 0
@@ -1967,6 +1977,7 @@ private struct FilmstripImageAccessibilityModifier: ViewModifier {
 
 extension EnvironmentValues {
     @Entry var isFilmstripScrubbing = false
+    @Entry var filmstripMotion = FilmstripMotion(navigationAnimationsDisabled: false, reduceMotion: false)
 }
 
 struct FilmstripVideoCanvasView: View {
