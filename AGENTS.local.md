@@ -1,6 +1,6 @@
 ### Build and Testing
 
-Instead of running `xcodebuild` via command line, use the `xcode` MCP server tools (e.g., `BuildProject`, `RunAllTests`, `RunSomeTests`, `GetBuildLog`, etc.).
+Build and test through the `xcode` MCP server (`call_mcp_tool`: `XcodeListWindows`, `BuildProject`, `RunAllTests`, `RunSomeTests`, `GetBuildLog`). If the current worktree is absent from `XcodeListWindows`, open `Pickture/Pickture.xcodeproj` in Xcode first (`open -a Xcode Pickture/Pickture.xcodeproj`).
 
 ### SwiftUI Development
 
