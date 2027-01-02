@@ -605,9 +605,11 @@ struct FilmstripCurationBarView: View {
                 }
             )) {
                 ForEach(ColorLabel.allCases, id: \.self) { label in
-                    Label(label.displayName, systemImage: label == .none ? "circle.slash" : "circle.fill")
-                        .tint(label == .none ? .primary : label.displayColor)
-                        .tag(label)
+                    colorMenuEntry(label) {
+                        Label(label.displayName, systemImage: label == .none ? "circle.slash" : "circle.fill")
+                            .tint(label == .none ? .primary : label.displayColor)
+                    }
+                    .tag(label)
                 }
             }
             .pickerStyle(.inline)
@@ -621,6 +623,29 @@ struct FilmstripCurationBarView: View {
         .accessibilityValue(curation.colorLabel.displayName)
     }
     #endif
+
+    @ViewBuilder
+    private func colorMenuEntry(
+        _ color: ColorLabel, isSelected: Bool = false,
+        @ViewBuilder standard: () -> some View
+    ) -> some View {
+        #if os(iOS)
+        // iOS 17 menus discard per-row tint and custom shapes. Supply the color in the icon itself.
+        if #unavailable(iOS 18), color != .none,
+           let symbol = UIImage(systemName: isSelected ? "checkmark.circle.fill" : "circle.fill") {
+            Label {
+                Text(color.displayName)
+            } icon: {
+                Image(uiImage: symbol.withTintColor(UIColor(color.displayColor), renderingMode: .alwaysOriginal))
+                    .renderingMode(.original)
+            }
+        } else {
+            standard()
+        }
+        #else
+        standard()
+        #endif
+    }
 
     private func starRatingCapsule(
         for item: MediaItem,
@@ -737,13 +762,15 @@ struct FilmstripCurationBarView: View {
                         session.setColorLabel(color, for: item)
                         curationFeedbackCounter &+= 1
                     } label: {
-                        HStack {
-                            Circle()
-                                .fill(color.displayColor)
-                                .frame(width: 8, height: 8)
-                            Text(color.displayName)
-                            if curation.colorLabel == color {
-                                Image(systemName: "checkmark")
+                        colorMenuEntry(color, isSelected: curation.colorLabel == color) {
+                            HStack {
+                                Circle()
+                                    .fill(color.displayColor)
+                                    .frame(width: 8, height: 8)
+                                Text(color.displayName)
+                                if curation.colorLabel == color {
+                                    Image(systemName: "checkmark")
+                                }
                             }
                         }
                     }
