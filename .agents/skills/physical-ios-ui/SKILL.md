@@ -1,13 +1,35 @@
 ---
 name: physical-ios-ui
-description: Verify Pickture UI interactions and capture screenshots on physical iPhones and iPads with Xcode MCP and XCTest, including iOS and iPadOS 17.
+description: Install, launch, and verify Pickture UI interactions with screenshots on physical iPhones and iPads via Xcode MCP and XCTest, including iOS and iPadOS 17.
 ---
 
 # Physical device UI checks
 
 Run `xcrun devicectl list devices`. If CoreDeviceService is inaccessible in the sandbox, request elevated access for the device command. Match the requested physical device to an eligible Xcode destination. Never silently substitute another device or simulator.
 
-For launch alone, set UDID from the listing and run `xcrun devicectl device process launch --device "$UDID" de.gibibyte.Pickture`. Use XCTest for taps and screenshots. Direct devicectl screenshot capture was unsupported on the tested iPadOS 17.7.11 device. Xcode MCP's DeviceInteraction tools target simulators.
+To relaunch an already-installed build, set UDID from the listing and run `xcrun devicectl device process launch --device "$UDID" de.gibibyte.Pickture`. Use XCTest for taps and screenshots. Direct devicectl screenshot capture was unsupported on the tested iPadOS 17.7.11 device. Xcode MCP's DeviceInteraction tools target simulators.
+
+When `DEVELOPMENT_TEAM` is missing, read the `OU=` field from the signing certificate in your keychain:
+
+```sh
+security find-certificate -c "Apple Development" -p | openssl x509 -noout -subject
+```
+
+## Install only
+
+Use this branch to build, install, and launch Pickture on a physical device without running UI tests:
+
+1. From the repository root, copy `Pickture/` to a temporary directory so the git checkout stays clean, then open the copy in Xcode:
+
+```sh
+work=$(mktemp -d)
+cp -R Pickture "$work/"
+open -a Xcode "$work/Pickture/Pickture.xcodeproj"
+```
+
+2. Select the temporary project's tab via `XcodeListWindows`.
+3. Set `DEVELOPMENT_TEAM` on the `Pickture` target via `UpdateTargetBuildSetting` using the `OU=` value from the keychain lookup above.
+4. Select the requested physical device's display title with `XcodeListRunDestinations` and `XcodeSwitchRunDestination`, then call `RunProject` with `attachDebugger: false`.
 
 ## Prepare the test
 
@@ -24,7 +46,7 @@ In the copy under `$work/Pickture`, use the configuration verified on iPadOS 17.
 
 - In `Pickture-NoUI.xctestplan`, set PicktureUITests to `"enabled": true` and `"parallelizable": false`. Set `preferredScreenCaptureFormat` to `"screenshots"` in defaultOptions.
 - In `Pickture.xcodeproj/xcshareddata/xcschemes/Pickture.xcscheme`, set the PicktureUITests TestableReference to `skipped="NO"`.
-- Use the existing development team for the app and UI test runner. If missing, check the user's signed checkout of the same app. Keep temporary signing changes in the copy.
+- Use the existing development team for the app and UI test runner. If missing, use the `OU=` value from the keychain lookup above. Keep temporary signing changes in the copy.
 - Instrument `PicktureUITests/PicktureUITests.swift` as needed. 
 
 Inside the main-actor test, call this helper with distinct names after waiting for each expected UI state.

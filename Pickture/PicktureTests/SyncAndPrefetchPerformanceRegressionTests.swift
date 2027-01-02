@@ -63,35 +63,100 @@ struct SyncAndPrefetchPerformanceRegressionTests {
         )
     }
 
+    /// Synchronous barrier proving multiple blocking worker jobs overlap concurrently off-actor.
+    ///
+    /// Safety invariant: all mutable state (`activeCount`, `arrivedCount`, `maxActiveCount`, `didTimeout`)
+    /// is read and written exclusively while holding `condition`. Used only in this test file to
+    /// synchronize synchronous `BlockingIOExecutor.run` closures where `actor` isolation cannot be awaited;
+    /// remove only if this test no longer needs a synchronous cross-thread rendezvous.
+    private final class ConcurrencyBarrier: @unchecked Sendable {
+        private let condition = NSCondition()
+        private let expectedCount: Int
+        private let timeout: TimeInterval
+        private var activeCount = 0
+        private var arrivedCount = 0
+        private var maxActiveCount = 0
+        private var didTimeout = false
+
+        init(expectedCount: Int, timeout: TimeInterval) {
+            self.expectedCount = expectedCount
+            self.timeout = timeout
+        }
+
+        func enterAndWait() -> Bool {
+            condition.lock()
+            activeCount += 1
+            arrivedCount += 1
+            if activeCount > maxActiveCount {
+                maxActiveCount = activeCount
+            }
+
+            if arrivedCount >= expectedCount {
+                condition.broadcast()
+                let succeeded = !didTimeout
+                activeCount -= 1
+                condition.unlock()
+                return succeeded
+            }
+
+            let deadline = Date(timeIntervalSinceNow: timeout)
+            while arrivedCount < expectedCount && !didTimeout {
+                if !condition.wait(until: deadline) {
+                    if arrivedCount < expectedCount {
+                        didTimeout = true
+                        condition.broadcast()
+                    }
+                    break
+                }
+            }
+
+            let succeeded = !didTimeout && arrivedCount >= expectedCount
+            activeCount -= 1
+            condition.unlock()
+            return succeeded
+        }
+
+        var maxActive: Int {
+            condition.lock()
+            defer { condition.unlock() }
+            return maxActiveCount
+        }
+    }
+
     // MARK: - P0-1 & P0-4: Off-Actor Concurrency & Off-MainActor I/O
 
-    @Test("HydrationQueueActor runs 4x100ms blocking work concurrently off-actor in < 180ms")
+    @Test("HydrationQueueActor runs 4 blocking jobs concurrently off-actor via barrier")
     func hydrationQueueActorRunsConcurrentlyOffActor() async {
-        let queue = HydrationQueueActor(maxConcurrentWorkers: 4)
-        let start = ContinuousClock.now
+        let workerCount = 4
+        let queue = HydrationQueueActor(maxConcurrentWorkers: workerCount)
+        let barrier = ConcurrencyBarrier(expectedCount: workerCount, timeout: 5.0)
 
-        await withTaskGroup(of: Int?.self) { group in
-            for idx in 0..<4 {
+        await withTaskGroup(of: (index: Int, reachedBarrier: Bool)?.self) { group in
+            for idx in 0..<workerCount {
                 group.addTask {
-                    await queue.enqueue(id: "concurrent_\(idx)") { () -> Int? in
+                    await queue.enqueue(id: "concurrent_\(idx)") { () -> (index: Int, reachedBarrier: Bool)? in
                         await BlockingIOExecutor.run(qos: .userInitiated) {
-                            Thread.sleep(forTimeInterval: 0.1)
-                            return idx
+                            let reachedBarrier = barrier.enterAndWait()
+                            return (index: idx, reachedBarrier: reachedBarrier)
                         }
                     }
                 }
             }
             var completed = 0
+            var timedOutCount = 0
             for await value in group {
-                if value != nil { completed += 1 }
+                if let value {
+                    completed += 1
+                    if !value.reachedBarrier {
+                        timedOutCount += 1
+                    }
+                }
             }
-            #expect(completed == 4)
+            #expect(completed == workerCount)
+            #expect(timedOutCount == 0, "Expected all \(workerCount) blocking jobs to reach barrier before timeout")
         }
 
-        let elapsed = ContinuousClock.now - start
-        let elapsedMs = Double(elapsed.components.seconds) * 1_000.0
-            + Double(elapsed.components.attoseconds) / 1e15
-        #expect(elapsedMs < 180.0, "Expected 4x100ms concurrent hydration < 180ms, got \(elapsedMs)ms")
+        #expect(barrier.maxActive == workerCount, "Expected \(workerCount) concurrent active workers, got \(barrier.maxActive)")
     }
 
     @Test("SidecarCodec and MetadataSyncEngine async I/O execute off @MainActor")
