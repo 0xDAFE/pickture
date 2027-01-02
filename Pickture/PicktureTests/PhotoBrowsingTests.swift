@@ -5,6 +5,29 @@ import Testing
 struct PhotoBrowsingTests {
     private let viewport = CGSize(width: 390, height: 660)
 
+    @Test("Disabling navigation motion keeps the canvas still and preserves Swipe Culling")
+    func filmstripMotion() {
+        let standard = FilmstripMotion(navigationAnimationsDisabled: false, reduceMotion: false)
+        #expect(standard.tracksNavigationDrag)
+        #expect(standard.animatesNavigation)
+        #expect(standard.animatesSwipeCulling)
+
+        let instant = FilmstripMotion(navigationAnimationsDisabled: true, reduceMotion: false)
+        #expect(!instant.tracksNavigationDrag)
+        #expect(!instant.animatesNavigation)
+        #expect(instant.animatesSwipeCulling)
+
+        let reduced = FilmstripMotion(navigationAnimationsDisabled: false, reduceMotion: true)
+        #expect(reduced.tracksNavigationDrag)
+        #expect(!reduced.animatesNavigation)
+        #expect(!reduced.animatesSwipeCulling)
+
+        let both = FilmstripMotion(navigationAnimationsDisabled: true, reduceMotion: true)
+        #expect(!both.tracksNavigationDrag)
+        #expect(!both.animatesNavigation)
+        #expect(!both.animatesSwipeCulling)
+    }
+
     @Test("Only a steady horizontal drag can commit a swipe action")
     func swipeIntent() {
         #expect(FilmstripDrag(translation: CGSize(width: 1, height: -2)) == nil)

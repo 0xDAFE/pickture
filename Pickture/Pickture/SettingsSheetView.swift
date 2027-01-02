@@ -35,6 +35,10 @@ struct FilmstripZoomPreferences: DynamicProperty {
     @AppStorage("filmstrip.showZoom") var showZoom = false
 }
 
+struct FilmstripNavigationPreferences: DynamicProperty {
+    @AppStorage("filmstrip.disableNavigationAnimations") var disableNavigationAnimations = false
+}
+
 #if os(iOS)
 struct FilmstripHapticPreferences: DynamicProperty {
     static let scrubbingEnabledKey = "filmstrip.haptics.scrubbing"
@@ -61,6 +65,7 @@ private struct LibraryAppearanceSection: View {
 
 struct SettingsSheetView: View {
     private var zoomPreferences = FilmstripZoomPreferences()
+    private var navigationPreferences = FilmstripNavigationPreferences()
     #if os(iOS)
     private var hapticPreferences = FilmstripHapticPreferences()
     #endif
@@ -85,6 +90,10 @@ struct SettingsSheetView: View {
             }
             Toggle("Show Zoom Percentage", isOn: zoomPreferences.$showZoom)
             Toggle("Edge Tap Navigation", isOn: $session.isBorderTapNavigationEnabled)
+            Toggle(isOn: navigationPreferences.$disableNavigationAnimations) {
+                Text("Disable Navigation Animations")
+                Text("Switch between items instantly. Swipe Culling animations are unaffected.")
+            }
             #if os(iOS)
             Toggle("Scrubbing Haptics", isOn: hapticPreferences.$scrubbingEnabled)
             #endif

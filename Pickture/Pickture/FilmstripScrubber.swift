@@ -7,7 +7,7 @@ struct FilmstripScrubber: View {
 
     @State private var centerID: MediaItem.ID?
     #if os(iOS)
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.filmstripMotion) private var motion
     @Environment(\.layoutDirection) private var layoutDirection
     @GestureState private var dragTranslation: CGSize = .zero
     @GestureState private var dragOrigin: MediaItem.ID?
@@ -81,7 +81,7 @@ struct FilmstripScrubber: View {
                     // Keep keyboard selection visible even when the window is inactive.
                     centerID = id
                     #else
-                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
+                    withAnimation(motion.animatesNavigation ? .snappy(duration: 0.22) : nil) {
                         centerID = id
                     }
                     #endif

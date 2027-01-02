@@ -1,5 +1,15 @@
 import CoreGraphics
 
+nonisolated struct FilmstripMotion: Equatable, Sendable {
+    let navigationAnimationsDisabled: Bool
+    let reduceMotion: Bool
+
+    // Reduce Motion alone still lets the user move the current item directly.
+    var tracksNavigationDrag: Bool { !navigationAnimationsDisabled }
+    var animatesNavigation: Bool { !navigationAnimationsDisabled && !reduceMotion }
+    var animatesSwipeCulling: Bool { !reduceMotion }
+}
+
 /// The swipe direction must be deliberate both when the drag starts and
 /// when it ends. A flick can turn the page, but never commit a rating.
 nonisolated enum FilmstripDrag: Equatable {
